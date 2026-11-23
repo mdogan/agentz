@@ -18,6 +18,7 @@ use std::time::SystemTime;
 
 mod action;
 mod export;
+mod models;
 mod procs;
 mod project;
 mod sessions;
@@ -26,6 +27,7 @@ mod turns;
 mod usage;
 mod worktree;
 
+use models::ModelChoice;
 use procs::{Leftover, RunningElsewhere};
 use sessions::{Agent, Session, SessionKey};
 use state::SavedState;
@@ -432,6 +434,62 @@ pub fn run_status_line() -> i32 {
 #[uniffi::export]
 pub fn shell_quote(s: String) -> String {
     usage::shell_quote(&s)
+}
+
+// ---------- models ----------
+
+/// The models a session of `agent` can switch to, with their effort
+/// levels.
+#[uniffi::export]
+pub fn model_choices(agent: Agent) -> Vec<ModelChoice> {
+    models::choices(agent)
+}
+
+/// A Claude session's model and effort level as its status line last
+/// said, for a session with no transcript yet.
+#[derive(uniffi::Record)]
+pub struct LiveModel {
+    pub model: Option<String>,
+    pub model_name: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[uniffi::export]
+pub fn claude_live_model(id: String) -> Option<LiveModel> {
+    let status = usage::claude_status(&id)?;
+    status.model.as_ref()?;
+    Some(LiveModel {
+        model: status.model,
+        model_name: status.model_name,
+        effort: status.effort,
+    })
+}
+
+/// Codex's default model and effort level, for a session whose rollout
+/// does not say yet. Nil if its config sets no model.
+#[uniffi::export]
+pub fn codex_default_model() -> Option<LiveModel> {
+    let (model, effort) = models::codex_defaults();
+    model.as_ref()?;
+    Some(LiveModel {
+        model,
+        model_name: None,
+        effort,
+    })
+}
+
+/// Claude's default model and effort levels as they are now, for
+/// `restore_claude_defaults`. Nil if its settings can't be read.
+#[uniffi::export]
+pub fn claude_defaults() -> Option<String> {
+    models::claude_defaults()
+}
+
+/// Puts back the defaults `claude_defaults` returned, which Claude's
+/// `/model` and `/effort` change. True if it wrote the settings.
+#[uniffi::export]
+pub fn restore_claude_defaults(saved: String) -> Result<bool, CoreError> {
+    Ok(models::restore_claude_defaults(&saved)?)
 }
 
 // ---------- saved tabs ----------

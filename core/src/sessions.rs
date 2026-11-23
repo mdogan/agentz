@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::action::{self, Action};
-use crate::usage::ContextWindows;
+use crate::usage::ClaudeStatuses;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -61,6 +61,14 @@ pub struct Session {
     pub action: Option<Action>,
     /// How full its context window was after the model's last answer.
     pub context: Option<ContextWindow>,
+    /// The model it uses, e.g. `claude-opus-5-5` or `gpt-6.2-sol`, and
+    /// its name if known, `Opus 5.5`. For Claude, what its status line last
+    /// said, else the model of its last answer; for Codex, what it last
+    /// wrote in its rollout.
+    pub model: Option<String>,
+    pub model_name: Option<String>,
+    /// Its effort level, e.g. `high`, found the same way.
+    pub effort: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -110,6 +118,8 @@ struct Parsed {
     /// Tokens in the context, and the window's size if the transcript says.
     context: Option<u64>,
     window: Option<u64>,
+    model: Option<String>,
+    effort: Option<String>,
     skip: bool,
 }
 
@@ -127,7 +137,7 @@ pub struct Scanner {
     /// Codex rollout files from the last scan, newest first.
     codex_files: Vec<PathBuf>,
     thread_names: ThreadNames,
-    claude_windows: ContextWindows,
+    claude_statuses: ClaudeStatuses,
 }
 
 /// Codex's `session_index.jsonl`, read again only when it changes.
@@ -204,7 +214,7 @@ impl Scanner {
     fn list(&mut self) -> Vec<Session> {
         let names =
             codex_home().map(|home| self.thread_names.read(&home.join("session_index.jsonl")));
-        let sizes = self.claude_windows.read();
+        let statuses = self.claude_statuses.read();
         let mut files = Vec::new();
         let mut sessions = Vec::new();
         for (path, entry) in &self.cache {
@@ -216,8 +226,19 @@ impl Scanner {
                     if let Some(name) = names.and_then(|names| names.get(&session.id)) {
                         session.title.clone_from(name);
                     }
-                } else if let Some(context) = &mut session.context {
-                    context.size = sizes.get(&session.id).copied();
+                } else if let Some(status) = statuses.get(&session.id) {
+                    if let Some(context) = &mut session.context {
+                        context.size = status.size;
+                    }
+                    // Newer than the transcript's: Claude tells its status
+                    // line about a change right away.
+                    if status.model.is_some() {
+                        session.model.clone_from(&status.model);
+                        session.model_name.clone_from(&status.model_name);
+                    }
+                    if status.effort.is_some() {
+                        session.effort.clone_from(&status.effort);
+                    }
                 }
                 sessions.push(session);
             }
@@ -315,6 +336,9 @@ impl Scanner {
                 used,
                 size: p.window,
             }),
+            model: p.model.clone(),
+            model_name: None,
+            effort: p.effort.clone(),
         })
     }
 }
@@ -463,6 +487,12 @@ fn parse_claude(path: &Path, mut p: Parsed) -> Parsed {
     }
     if let Ok(v) = serde_json::from_str::<Value>(&last_context) {
         p.context = claude_context(&v);
+        // An answer, not a compaction: its model, and the effort it was
+        // given.
+        if let Some(model) = str_field(&v["message"], "model") {
+            p.model = Some(model);
+            p.effort = str_field(&v, "effort").or(p.effort.take());
+        }
     }
     p
 }
@@ -539,6 +569,9 @@ fn parse_codex(path: &Path) -> Parsed {
             p.turn_started = v["timestamp"].as_str().and_then(parse_time);
             continue;
         }
+        if codex_settings(&v, &mut p) {
+            continue;
+        }
         let is_user_msg = v["type"] == "response_item"
             && payload["type"] == "message"
             && payload["role"] == "user";
@@ -609,7 +642,9 @@ fn parse_codex_tail(path: &Path, mut p: Parsed) -> Parsed {
             last_count.clone_from(&line);
             continue;
         }
-        if !line.contains("\"usage_limit_exceeded\"")
+        let settings = line.contains(CODEX_TURN_CONTEXT) || line.contains(CODEX_SETTINGS);
+        if !settings
+            && !line.contains("\"usage_limit_exceeded\"")
             && !line.contains("\"task_started\"")
             && !CODEX_CALLS.iter().any(|c| line.contains(c))
         {
@@ -618,6 +653,9 @@ fn parse_codex_tail(path: &Path, mut p: Parsed) -> Parsed {
         let Ok(v) = serde_json::from_str::<Value>(&line) else {
             continue;
         };
+        if settings && codex_settings(&v, &mut p) {
+            continue;
+        }
         let payload = &v["payload"];
         if v["type"] == "response_item" {
             if let Some(action) = action::codex(payload) {
@@ -648,6 +686,35 @@ fn parse_codex_tail(path: &Path, mut p: Parsed) -> Parsed {
         }
     }
     p
+}
+
+/// Codex writes the model and effort level at the start of each turn, and
+/// when the user changes them with `/model`, even during a turn.
+const CODEX_TURN_CONTEXT: &str = "\"type\":\"turn_context\"";
+const CODEX_SETTINGS: &str = "\"thread_settings_applied\"";
+
+/// Takes the model and effort level from a Codex rollout line that has
+/// them: a `turn_context` (`{"model", "effort"}`) or a
+/// `thread_settings_applied` event (`{"thread_settings": {"model",
+/// "reasoning_effort"}}`). False for other lines.
+fn codex_settings(v: &Value, p: &mut Parsed) -> bool {
+    let payload = &v["payload"];
+    let (model, effort) = if v["type"] == "turn_context" {
+        (str_field(payload, "model"), str_field(payload, "effort"))
+    } else if v["type"] == "event_msg" && payload["type"] == "thread_settings_applied" {
+        let settings = &payload["thread_settings"];
+        (
+            str_field(settings, "model"),
+            str_field(settings, "reasoning_effort"),
+        )
+    } else {
+        return false;
+    };
+    if model.is_some() {
+        p.model = model;
+        p.effort = effort;
+    }
+    true
 }
 
 /// A transcript's timestamp, like `2026-09-03T09:32:07.350Z`. Only UTC
@@ -1205,6 +1272,79 @@ mod tests {
                 size: Some(475_000)
             })
         );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn claude_model_and_effort_are_from_the_last_answer() {
+        let path =
+            std::env::temp_dir().join(format!("agentz-claude-{}.jsonl", uuid::Uuid::new_v4()));
+        let append = |text: &str| {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        append(
+            r#"{"type":"user","cwd":"/work","message":{"content":"go"}}
+{"type":"assistant","effort":"high","message":{"model":"claude-opus-5-5","content":[],"usage":{"input_tokens":5}}}
+"#,
+        );
+        let mut scanner = Scanner::default();
+        let s = scanner.visit(&path, Agent::Claude, None).unwrap();
+        assert_eq!(s.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        // A compaction keeps them; a sub-agent's answer is not the session's.
+        append(
+            r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"postTokens":20}}
+{"type":"assistant","isSidechain":true,"effort":"low","message":{"model":"claude-haiku-5-5","content":[],"usage":{"input_tokens":5}}}
+"#,
+        );
+        let s = scanner.visit(&path, Agent::Claude, None).unwrap();
+        assert_eq!(s.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(s.effort.as_deref(), Some("high"));
+        append(
+            r#"{"type":"assistant","effort":"low","message":{"model":"claude-sonnet-5-5","content":[],"usage":{"input_tokens":5}}}
+"#,
+        );
+        let s = scanner.visit(&path, Agent::Claude, None).unwrap();
+        assert_eq!(s.model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(s.effort.as_deref(), Some("low"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn codex_model_and_effort_are_from_its_last_settings() {
+        let path =
+            std::env::temp_dir().join(format!("agentz-codex-model-{}.jsonl", uuid::Uuid::new_v4()));
+        let append = |text: &str| {
+            let mut file = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+        };
+        append(
+            r#"{"type":"session_meta","payload":{"id":"c4","cwd":"/tmp","source":"cli","originator":"codex-tui"}}
+{"type":"turn_context","payload":{"model":"gpt-6.2-astra","effort":"xhigh"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"go"}]}}
+"#,
+        );
+        let mut scanner = Scanner::default();
+        let s = scanner.visit(&path, Agent::Codex, None).unwrap();
+        assert_eq!(s.model.as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(s.effort.as_deref(), Some("xhigh"));
+        // `/model` during the turn.
+        append(
+            r#"{"type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-6.2-sol","reasoning_effort":"medium"}}}
+"#,
+        );
+        let s = scanner.visit(&path, Agent::Codex, None).unwrap();
+        assert_eq!(s.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(s.effort.as_deref(), Some("medium"));
         fs::remove_file(path).unwrap();
     }
 

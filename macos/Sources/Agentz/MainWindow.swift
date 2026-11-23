@@ -609,6 +609,8 @@ final class PaneViewController: NSViewController {
     /// One per pane, shown while the pane has no terminal.
     private let placeholders: [PaneHostingView<EmptyPaneView>]
     private let headers: [PaneHeaderView]
+    /// The model pickers, in the middle of the headers.
+    private let pickers: [ModelPickerView]
     /// The window's buttons: the split buttons and the Changes button, in
     /// the header of the pane at the top right, or in a git tab's bar.
     var windowButtons: NSView? {
@@ -637,10 +639,17 @@ final class PaneViewController: NSViewController {
         self.look = look
         self.editNote = editNote
         headers = [0, 1].map { PaneHeaderView(rootView: PaneHeader(workspace: workspace, pane: $0)) }
+        pickers = [0, 1].map { ModelPickerView(rootView: ModelPicker(workspace: workspace, pane: $0)) }
         placeholders = [0, 1].map { PaneHostingView(rootView: EmptyPaneView(workspace: workspace, look: look, pane: $0)) }
         super.init(nibName: nil, bundle: nil)
         for (i, header) in headers.enumerated() {
             header.onClick = { [weak workspace] in workspace?.focusPane(i) }
+        }
+        for (i, picker) in pickers.enumerated() {
+            // Not during a layout pass, which may have asked for the size.
+            picker.rootView = ModelPicker(workspace: workspace, pane: i) { [weak self] _ in
+                DispatchQueue.main.async { self?.layoutPanes() }
+            }
         }
     }
 
@@ -667,6 +676,7 @@ final class PaneViewController: NSViewController {
         }
         container.addSubview(fade)
         for header in headers { container.addSubview(header) }
+        for picker in pickers { container.addSubview(picker) }
         buttonsLine.wantsLayer = true
         buttonsLine.isHidden = true
         container.addSubview(buttonsLine)
@@ -796,6 +806,8 @@ final class PaneViewController: NSViewController {
     /// The room on each side of the line between the pane's buttons and
     /// the window's.
     static let buttonsLineGap: CGFloat = 6
+    /// The least room the header's text keeps on the model picker's left.
+    static let pickerTextRoom: CGFloat = 120
 
     /// A pane's rect without its header on top. A git tab has none: it has
     /// its own bar.
@@ -852,7 +864,7 @@ final class PaneViewController: NSViewController {
             // the window's buttons in the top right pane.
             let width = Self.buttonWidth, height = Self.buttonHeight, step = width + Self.buttonGap
             guard i < rects.count else {
-                for control in [gitButtons[i], zedButtons[i], button] { control.isHidden = true }
+                for control in [gitButtons[i], zedButtons[i], button, pickers[i]] { control.isHidden = true }
                 continue
             }
             let y = contentRects[i].maxY + (Self.headerHeight - height) / 2
@@ -874,8 +886,21 @@ final class PaneViewController: NSViewController {
                 control.frame = NSRect(x: right - width - CGFloat(offset) * step, y: y, width: width, height: height)
             }
             let buttonsMinX = key == nil ? right : right - 3 * width - 2 * Self.buttonGap
-            chrome.set(max(rects[i].maxX - buttonsMinX + 8, 8), \.trailing, i)
-            chrome.set(8 + windowControlsRoom(rects[i]), \.leading, i)
+            let leading = 8 + windowControlsRoom(rects[i])
+            // In the middle of the header, if there is room for it and some
+            // of the text on its left.
+            let picker = pickers[i]
+            let size = hasHeader[i] ? picker.fittingSize : .zero
+            let x = max(rects[i].midX - size.width / 2, rects[i].minX + leading + Self.pickerTextRoom)
+            picker.isHidden = size.width < 1 || x + size.width > buttonsMinX - 8
+            if !picker.isHidden {
+                let frame = NSRect(x: x, y: contentRects[i].maxY + (Self.headerHeight - size.height) / 2,
+                                   width: size.width, height: size.height).integral
+                if picker.frame != frame { picker.frame = frame }
+            }
+            let textMaxX = picker.isHidden ? buttonsMinX : x
+            chrome.set(max(rects[i].maxX - textMaxX + 8, 8), \.trailing, i)
+            chrome.set(leading, \.leading, i)
         }
         for (i, key) in layout.keys.enumerated() {
             guard let v = workspace.tabs.first(where: { $0.key == key })?.content.paneView else { continue }

@@ -79,7 +79,7 @@ struct SessionNotesTests {
         // A new title renames the file; the old one is removed.
         store.refreshMetadata([Session(agent: .claude, id: "abc", title: "Fix parser", cwd: "/project", originator: nil,
                                        created: Date(), updated: Date(), inProject: true, branch: nil, pr: nil,
-                                       limit: nil, turnStarted: nil, action: nil, context: nil)])
+                                       limit: nil, turnStarted: nil, action: nil, context: nil, model: nil, modelName: nil, effort: nil)])
         #expect(store.flush())
         #expect(files(url) == ["Fix parser \(short).md"])
         #expect(SessionNotes(directory: url).note(id)?.title == "Fix parser")
@@ -99,7 +99,7 @@ struct SessionNotesTests {
         try NoteFile.format(edited).write(to: original, atomically: true, encoding: .utf8)
         notes.refreshMetadata([Session(agent: .codex, id: "thread", title: "parser", cwd: "/project", originator: nil,
                                       created: Date(), updated: Date(), inProject: true, branch: nil, pr: nil,
-                                      limit: nil, turnStarted: nil, action: nil, context: nil)])
+                                      limit: nil, turnStarted: nil, action: nil, context: nil, model: nil, modelName: nil, effort: nil)])
         #expect(notes.flush())
         let reopened = SessionNotes(directory: dir)
         #expect(reopened.notes.count == 1)
@@ -194,7 +194,7 @@ struct SessionNotesTests {
         let workspace = Workspace(projectDir: "/tmp")
         let session = Session(agent: .claude, id: "session", title: "Fix", cwd: "/tmp", originator: nil,
                               created: Date(), updated: Date(), inProject: true, branch: nil, pr: nil,
-                              limit: nil, turnStarted: nil, action: nil, context: nil)
+                              limit: nil, turnStarted: nil, action: nil, context: nil, model: nil, modelName: nil, effort: nil)
         func scan(_ sessions: [Session]) -> Scan {
             Scan(sessions: sessions, complete: true, shells: [], codexThreads: [:], limits: Limits(),
                  worktrees: [], elsewhere: [], leftovers: [])

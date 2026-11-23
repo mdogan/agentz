@@ -1627,6 +1627,9 @@ mod tests {
             turn_started: None,
             action: None,
             context: None,
+            model: None,
+            model_name: None,
+            effort: None,
         };
         let sessions = vec![
             session("terminal", "claude-code-bridge"),

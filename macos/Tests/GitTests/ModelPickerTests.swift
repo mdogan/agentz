@@ -1,0 +1,83 @@
+import AgentzCore
+import Testing
+@testable import agentz
+
+struct ModelPickerTests {
+    // Screens as the agents draw them, from a terminal of 130 columns.
+
+    private let claudeIdle = """
+     ▐▛███▛█   Claude Code v2.1.330
+    ▝▜██████▀  Opus 5.5 with high effort · Claude Max
+    ❯ /model sonnet
+      ⎿  Set model to Sonnet 5.5 and saved as your default for new sessions
+    ────────────────────────────────────────────────
+    ❯\u{00A0}/effort low
+    ────────────────────────────────────────────────
+      statusline
+      ⏵⏵ auto mode on (shift+tab to cycle)
+    """
+
+    private let claudeMenu = """
+    ❯ /model
+    ▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔
+      Select model
+        1.  Default (recommended)  Opus 5.5 · Best for everyday, complex tasks
+      ❯ 2.  Opus 5.5 ✔             For complex work and everyday tasks
+        3.  Fable 5.2              For your toughest challenges
+        4.  Sonnet 5.5             Most efficient for simpler tasks
+        5.  Haiku 5.5              Fastest for quick answers
+        ▸   More models
+      ● High effort ←/→ to adjust
+      s to use this session only · Enter to save · Esc to cancel
+    """
+
+    private let codexDraft = """
+    • Model changed to gpt-6.2-sol medium for this session only
+    › my draft/model --reasoning=high
+
+      GPT-6.2-Sol medium · ~/work
+      ← for agents · ? for shortcuts
+    """
+
+    private let codexMenu = """
+      Select Model and Effort
+      1. GPT-6.2-Sol              Fast, go-to model for coding and everyday work.
+    › 2. GPT-6.2-Astra (current)  Our most capable model for complex coding and professional work.
+      3. GPT-6.1 Terra            Efficient model that excels at visual understanding and computer use.
+
+      enter select · esc back
+    """
+
+    @Test func theInputBoxIsTheLowestLineWithThePromptSign() {
+        #expect(AgentInput.text(in: claudeIdle, agent: .claude) == "/effort low")
+        #expect(AgentInput.text(in: codexDraft, agent: .codex) == "my draft/model --reasoning=high")
+    }
+
+    @Test func aMenuInPlaceOfTheInputBoxIsNotOne() {
+        #expect(AgentInput.text(in: claudeMenu, agent: .claude) == nil)
+        #expect(AgentInput.text(in: codexMenu, agent: .codex) == nil)
+    }
+
+    @Test func claudeGetsOneCommandForEachChange() {
+        let sonnet = ModelChoice(id: "sonnet", name: "Sonnet", description: nil, efforts: ["low", "high"], defaultEffort: nil)
+        let now = ModelState(model: "claude-opus-5-5", name: "Opus 5.5", effort: "high")
+        #expect(AgentInput.commands(.claude, model: sonnet, effort: nil, current: now) == ["/model sonnet"])
+        #expect(AgentInput.commands(.claude, model: nil, effort: "low", current: now) == ["/effort low"])
+    }
+
+    @Test func codexKeepsTheEffortLevelWhenTheNewModelHasIt() {
+        let sol = ModelChoice(id: "gpt-6.2-sol", name: "GPT-6.2-Sol", description: nil,
+                              efforts: ["low", "medium", "high"], defaultEffort: "low")
+        let high = ModelState(model: "gpt-6.2-astra", name: nil, effort: "high")
+        let ultra = ModelState(model: "gpt-6.2-astra", name: nil, effort: "ultra")
+        #expect(AgentInput.commands(.codex, model: sol, effort: nil, current: high) == ["/model gpt-6.2-sol --reasoning=high"])
+        #expect(AgentInput.commands(.codex, model: sol, effort: nil, current: ultra) == ["/model gpt-6.2-sol --reasoning=low"])
+        #expect(AgentInput.commands(.codex, model: nil, effort: "medium", current: high) == ["/model --reasoning=medium"])
+    }
+
+    @Test func claudeModelNamesComeFromTheirIds() {
+        #expect(modelName("claude-opus-5-5", agent: .claude) == "Opus 5.5")
+        #expect(modelName("claude-fable-5-2", agent: .claude) == "Fable 5.2")
+        #expect(modelName("claude-haiku-5-5-20261001", agent: .claude) == "Haiku 5.5")
+    }
+}

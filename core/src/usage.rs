@@ -7,8 +7,9 @@
 //!              manually launched sessions report their limits too.
 //! Codex:       writes `rate_limits` into the rollout file after each turn.
 //!
-//! The status line also saves the size of each Claude session's context
-//! window, which its transcript does not say.
+//! The status line also saves each Claude session's context window size,
+//! which its transcript does not say, and its model and effort level, which
+//! the transcript says only after the next answer.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -140,10 +141,28 @@ fn claude_settings_for(
     let mut line = theirs.unwrap_or_else(|| serde_json::json!({ "type": "command" }));
     let registration = active_registration(config_dir);
     let user_cmd = delegate_command(&line, registration.as_ref())
-        .filter(|cmd| cmd != &ours && cmd.trim() != "agentz statusline");
+        .filter(|cmd| cmd != &ours && !is_agentz_status_line(cmd));
     line["command"] = Value::String(ours);
     let settings = serde_json::json!({ "statusLine": line });
     Some((settings.to_string(), user_cmd))
+}
+
+/// True for a command that runs the status line of any copy of agentz,
+/// like `agentz statusline` or `'/Applications/Agentz.app/Contents/MacOS/agentz'
+/// statusline`. Running it from ours would run agentz twice, and an older
+/// copy would save less than ours.
+fn is_agentz_status_line(cmd: &str) -> bool {
+    let Some(program) = cmd.trim().strip_suffix("statusline") else {
+        return false;
+    };
+    let trimmed = program.trim_end();
+    if trimmed.len() == program.len() {
+        return false;
+    }
+    let program = trimmed.trim_matches(|c| c == '\'' || c == '"');
+    Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "agentz")
 }
 
 fn status_line_command(exe: &Path) -> String {
@@ -173,7 +192,7 @@ fn registration_path(config_dir: &Path) -> PathBuf {
     config_dir.join(REGISTRATION_FILE)
 }
 
-fn read_settings(path: &Path) -> anyhow::Result<Value> {
+pub(crate) fn read_settings(path: &Path) -> anyhow::Result<Value> {
     match fs::read(path) {
         Ok(bytes) => {
             let value: Value = serde_json::from_slice(&bytes)?;
@@ -268,7 +287,7 @@ fn install_status_line(config_dir: &Path, exe: &Path) -> anyhow::Result<()> {
         !original
             .as_ref()
             .and_then(command)
-            .is_some_and(|cmd| cmd == ours || cmd.trim() == "agentz statusline"),
+            .is_some_and(|cmd| cmd == ours || is_agentz_status_line(&cmd)),
         "statusLine already points to agentz, but no prior status line was saved"
     );
     let mut line = original
@@ -313,7 +332,7 @@ fn uninstall_status_line(config_dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn write_json_atomic(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
+pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -360,7 +379,7 @@ pub fn status_line() -> anyhow::Result<i32> {
             replace_file(&path, &v["rate_limits"].to_string());
         }
         if let Some(dir) = context_windows_dir() {
-            save_context_window(&dir, &v);
+            save_status(&dir, &v);
         }
     }
 
@@ -371,7 +390,7 @@ pub fn status_line() -> anyhow::Result<i32> {
             let dir = claude_dir()?;
             saved_status_line_command(&dir)
         })
-        .filter(|cmd| cmd.trim() != "agentz statusline")
+        .filter(|cmd| !is_agentz_status_line(cmd))
     else {
         return Ok(0);
     };
@@ -401,38 +420,84 @@ fn replace_file(path: &Path, text: &str) {
     }
 }
 
-// ---------- Claude's context windows ----------
+// ---------- Claude's session status ----------
 
-/// A window size saved this long ago is removed once a new session saves
-/// one, so the folder stays small.
+/// A status saved this long ago is removed once a new session saves one,
+/// so the folder stays small.
 const CONTEXT_WINDOW_AGE: Duration = Duration::from_secs(30 * 86_400);
 
-/// Where the status line saves each Claude session's context window size,
-/// in a file named after the session.
+/// What the status line last said about a Claude session, which its
+/// transcript does not say, or says only after the next answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeStatus {
+    /// The context window's size in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// The model's id, e.g. `claude-opus-5-5`, and its name, `Opus 5.5`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_name: Option<String>,
+    /// The effort level, e.g. `high`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl ClaudeStatus {
+    /// From Claude's `{"context_window": {"context_window_size"}, "model":
+    /// {"id", "display_name"}, "effort": {"level"}}`.
+    fn from_status_line(v: &Value) -> Self {
+        let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        Self {
+            size: v["context_window"]["context_window_size"].as_u64(),
+            model: text(&v["model"]["id"]),
+            model_name: text(&v["model"]["display_name"]),
+            effort: text(&v["effort"]["level"]),
+        }
+    }
+
+    /// A saved file: JSON, or only the size, as older versions saved it.
+    fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Ok(size) = text.parse() {
+            return Some(Self {
+                size: Some(size),
+                ..Self::default()
+            });
+        }
+        serde_json::from_str(text).ok()
+    }
+}
+
+/// Where the status line saves what it knows of each Claude session, in a
+/// file named after the session.
 pub(crate) fn context_windows_dir() -> Option<PathBuf> {
     Some(dirs::cache_dir()?.join("agentz").join("claude-context"))
 }
 
-/// Saves the size of the session's context window, from Claude's
-/// `{"session_id", "context_window": {"context_window_size"}}`. Only when
-/// it changed: the status line runs after every message.
-fn save_context_window(dir: &Path, v: &Value) {
-    let (Some(id), Some(size)) = (
-        v["session_id"].as_str(),
-        v["context_window"]["context_window_size"].as_u64(),
-    ) else {
+/// Saves the session's status. Only when it changed: the status line runs
+/// after every message.
+fn save_status(dir: &Path, v: &Value) {
+    let Some(id) = v["session_id"].as_str() else {
         return;
     };
     // It is a file name.
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         return;
     }
-    let path = dir.join(id);
-    let saved = fs::read_to_string(&path).ok();
-    if saved.as_deref().and_then(|s| s.trim().parse().ok()) == Some(size) {
+    let status = ClaudeStatus::from_status_line(v);
+    if status == ClaudeStatus::default() {
         return;
     }
-    replace_file(&path, &size.to_string());
+    let path = dir.join(id);
+    let saved = fs::read_to_string(&path).ok();
+    if saved.as_deref().and_then(ClaudeStatus::parse).as_ref() == Some(&status) {
+        return;
+    }
+    let Ok(text) = serde_json::to_string(&status) else {
+        return;
+    };
+    replace_file(&path, &text);
     if saved.is_none() {
         remove_old_files(dir);
     }
@@ -454,28 +519,36 @@ fn remove_old_files(dir: &Path) {
     }
 }
 
-/// The context window size of each Claude session, by id, as the status
-/// line saved them. Read again only when one was saved: each save renames
-/// a file into the folder, which changes the folder's time.
-#[derive(Default)]
-pub struct ContextWindows {
-    stamp: Option<SystemTime>,
-    sizes: HashMap<String, u64>,
+/// What the status line last saved for one Claude session.
+pub fn claude_status(id: &str) -> Option<ClaudeStatus> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    ClaudeStatus::parse(&fs::read_to_string(context_windows_dir()?.join(id)).ok()?)
 }
 
-impl ContextWindows {
-    pub fn read(&mut self) -> &HashMap<String, u64> {
+/// The status of each Claude session, by id, as the status line saved
+/// them. Read again only when one was saved: each save renames a file into
+/// the folder, which changes the folder's time.
+#[derive(Default)]
+pub struct ClaudeStatuses {
+    stamp: Option<SystemTime>,
+    statuses: HashMap<String, ClaudeStatus>,
+}
+
+impl ClaudeStatuses {
+    pub fn read(&mut self) -> &HashMap<String, ClaudeStatus> {
         match context_windows_dir() {
             Some(dir) => self.read_dir(&dir),
-            None => &self.sizes,
+            None => &self.statuses,
         }
     }
 
-    fn read_dir(&mut self, dir: &Path) -> &HashMap<String, u64> {
+    fn read_dir(&mut self, dir: &Path) -> &HashMap<String, ClaudeStatus> {
         let stamp = fs::metadata(dir).and_then(|m| m.modified()).ok();
         if stamp != self.stamp {
             self.stamp = stamp;
-            self.sizes = fs::read_dir(dir)
+            self.statuses = fs::read_dir(dir)
                 .into_iter()
                 .flatten()
                 .flatten()
@@ -485,12 +558,12 @@ impl ContextWindows {
                     if id.contains('.') {
                         return None;
                     }
-                    let size = fs::read_to_string(e.path()).ok()?.trim().parse().ok()?;
-                    Some((id, size))
+                    let status = ClaudeStatus::parse(&fs::read_to_string(e.path()).ok()?)?;
+                    Some((id, status))
                 })
                 .collect();
         }
-        &self.sizes
+        &self.statuses
     }
 }
 
@@ -632,31 +705,65 @@ mod tests {
     }
 
     #[test]
-    fn claude_context_windows_are_saved_when_they_change() {
+    fn any_copy_of_agentz_is_not_the_users_status_line() {
+        assert!(is_agentz_status_line("agentz statusline"));
+        assert!(is_agentz_status_line(
+            "'/Users/me/Applications/Agentz.app/Contents/MacOS/agentz' statusline"
+        ));
+        assert!(!is_agentz_status_line("~/bin/my-line statusline"));
+        assert!(!is_agentz_status_line("agentzstatusline"));
+        assert!(!is_agentz_status_line("npx ccstatusline"));
+    }
+
+    #[test]
+    fn claude_statuses_are_saved_when_they_change() {
         let dir = std::env::temp_dir().join(format!("agentz-context-{}", uuid::Uuid::new_v4()));
         let status = |id: &str, size: u64| serde_json::json!({ "session_id": id, "context_window": { "context_window_size": size } });
-        let mut windows = ContextWindows::default();
-        assert!(windows.read_dir(&dir).is_empty());
-        save_context_window(&dir, &status("a-1", 200_000));
-        save_context_window(&dir, &status("b-2", 1_000_000));
-        // Not a file name, and no size.
-        save_context_window(&dir, &status("../x", 5));
-        save_context_window(&dir, &serde_json::json!({ "session_id": "c-3" }));
-        let sizes = windows.read_dir(&dir).clone();
-        assert_eq!(sizes.len(), 2);
-        assert_eq!(sizes["a-1"], 200_000);
-        assert_eq!(sizes["b-2"], 1_000_000);
+        let size = |s: &HashMap<String, ClaudeStatus>, id: &str| s[id].size.unwrap();
+        let mut statuses = ClaudeStatuses::default();
+        assert!(statuses.read_dir(&dir).is_empty());
+        save_status(&dir, &status("a-1", 200_000));
+        save_status(&dir, &status("b-2", 1_000_000));
+        // Not a file name, and nothing to save.
+        save_status(&dir, &status("../x", 5));
+        save_status(&dir, &serde_json::json!({ "session_id": "c-3" }));
+        let saved = statuses.read_dir(&dir).clone();
+        assert_eq!(saved.len(), 2);
+        assert_eq!(size(&saved, "a-1"), 200_000);
+        assert_eq!(size(&saved, "b-2"), 1_000_000);
 
-        // The same size again is not written.
+        // The same status again is not written.
         let time = |id| fs::metadata(dir.join(id)).unwrap().modified().unwrap();
         let before = time("a-1");
         std::thread::sleep(Duration::from_millis(10));
-        save_context_window(&dir, &status("a-1", 200_000));
+        save_status(&dir, &status("a-1", 200_000));
         assert_eq!(time("a-1"), before);
-        save_context_window(&dir, &status("a-1", 1_000_000));
-        assert_eq!(windows.read_dir(&dir)["a-1"], 1_000_000);
+        save_status(&dir, &status("a-1", 1_000_000));
+        assert_eq!(size(statuses.read_dir(&dir), "a-1"), 1_000_000);
 
-        // A new session's size removes the ones saved long ago.
+        // The model and effort, which change without a new answer.
+        let full = serde_json::json!({
+            "session_id": "a-1",
+            "context_window": { "context_window_size": 1_000_000 },
+            "model": { "id": "claude-sonnet-5-5", "display_name": "Sonnet 5.5" },
+            "effort": { "level": "low" },
+        });
+        save_status(&dir, &full);
+        assert_eq!(
+            statuses.read_dir(&dir)["a-1"],
+            ClaudeStatus {
+                size: Some(1_000_000),
+                model: Some("claude-sonnet-5-5".into()),
+                model_name: Some("Sonnet 5.5".into()),
+                effort: Some("low".into()),
+            }
+        );
+
+        // What older versions saved: only the size.
+        replace_file(&dir.join("e-5"), "300000\n");
+        assert_eq!(size(statuses.read_dir(&dir), "e-5"), 300_000);
+
+        // A new session's status removes the ones saved long ago.
         let old = SystemTime::now() - CONTEXT_WINDOW_AGE - Duration::from_secs(60);
         File::options()
             .write(true)
@@ -664,10 +771,10 @@ mod tests {
             .unwrap()
             .set_modified(old)
             .unwrap();
-        save_context_window(&dir, &status("d-4", 400_000));
-        let sizes = windows.read_dir(&dir);
-        assert!(!sizes.contains_key("b-2"));
-        assert_eq!(sizes["d-4"], 400_000);
+        save_status(&dir, &status("d-4", 400_000));
+        let saved = statuses.read_dir(&dir);
+        assert!(!saved.contains_key("b-2"));
+        assert_eq!(size(saved, "d-4"), 400_000);
         fs::remove_dir_all(dir).unwrap();
     }
 

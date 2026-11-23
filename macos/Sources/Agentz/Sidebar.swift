@@ -999,7 +999,7 @@ private struct LinkButton: View {
 
 /// How full a session's context window is: a ring and the percent used, or
 /// only the tokens when the window's size is not known.
-private struct ContextGauge: View {
+struct ContextGauge: View {
     let context: ContextWindow
     let agent: Agent
     let look: Look

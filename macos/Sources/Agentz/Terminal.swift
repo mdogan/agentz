@@ -233,6 +233,20 @@ final class Terminal: NSObject {
         view.sendKey(.enter)
     }
 
+    /// Pastes `text` where the cursor is, without pressing Enter.
+    func paste(_ text: String) {
+        view.paste(text: text)
+    }
+
+    func pressEnter() {
+        view.sendKey(.enter)
+    }
+
+    /// Deletes `count` characters before the cursor.
+    func deleteBackward(_ count: Int) {
+        for _ in 0 ..< count { view.sendKey(.backspace) }
+    }
+
     /// Frees Ghostty's surface, which hangs up on the program. Call it when
     /// the tab goes away; waiting for the view to be freed is not enough.
     func close() {

@@ -1841,7 +1841,7 @@ final class SmokeTest {
         let real = SessionKey(.codex, "notes-smoke-thread")
         let session = Session(agent: .codex, id: real.id, title: "Reconnect after sleep", cwd: folder, originator: nil,
                               created: Date(), updated: Date(), inProject: true, branch: nil, pr: nil,
-                              limit: nil, turnStarted: nil, action: nil, context: nil)
+                              limit: nil, turnStarted: nil, action: nil, context: nil, model: nil, modelName: nil, effort: nil)
         if let pid = tab.terminal?.pid { ws.apply(scan([session], threads: [pid: real.id]), dir: ws.projectDir) }
         check("Codex discovery migrates the draft", ws.notes.note(for: real)?.id == note.id && ws.notes.note(for: provisional) == nil)
         check("the popup editor survives Codex discovery", editors(in: popup()?.contentView).first === editor)
