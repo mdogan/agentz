@@ -246,11 +246,12 @@ pub fn configure_status_line(action: &str, exe: &Path) -> anyhow::Result<String>
             ))
         }
         "uninstall" => {
-            uninstall_status_line(&config_dir)?;
-            Ok(format!(
-                "Restored Claude status line in {}",
-                settings.display()
-            ))
+            let verb = if uninstall_status_line(&config_dir)? {
+                "Restored Claude status line in"
+            } else {
+                "Removed agentz status line from"
+            };
+            Ok(format!("{verb} {}", settings.display()))
         }
         _ => anyhow::bail!("usage: agentz statusline [install|uninstall]"),
     }
@@ -265,16 +266,20 @@ fn install_status_line(config_dir: &Path, exe: &Path) -> anyhow::Result<()> {
     let mut settings = read_settings(&path)?;
     let previous = read_registration(config_dir)?;
     let current = settings.get("statusLine").cloned();
-    let (original, settings_existed) = match previous {
-        Some(reg) if current.as_ref() == Some(&reg.installed_line) => {
-            (reg.original, reg.settings_existed)
-        }
-        Some(reg)
-            if current.as_ref().and_then(command).as_deref() == Some(&reg.installed_command) =>
-        {
-            anyhow::bail!("Claude statusLine changed since installation; leaving it untouched")
-        }
-        _ => (current, existed),
+    let current_cmd = current.as_ref().and_then(command);
+    let current_is_agentz = current_cmd.as_deref().is_some_and(|cmd| {
+        is_agentz_status_line(cmd)
+            || previous
+                .as_ref()
+                .is_some_and(|reg| reg.installed_command == cmd)
+    });
+    // When the line already runs agentz, overwrite it, keeping its other
+    // settings like `padding` and what we know was there before agentz.
+    let (base, original, settings_existed) = match previous {
+        Some(reg) if current_is_agentz => (current, reg.original, reg.settings_existed),
+        // Set up by an older agentz or by hand: nothing known from before.
+        None if current_is_agentz => (current, None, existed),
+        _ => (None, current, existed),
     };
     anyhow::ensure!(
         original
@@ -283,15 +288,12 @@ fn install_status_line(config_dir: &Path, exe: &Path) -> anyhow::Result<()> {
         "existing statusLine must be a JSON object"
     );
     let ours = status_line_command(exe);
-    anyhow::ensure!(
-        !original
-            .as_ref()
-            .and_then(command)
-            .is_some_and(|cmd| cmd == ours || is_agentz_status_line(&cmd)),
-        "statusLine already points to agentz, but no prior status line was saved"
-    );
-    let mut line = original
-        .clone()
+    // Never forward to agentz itself.
+    let original = original.filter(|line| {
+        !command(line).is_some_and(|cmd| cmd == ours || is_agentz_status_line(&cmd))
+    });
+    let mut line = base
+        .or_else(|| original.clone())
         .filter(Value::is_object)
         .unwrap_or_else(|| serde_json::json!({ "type": "command" }));
     line["type"] = Value::String("command".into());
@@ -308,15 +310,26 @@ fn install_status_line(config_dir: &Path, exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn uninstall_status_line(config_dir: &Path) -> anyhow::Result<()> {
-    let reg = read_registration(config_dir)?
-        .ok_or_else(|| anyhow::anyhow!("agentz status line is not installed"))?;
+/// Returns true when it put back the status line from before the install.
+fn uninstall_status_line(config_dir: &Path) -> anyhow::Result<bool> {
     let path = settings_path(config_dir);
     let mut settings = read_settings(&path)?;
+    let Some(reg) = read_registration(config_dir)? else {
+        // No record of the install, e.g. set up by an older agentz or by
+        // hand: remove the line only if it runs agentz.
+        anyhow::ensure!(
+            command(&settings["statusLine"]).is_some_and(|cmd| is_agentz_status_line(&cmd)),
+            "agentz status line is not installed"
+        );
+        settings.as_object_mut().unwrap().remove("statusLine");
+        write_json_atomic(&path, &settings)?;
+        return Ok(false);
+    };
     anyhow::ensure!(
         settings.get("statusLine") == Some(&reg.installed_line),
         "Claude statusLine changed since installation; leaving it untouched"
     );
+    let restored = reg.original.is_some();
     match reg.original {
         Some(line) => settings["statusLine"] = line,
         None => {
@@ -329,7 +342,7 @@ fn uninstall_status_line(config_dir: &Path) -> anyhow::Result<()> {
         write_json_atomic(&path, &settings)?;
     }
     fs::remove_file(registration_path(config_dir))?;
-    Ok(())
+    Ok(restored)
 }
 
 pub(crate) fn write_json_atomic(path: &Path, value: &impl Serialize) -> anyhow::Result<()> {
@@ -848,6 +861,62 @@ mod tests {
         write_json_atomic(&settings_path(&dir), &replacement).unwrap();
         assert!(uninstall_status_line(&dir).is_err());
         assert_eq!(read_settings(&settings_path(&dir)).unwrap(), replacement);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn install_overwrites_an_agentz_line_changed_after_install() {
+        let dir = std::env::temp_dir().join(format!("agentz-statusline-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let original = serde_json::json!({ "statusLine": { "type": "command", "command": "printf own" } });
+        fs::write(settings_path(&dir), original.to_string()).unwrap();
+        let exe = Path::new("/tmp/agentz's bin");
+        install_status_line(&dir, exe).unwrap();
+        let changed = serde_json::json!({ "statusLine": { "type": "command", "command": status_line_command(exe), "padding": 3 } });
+        write_json_atomic(&settings_path(&dir), &changed).unwrap();
+
+        install_status_line(&dir, exe).unwrap();
+        let installed = read_settings(&settings_path(&dir)).unwrap();
+        assert_eq!(installed["statusLine"]["padding"], 3);
+        assert_eq!(saved_status_line_command(&dir).as_deref(), Some("printf own"));
+        assert!(uninstall_status_line(&dir).unwrap());
+        assert_eq!(read_settings(&settings_path(&dir)).unwrap(), original);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn install_and_uninstall_work_without_a_record_of_the_install() {
+        let dir = std::env::temp_dir().join(format!("agentz-statusline-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!({
+            "permissions": { "allow": ["Read"] },
+            "statusLine": { "type": "command", "command": "'/Applications/Agentz.app/Contents/MacOS/agentz' statusline", "padding": 1 }
+        });
+        fs::write(settings_path(&dir), old.to_string()).unwrap();
+
+        // Install takes over the line and points it at this copy.
+        let exe = Path::new("/tmp/agentz");
+        install_status_line(&dir, exe).unwrap();
+        let installed = read_settings(&settings_path(&dir)).unwrap();
+        assert_eq!(installed["statusLine"]["command"], status_line_command(exe));
+        assert_eq!(installed["statusLine"]["padding"], 1);
+        assert!(active_registration(&dir).unwrap().original.is_none());
+        assert!(!uninstall_status_line(&dir).unwrap());
+        assert_eq!(
+            read_settings(&settings_path(&dir)).unwrap(),
+            serde_json::json!({ "permissions": { "allow": ["Read"] } })
+        );
+
+        // Uninstall removes it too.
+        fs::write(settings_path(&dir), old.to_string()).unwrap();
+        assert!(!uninstall_status_line(&dir).unwrap());
+        assert!(read_settings(&settings_path(&dir)).unwrap().get("statusLine").is_none());
+
+        // But leaves someone else's line alone.
+        let theirs = serde_json::json!({ "statusLine": { "type": "command", "command": "printf own" } });
+        fs::write(settings_path(&dir), theirs.to_string()).unwrap();
+        assert!(uninstall_status_line(&dir).is_err());
+        assert_eq!(read_settings(&settings_path(&dir)).unwrap(), theirs);
         fs::remove_dir_all(dir).unwrap();
     }
 
