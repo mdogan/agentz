@@ -10,7 +10,7 @@ See [macos/README.md](macos/README.md) for how to use it. The Rust core it uses 
 
 ![Session list, Codex terminal, and Changes panel](docs/screenshots/sessions.png)
 
-**Split panes.** Work with two sessions side by side, including agents in separate git worktrees.
+**Split panes.** Split the window into as many panes as you like, side by side and above each other, as in Ghostty or iTerm2, with a session in each, including agents in separate git worktrees.
 
 ![Claude Code and Codex sessions in split panes](docs/screenshots/split-panes.png)
 

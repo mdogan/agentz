@@ -119,9 +119,9 @@ struct Row: Identifiable, Equatable {
     var pane: SplitPane?
     /// A git tab's repository, in place of when it last ran.
     var git: GitRowStatus?
-    /// The list draws a split's two rows in one box: this row's half of it,
-    /// when the other row is right next to it.
-    var box: BoxHalf?
+    /// The list draws the rows of a split's sessions in one box: this
+    /// row's part of it, when another of them is right next to it.
+    var box: BoxPart?
     var id: SessionKey { key }
 
     /// The list's groups, in order: active, the rest.
@@ -130,16 +130,19 @@ struct Row: Identifiable, Equatable {
 
 /// Where a session is in a split.
 struct SplitPane: Equatable {
-    var direction: SplitDirection
-    /// 0 for the left or top pane, 1 for the right or bottom one.
+    /// Which split: 0 for the one on screen, if any, then the hidden ones.
+    var group: Int
+    /// Which pane, in the order of `frames`.
     var index: Int
-    /// The row of the session in the other pane. Nil for an empty pane.
-    var partner: SessionKey?
+    /// Where each of the split's panes is, as shares of the pane area,
+    /// with y going up.
+    var frames: [CGRect]
     /// The split is on screen.
     var shown: Bool
+
+    var count: Int { frames.count }
 }
 
-/// The top or bottom half of the box around a split's two rows.
 /// What a session's tab does, for the session switcher.
 enum TabState: Equatable {
     /// No tab of ours runs it.
@@ -152,8 +155,9 @@ enum TabState: Equatable {
     case quit
 }
 
-enum BoxHalf {
-    case top, bottom
+/// A part of the box around the rows of a split's sessions.
+enum BoxPart {
+    case top, middle, bottom
 }
 
 /// Which sessions the list shows, by when they were last used, or the
@@ -206,35 +210,6 @@ enum ResumeMode {
     /// Start a new session with a copy of its conversation, because it
     /// runs in another app.
     case fork
-}
-
-/// What the pane area shows: one tab, or two after a split.
-///
-/// A split works like a tab with two panes. Picking a session outside it
-/// shows that session on its own, and the split waits off screen, as it
-/// was, until one of its sessions is picked again.
-struct PaneLayout: Equatable {
-    /// The tab in each pane, by its own key, left or top first. Nil for a
-    /// pane with no terminal.
-    var keys: [SessionKey?] = [nil]
-    /// Nil with one pane.
-    var split: SplitDirection?
-    /// The pane the user works in. ⌘N there starts an agent in place of an
-    /// idle shell, and an empty one shows what the list picks.
-    var focused = 0
-    /// Where the line between two panes is, as a share of the width or
-    /// height.
-    var ratio: CGFloat = 0.5
-
-    var current: SessionKey? {
-        get { keys[focused] }
-        set { keys[focused] = newValue }
-    }
-
-    /// The tab in the pane the user does not work in.
-    var other: SessionKey? {
-        split == nil ? nil : keys[1 - focused]
-    }
 }
 
 /// The repo the list is limited to: all its worktrees, or one folder
@@ -300,10 +275,9 @@ final class Workspace {
             if panes.current != oldValue.current, let r = tabs.first(where: { $0.key == panes.current }) {
                 r.shownAt = Date()
             }
-            // The list marks the sessions of each split.
-            if (panes.split != nil || oldValue.split != nil),
-               panes.keys != oldValue.keys || panes.split != oldValue.split
-            {
+            // The list marks the sessions of each split, and where their
+            // panes are.
+            if panes.isSplit || oldValue.isSplit, panes.root != oldValue.root {
                 rebuildRows()
             }
             onLayout?()
@@ -326,8 +300,8 @@ final class Workspace {
     }
     /// The session of the agent running inside the shown shell.
     private(set) var currentLinked: SessionKey?
-    /// The same for the shell in the other pane.
-    private(set) var otherLinked: SessionKey?
+    /// The same for the shells in the other panes.
+    private(set) var otherLinked: [SessionKey] = []
     private(set) var runningKeys: Set<SessionKey> = []
     /// Claude sessions running outside agentz, as of the last scan.
     private(set) var elsewhere: [SessionKey: RunningElsewhere] = [:]
@@ -500,9 +474,9 @@ final class Workspace {
         tabs.first { $0.key == current }
     }
 
-    /// The tab in the pane the user does not work in, while split.
-    var otherTab: Tab? {
-        tabs.first { $0.key == panes.other }
+    /// The tabs in the panes the user does not work in, while split.
+    var otherTabs: [Tab] {
+        panes.others.compactMap { key in tabs.first { $0.key == key } }
     }
 
     /// Pids of our running shells, for the process scan.
@@ -575,7 +549,8 @@ final class Workspace {
                 SavedSplit(
                     direction: direction,
                     panes: layout.keys.map { $0.flatMap { index[$0] } },
-                    focused: UInt32(layout.focused)
+                    focused: UInt32(layout.focused),
+                    layout: layout.root.saved
                 )
             }
         }
@@ -650,12 +625,17 @@ final class Workspace {
         }
         func layout(_ split: SavedSplit) -> PaneLayout? {
             let keys = split.panes.map { $0.flatMap { started[Int($0)] } }
-            // Not if both its tabs are gone. Not with a git tab either,
+            // Not if all its tabs are gone. Not with a git tab either,
             // which an earlier version let into splits.
-            guard keys.count == 2, split.focused < 2, keys.contains(where: { $0 != nil }),
+            guard keys.count >= 2, split.focused < keys.count, keys.contains(where: { $0 != nil }),
                   !keys.contains(where: { $0?.agent == .git })
             else { return nil }
-            return PaneLayout(keys: keys, split: split.direction, focused: Int(split.focused))
+            // Saved before there could be more than two panes: two, even.
+            if split.layout.isEmpty {
+                guard keys.count == 2 else { return nil }
+                return PaneLayout(keys: keys, split: split.direction, focused: Int(split.focused))
+            }
+            return PaneNode(saved: split.layout, keys: keys).map { PaneLayout(root: $0, focused: Int(split.focused)) }
         }
         hiddenSplits += saved.hiddenSplits.compactMap(layout)
         if let layout = saved.split.flatMap(layout) {
@@ -941,9 +921,9 @@ final class Workspace {
 
     func rebuildRows() {
         var rows = makeRows(all: false)
-        if panes.split != nil || !hiddenSplits.isEmpty {
+        if panes.isSplit || !hiddenSplits.isEmpty {
             for i in rows.indices where rows[i].active {
-                rows[i].pane = splitPane(rows[i].key, rows: rows)
+                rows[i].pane = splitPane(rows[i].key)
             }
         }
         let active = rows.filter(\.active)
@@ -959,49 +939,54 @@ final class Workspace {
             }
         }
         rows.sort { $0.group != $1.group ? $0.group < $1.group : $0.order > $1.order }
-        rows = pairSplits(rows)
+        rows = groupSplits(rows)
         visibleTabRows = rows.filter(\.active)
         if rows != self.rows { self.rows = rows }
         refreshStates()
     }
 
-    /// Where the session `key` is in a split, on screen or not. `rows` gives
-    /// the row of the session in the other pane.
-    private func splitPane(_ key: SessionKey, rows: [Row]) -> SplitPane? {
+    /// Where the session `key` is in a split, on screen or not.
+    private func splitPane(_ key: SessionKey) -> SplitPane? {
         guard let tab = tabs.first(where: { $0.shows(key) }) else { return nil }
-        let shown = panes.split != nil ? [panes] : []
+        let shown = panes.isSplit ? [panes] : []
         for (n, layout) in (shown + hiddenSplits).enumerated() {
-            guard let direction = layout.split, let i = layout.keys.firstIndex(of: tab.key) else { continue }
-            let other = layout.keys[1 - i].flatMap { k in tabs.first { $0.key == k } }
-            let partner = other.flatMap { o in rows.first { o.shows($0.key) }?.key }
-            return SplitPane(direction: direction, index: i, partner: partner, shown: n < shown.count)
+            guard let i = layout.keys.firstIndex(of: tab.key) else { continue }
+            return SplitPane(group: n, index: i, frames: layout.unitFrames, shown: n < shown.count)
         }
         return nil
     }
 
-    /// Puts the two sessions of each split next to each other, left or top
-    /// first, where the first of them is in the list.
-    private func pairSplits(_ rows: [Row]) -> [Row] {
-        guard rows.contains(where: { $0.pane?.partner != nil }) else { return rows }
+    /// Puts the sessions of each split next to each other, in pane order,
+    /// where the first of them is in the list, and boxes them together.
+    private func groupSplits(_ rows: [Row]) -> [Row] {
+        guard rows.contains(where: { $0.pane != nil }) else { return rows }
         var placed = Set<SessionKey>()
-        var paired: [Row] = []
+        var grouped: [Row] = []
         for row in rows where !placed.contains(row.key) {
             var group = [row]
-            if let pane = row.pane, let other = rows.first(where: { $0.key == pane.partner }), !placed.contains(other.key) {
-                if pane.index == 0 { group.append(other) } else { group.insert(other, at: 0) }
+            if let pane = row.pane {
+                group = rows.filter { $0.pane?.group == pane.group && !placed.contains($0.key) }
+                    .sorted { $0.pane!.index < $1.pane!.index }
             }
             for r in group {
                 placed.insert(r.key)
-                paired.append(r)
+                grouped.append(r)
             }
         }
-        for i in paired.indices.dropLast()
-            where paired[i].pane?.partner == paired[i + 1].key && paired[i + 1].pane?.partner == paired[i].key
-        {
-            paired[i].box = .top
-            paired[i + 1].box = .bottom
+        var start = 0
+        while start < grouped.count {
+            var end = start
+            if let group = grouped[start].pane?.group {
+                while end + 1 < grouped.count, grouped[end + 1].pane?.group == group { end += 1 }
+            }
+            if end > start {
+                grouped[start].box = .top
+                for i in start + 1 ..< end { grouped[i].box = .middle }
+                grouped[end].box = .bottom
+            }
+            start = end + 1
         }
-        return paired
+        return grouped
     }
 
     private func place(_ cwd: String) -> String {
@@ -1055,7 +1040,7 @@ final class Workspace {
         if count != runningCount { runningCount = count }
         let linked = currentTab?.linked
         if linked != currentLinked { currentLinked = linked }
-        let other = otherTab?.linked
+        let other = otherTabs.compactMap(\.linked)
         if other != otherLinked { otherLinked = other }
         // All agents count, even outside the shown panes or list filters.
         // Shell commands and programs left running do not count as agents.
@@ -1077,10 +1062,10 @@ final class Workspace {
         key == current || key == currentLinked
     }
 
-    /// True if the session shows in the pane the user does not work in.
+    /// True if the session shows in a pane on screen the user does not
+    /// work in.
     func isInOtherPane(_ key: SessionKey) -> Bool {
-        guard let other = panes.other else { return false }
-        return key == other || key == otherLinked
+        panes.others.contains(key) || otherLinked.contains(key)
     }
 
     // MARK: - Starting and switching
@@ -1187,7 +1172,7 @@ final class Workspace {
             split.focused = split.keys.firstIndex(of: r.key) ?? split.focused
             var hidden = hiddenSplits
             hidden.remove(at: i)
-            if panes.split != nil { hidden.append(panes) }
+            if panes.isSplit { hidden.append(panes) }
             hiddenSplits = hidden
             panes = split
         } else {
@@ -1200,12 +1185,17 @@ final class Workspace {
     /// Frees the focused pane for a session from outside the split on
     /// screen: the split is hidden, as it is, and one pane takes its place.
     /// An empty pane of a split is free already, except for a git tab
-    /// (`alone`), which never goes into a split: that split ends, and its
-    /// other tab runs on in the list.
+    /// (`alone`), which never goes into a split: the split is hidden
+    /// without that empty pane, or ends if one pane is left, whose tab runs
+    /// on in the list.
     private func makeRoom(alone: Bool = false) {
-        guard panes.split != nil else { return }
+        guard panes.isSplit else { return }
         if current == nil {
-            if alone { panes = PaneLayout() }
+            guard alone else { return }
+            var rest = panes
+            rest.remove(rest.focused)
+            if rest.isSplit { hiddenSplits.append(rest) }
+            panes = PaneLayout()
             return
         }
         hiddenSplits.append(panes)
@@ -1457,41 +1447,44 @@ final class Workspace {
         panes.keys.contains(key) || hiddenSplits.contains { $0.keys.contains(key) }
     }
 
-    /// Ends the hidden split that holds the tab `key`. The other tab runs
-    /// on, on its own.
+    /// Takes the tab `key` out of the hidden split that holds it. The other
+    /// panes take its room; with one left, or none with a tab, the split
+    /// ends, and its tab runs on, on its own.
     private func endHiddenSplit(with key: SessionKey) {
         guard hiddenSplits.contains(where: { $0.keys.contains(key) }) else { return }
-        hiddenSplits.removeAll { $0.keys.contains(key) }
+        hiddenSplits = hiddenSplits.compactMap { layout in
+            guard let i = layout.keys.firstIndex(of: key) else { return layout }
+            var rest = layout
+            rest.remove(i)
+            return rest.isSplit && rest.keys.contains { $0 != nil } ? rest : nil
+        }
     }
 
     // MARK: - Splitting
 
-    /// Splits the pane area in two. The new pane gets the focus and a new
-    /// shell in the folder of the shown tab; ⌘N there starts an agent in its
-    /// place. Already split, it turns the split to `direction`. A git tab
-    /// is not split: it always shows on its own.
+    /// How big the pane area is on screen, for `canSplit`. Zero until it
+    /// is laid out.
+    @ObservationIgnored var paneAreaSize = CGSize.zero
+    /// The least a pane can be after a split, header included.
+    static let minPaneSize = CGSize(width: 160, height: 110)
+
+    /// Splits the focused pane in two, as Ghostty and iTerm2 do. The new
+    /// pane, right of or below it, gets the focus and a new shell in the
+    /// folder of the shown tab; ⌘N there starts an agent in its place. A
+    /// git tab is not split: it always shows on its own. Nor is a pane too
+    /// small for two.
     func split(_ direction: SplitDirection) {
-        guard panes.split == nil else {
-            panes.split = direction
+        guard !showsGitTab else { return }
+        guard canSplit(direction) else {
+            setStatus("The pane is too small to split \(direction == .right ? "right" : "down").")
             return
         }
-        guard canSplit else { return }
         let cwd = shownFolder
-        panes = PaneLayout(keys: [current, nil], split: direction, focused: 1)
+        panes.split(panes.focused, direction)
         // Like the shell that replaces an agent that quit, it goes away if
         // the user moves on without typing into it.
         if start(.shell, resume: nil, cwd: cwd, title: Launch.shellName) {
             tabs.last?.placeholder = true
-        }
-    }
-
-    /// What ⌘D and ⇧⌘D do: splits the pane that way, turns the split, or
-    /// unsplits it if it is split that way already.
-    func toggleSplit(_ direction: SplitDirection) {
-        if panes.split == direction {
-            unsplit()
-        } else {
-            split(direction)
         }
     }
 
@@ -1500,95 +1493,145 @@ final class Workspace {
         panes.keys.contains { $0?.agent == .git }
     }
 
-    /// ⌘D and ⇧⌘D split the pane, turn the split or end it: all but while
-    /// a git tab shows, which is never in a split.
-    var canSplit: Bool {
-        panes.split != nil || current?.agent != .git
+    /// ⌘D and ⇧⌘D split the focused pane: all but while a git tab shows,
+    /// which is never in a split, or when the pane is too small for two.
+    func canSplit(_ direction: SplitDirection) -> Bool {
+        !showsGitTab && hasRoom(toSplit: panes.focused, direction, in: panes)
     }
 
-    /// False for a git tab, which is never in a split. With one pane, also
-    /// false for the session shown in it, which can't be split off from
-    /// itself, and for any while that is a git tab.
-    func canOpenInSplit(_ key: SessionKey) -> Bool {
-        guard key.agent != .git else { return false }
-        return panes.split != nil || !isCurrent(key) && current?.agent != .git
+    /// Pane `i` of `layout`, the one on screen by default, is big enough to
+    /// split `direction`, as far as we know.
+    func hasRoom(toSplit i: Int, _ direction: SplitDirection, in layout: PaneLayout? = nil) -> Bool {
+        guard paneAreaSize.width > 0, paneAreaSize.height > 0 else { return true }
+        let frames = (layout ?? panes).unitFrames
+        guard frames.indices.contains(i) else { return false }
+        let size = CGSize(width: frames[i].width * paneAreaSize.width, height: frames[i].height * paneAreaSize.height)
+        return direction == .right
+            ? size.width >= 2 * Self.minPaneSize.width && size.height >= Self.minPaneSize.height
+            : size.height >= 2 * Self.minPaneSize.height && size.width >= Self.minPaneSize.width
     }
 
-    /// Shows the session in a pane of a split `direction`, the right or
-    /// bottom one unless `pane` is 0, and works there. A running session
-    /// moves there, and a hidden split it was in ends; others are resumed
-    /// there. If it is in the other pane already, the two trade places.
-    func openInSplit(_ key: SessionKey, _ direction: SplitDirection, pane: Int = 1) {
-        guard canOpenInSplit(key), pane == 0 || pane == 1 else { return }
+    /// The session can go into a new pane next to pane `pane`, the focused
+    /// one unless given. Not a git tab, which is never in a split, nor any
+    /// while one shows, nor the session in that pane, which can't be split
+    /// off from itself.
+    func canOpenInSplit(_ key: SessionKey, beside pane: Int? = nil) -> Bool {
+        guard key.agent != .git, !showsGitTab else { return false }
+        let pane = pane ?? panes.focused
+        guard panes.keys.indices.contains(pane) else { return false }
+        return !shows(pane: pane, key)
+    }
+
+    /// The tab in pane `pane` shows the session.
+    private func shows(pane: Int, _ key: SessionKey) -> Bool {
+        guard let shown = panes.keys[pane] else { return false }
+        return tabs.first { $0.key == shown }?.shows(key) == true
+    }
+
+    /// Splits pane `pane`, the focused one unless given, `direction`, and
+    /// shows the session in the new pane, which gets the focus: right of it
+    /// or below it, or `before` it. A running session moves there, from a
+    /// pane on screen or from a hidden split; others are resumed there.
+    func openInSplit(_ key: SessionKey, _ direction: SplitDirection, before: Bool = false, beside pane: Int? = nil) {
+        guard canOpenInSplit(key, beside: pane) else { return }
         let running = tabs.first { $0.shows(key) && $0.isRunning }
         var mode = ResumeMode.resume
         if running == nil {
             guard let chosen = resumeMode(key) else { return }
             mode = chosen
         }
+        let old = panes
+        var layout = panes
+        if let pane { layout.focused = pane }
+        if let r = running, let i = layout.keys.firstIndex(of: r.key) { layout.remove(i) }
+        guard hasRoom(toSplit: layout.focused, direction, in: layout) else {
+            setStatus("The pane is too small to split \(direction == .right ? "right" : "down").")
+            return
+        }
+        layout.split(layout.focused, direction, before: before)
         if let r = running { endHiddenSplit(with: r.key) }
-        if panes.split == nil {
-            let before = panes
-            var keys = [current, current]
-            keys[pane] = nil
-            panes = PaneLayout(keys: keys, split: direction, focused: pane)
-            if let r = running {
-                current = r.key
-            } else {
-                resume(key, mode)
-                // It could not be resumed, e.g. its folder is gone.
-                guard current != nil else {
-                    panes = before
-                    return
-                }
-            }
-        } else if let r = running, panes.keys[1 - pane] == r.key {
-            panes.keys.reverse()
-            panes.split = direction
-            panes.focused = pane
+        panes = layout
+        if let r = running {
+            current = r.key
         } else {
-            panes.split = direction
-            panes.focused = pane
-            if let r = running {
-                current = r.key
-            } else {
-                resume(key, mode)
+            resume(key, mode)
+            // It could not be resumed, e.g. its folder is gone.
+            guard current != nil else {
+                panes = old
+                return
             }
         }
         prune()
         if currentTab?.shows(key) == true { selection = key }
     }
 
-    /// Back to one pane, with the focused pane's tab, or the other one's if
-    /// the focused pane is empty. The tab that goes off screen keeps
+    /// Shows the session in pane `pane` of the split on screen, which gets
+    /// the focus. One in another pane trades places with that pane's tab;
+    /// any other running session moves there, and the tab that was there
+    /// runs on in the list. Others are resumed there.
+    func openInPane(_ key: SessionKey, _ pane: Int) {
+        guard panes.isSplit, canOpenInSplit(key, beside: pane) else { return }
+        let running = tabs.first { $0.shows(key) && $0.isRunning }
+        if let r = running, let other = panes.keys.firstIndex(of: r.key) {
+            var layout = panes
+            var keys = layout.keys
+            keys.swapAt(pane, other)
+            layout.keys = keys
+            layout.focused = pane
+            panes = layout
+        } else if let r = running {
+            endHiddenSplit(with: r.key)
+            panes.focused = pane
+            current = r.key
+        } else {
+            guard let mode = resumeMode(key) else { return }
+            panes.focused = pane
+            resume(key, mode)
+        }
+        prune()
+        if currentTab?.shows(key) == true { selection = key }
+    }
+
+    /// Back to one pane, with the focused pane's tab, or with the first
+    /// tab if the focused pane is empty. The tabs that go off screen keep
     /// running, in the list.
     func unsplit() {
-        guard panes.split != nil else { return }
-        let hadFocus = [currentTab, otherTab].contains { $0?.content.isFocused == true }
-        dropPane(current == nil ? panes.focused : 1 - panes.focused)
+        guard panes.isSplit else { return }
+        let hadFocus = panes.keys.contains { key in tabs.first { $0.key == key }?.content.isFocused == true }
+        let keep = current ?? panes.keys.compactMap(\.self).first
+        let moved = keep != current
+        panes = PaneLayout(keys: [keep])
+        if moved, let r = currentTab { selection = r.linked ?? r.key }
         prune()
         if hadFocus { focusTerminal?() }
     }
 
-    /// Moves the line between the panes. `ratio` is the left or top pane's
-    /// share.
-    func setRatio(_ ratio: CGFloat) {
-        guard panes.split != nil else { return }
-        panes.ratio = min(max(ratio, 0.15), 0.85)
+    /// Moves the line of the split at `path`, the whole pane area's by
+    /// default. `ratio` is its left or top part's share.
+    func setRatio(_ ratio: CGFloat, at path: [Int] = []) {
+        guard panes.isSplit else { return }
+        panes.root = panes.root.setting(ratio: min(max(ratio, 0.1), 0.9), at: path)
     }
 
-    /// Ends the split without pane `i`. The other pane fills the space and
-    /// gets the focus.
+    /// Makes the panes share the space evenly, row by row and column by
+    /// column.
+    func evenPanes() {
+        guard panes.isSplit else { return }
+        panes.root = panes.root.evened
+    }
+
+    /// Drops pane `i` from the split. The other panes fill the space, and
+    /// its neighbor gets the focus if it had it.
     private func dropPane(_ i: Int) {
         let moved = panes.focused == i
-        panes = PaneLayout(keys: [panes.keys[1 - i]])
+        panes.remove(i)
         if moved, let r = currentTab { selection = r.linked ?? r.key }
     }
 
     /// Makes pane `i` the one the user works in, and moves the keyboard to
     /// its terminal, or to the list if it has none.
     func focusPane(_ i: Int) {
-        guard panes.split != nil, panes.keys.indices.contains(i) else { return }
+        guard panes.isSplit, panes.keys.indices.contains(i) else { return }
         if panes.focused != i {
             panes.focused = i
             if let r = currentTab { selection = r.linked ?? r.key }
@@ -1596,8 +1639,16 @@ final class Workspace {
         focusTerminal?()
     }
 
-    func focusOtherPane() {
-        focusPane(1 - panes.focused)
+    /// Goes to the next pane, or the previous one, in pane order, around.
+    func focusNextPane(_ delta: Int = 1) {
+        guard panes.isSplit else { return }
+        focusPane((panes.focused + delta + panes.count) % panes.count)
+    }
+
+    /// Goes to the pane next to the focused one on `side`, if there is one.
+    func focusPane(_ side: PaneSide) {
+        guard let i = panes.neighbor(of: panes.focused, side) else { return }
+        focusPane(i)
     }
 
     /// The user clicked into the terminal of a tab: its pane becomes the
@@ -1765,7 +1816,7 @@ final class Workspace {
             tabs.remove(at: i)
             if key.agent == .shell {
                 // Like closing a terminal tab, or a split.
-                if panes.split != nil {
+                if panes.isSplit {
                     dropPane(pane)
                     if hadFocus { focusTerminal?() }
                 } else {
@@ -1828,7 +1879,7 @@ final class Workspace {
         tabs.remove(at: i)
         // With a hidden split, the shell it opened if nobody typed in it.
         prune()
-        if let pane, panes.split != nil {
+        if let pane, panes.isSplit {
             dropPane(pane)
             rebuildRows()
             if wasShown { focusTerminal?() }

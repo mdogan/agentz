@@ -285,14 +285,14 @@ struct SidebarView: View {
                         .filter { $0.group == 0 && $1.group == 1 }.map(\.0.key))
                     ForEach(workspace.rows) { row in
                         item(row)
-                            // The two rows of a split share one box.
+                            // The rows of a split share one box.
                             .overlay {
-                                if let half = row.box {
-                                    BoxHalfShape(half: half)
+                                if let part = row.box {
+                                    BoxPartShape(part: part)
                                         .stroke(row.pane?.shown == true ? look.accent.opacity(0.6) : look.faint, lineWidth: 1)
                                         .padding(.horizontal, -3)
-                                        .padding(.top, half == .top ? -3 : -1)
-                                        .padding(.bottom, half == .bottom ? -3 : -1)
+                                        .padding(.top, part == .top ? -3 : -1)
+                                        .padding(.bottom, part == .bottom ? -3 : -1)
                                         .allowsHitTesting(false)
                                 }
                             }
@@ -609,19 +609,26 @@ struct SidebarView: View {
     }
 }
 
-/// One half of the box around a split's two rows. The top half has no
-/// bottom edge and the bottom half no top edge, so together they make one
-/// box.
-private struct BoxHalfShape: Shape {
-    let half: BoxHalf
+/// One part of the box around the rows of a split's sessions. The top part
+/// has no bottom edge, the bottom part no top edge, and a middle part only
+/// its sides, so together they make one box.
+private struct BoxPartShape: Shape {
+    let part: BoxPart
 
     func path(in rect: CGRect) -> Path {
         // Inside the rect, so the line is not cut off.
         let r = rect.insetBy(dx: 0.5, dy: 0)
-        let radius: CGFloat = 10
-        let closed = half == .top ? r.minY + 0.5 : r.maxY - 0.5
-        let open = half == .top ? r.maxY : r.minY
         var path = Path()
+        guard part != .middle else {
+            path.move(to: CGPoint(x: r.minX, y: r.minY))
+            path.addLine(to: CGPoint(x: r.minX, y: r.maxY))
+            path.move(to: CGPoint(x: r.maxX, y: r.minY))
+            path.addLine(to: CGPoint(x: r.maxX, y: r.maxY))
+            return path
+        }
+        let radius: CGFloat = 10
+        let closed = part == .top ? r.minY + 0.5 : r.maxY - 0.5
+        let open = part == .top ? r.maxY : r.minY
         path.move(to: CGPoint(x: r.minX, y: open))
         path.addArc(tangent1End: CGPoint(x: r.minX, y: closed), tangent2End: CGPoint(x: r.maxX, y: closed), radius: radius)
         path.addArc(tangent1End: CGPoint(x: r.maxX, y: closed), tangent2End: CGPoint(x: r.maxX, y: open), radius: radius)
@@ -705,9 +712,7 @@ private struct RowView: View {
                             .accessibilityLabel("Edit note")
                     }
                     if let pane = row.pane {
-                        Image(systemName: pane.symbol)
-                            .font(.system(size: 10))
-                            .foregroundStyle(pane.shown ? look.accent : look.secondary)
+                        SplitPaneIcon(pane: pane, color: pane.shown ? look.accent : look.secondary)
                             .help(pane.help)
                     }
                     if row.bookmarked {
@@ -1076,24 +1081,49 @@ private struct PullRequestLink: View {
 }
 
 extension SplitPane {
-    /// A window with this pane's half filled in.
-    var symbol: String {
-        switch (direction, index) {
-        case (.right, 0): "rectangle.lefthalf.filled"
-        case (.right, _): "rectangle.righthalf.filled"
-        case (.down, 0): "rectangle.tophalf.filled"
-        case (.down, _): "rectangle.bottomhalf.filled"
+    /// Where the pane is, e.g. "top right": by its edges that are the pane
+    /// area's.
+    var place: String {
+        let f = frames[index]
+        let close: CGFloat = 0.0001
+        func side(_ low: Bool, _ high: Bool, _ lowName: String, _ highName: String) -> String? {
+            switch (low, high) {
+            case (true, true): nil
+            case (true, false): lowName
+            case (false, true): highName
+            case (false, false): "middle"
+            }
         }
+        let horizontal = side(f.minX < close, f.maxX > 1 - close, "left", "right")
+        let vertical = side(f.maxY > 1 - close, f.minY < close, "top", "bottom")
+        let parts = [vertical, horizontal].compactMap(\.self)
+        return parts == ["middle", "middle"] ? "middle" : parts.joined(separator: " ")
     }
 
     var help: String {
-        let side = switch (direction, index) {
-        case (.right, 0): "left"
-        case (.right, _): "right"
-        case (.down, 0): "top"
-        case (.down, _): "bottom"
+        shown ? "In the \(place) pane of the split on screen" : "In the \(place) pane of a split. Pick it to show the split."
+    }
+}
+
+/// A small map of a split: each pane's outline, with this row's filled in.
+private struct SplitPaneIcon: View {
+    let pane: SplitPane
+    let color: Color
+
+    var body: some View {
+        Canvas { context, size in
+            for (i, f) in pane.frames.enumerated() {
+                // y goes down here.
+                let r = CGRect(x: f.minX * size.width, y: (1 - f.maxY) * size.height,
+                               width: f.width * size.width, height: f.height * size.height)
+                    .insetBy(dx: 0.75, dy: 0.75)
+                let path = Path(roundedRect: r, cornerRadius: 1.5)
+                if i == pane.index { context.fill(path, with: .color(color)) }
+                context.stroke(path, with: .color(color), lineWidth: 1)
+            }
         }
-        return shown ? "In the \(side) pane of the split on screen" : "In the \(side) pane of a split. Pick it to show the split."
+        .frame(width: 14, height: 10)
+        .accessibilityHidden(true)
     }
 }
 
@@ -1309,7 +1339,7 @@ private struct Bar: View {
 struct EmptyPaneView: View {
     let workspace: Workspace
     let look: Look
-    /// Which pane it fills: 0, or 1 for the second pane of a split.
+    /// Which pane it fills, in pane order.
     let pane: Int
 
     var body: some View {
@@ -1352,7 +1382,8 @@ struct EmptyPaneView: View {
                     hint("⌘N", "New Claude session")
                     hint("⇧⌘N", "New Codex session")
                     hint("⌘T", "New shell")
-                    hint("⌘D / ⇧⌘D", "Split the pane right / down, or unsplit")
+                    hint("⌘D / ⇧⌘D", "Split the pane right / down")
+                    hint("⌥⌘ arrows", "Go to the pane on that side")
                     hint("⇧⌘I", "Show all sessions, or only today's")
                     hint("⌘O", "Pick the folder these start in")
                 }

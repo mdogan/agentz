@@ -373,10 +373,9 @@ private func userIdleTime() -> TimeInterval {
     return CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: any)
 }
 
-/// The window's buttons, in the top right pane's header. The split buttons each do what their View
-/// menu item does: split the pane that way, turn the split, or unsplit it.
-/// The one for the current split is filled in. The last one shows or hides
-/// the Changes panel.
+/// The window's buttons, in the top right pane's header. The split buttons
+/// each do what their View menu item does: split the focused pane that
+/// way. The last one shows or hides the Changes panel.
 private struct SplitButtons: View {
     let workspace: Workspace
     let look: Look
@@ -456,26 +455,27 @@ private struct SplitButton: View {
     let direction: SplitDirection
     @State private var hovered = false
 
-    private var on: Bool { workspace.panes.split == direction }
     private var title: String { direction == .right ? "Split Right" : "Split Down" }
     private var keys: String { direction == .right ? "⌘D" : "⇧⌘D" }
     private var icon: String { direction == .right ? "rectangle.split.2x1" : "rectangle.split.1x2" }
 
     var body: some View {
-        Button { workspace.toggleSplit(direction) } label: {
-            Image(systemName: on ? icon + ".fill" : icon)
+        // The pane's size is not watched; one too small for two says so.
+        let enabled = !workspace.showsGitTab
+        Button { workspace.split(direction) } label: {
+            Image(systemName: icon)
                 .font(.system(size: 15))
-                .foregroundStyle(on ? look.accent : look.secondary)
+                .foregroundStyle(look.secondary)
                 .frame(width: PaneViewController.buttonWidth, height: PaneViewController.buttonHeight)
                 .background(hovered ? look.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .disabled(!workspace.canSplit)
-        .opacity(workspace.canSplit ? 1 : 0.4)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
         .onHover { hovered = $0 }
-        .help(!workspace.canSplit ? "A git tab shows on its own" : on ? "Unsplit (\(keys))" : "\(title) (\(keys))")
-        .accessibilityLabel(on ? "Unsplit" : title)
+        .help(enabled ? "\(title) (\(keys))" : "A git tab shows on its own")
+        .accessibilityLabel(title)
     }
 }
 
@@ -500,7 +500,7 @@ struct PaneHeader: View {
         let tree = known ?? otherTree
         let branch = tree.map { $0.branch ?? "Detached at " + $0.head.prefix(8) } ?? row?.branch
         // Only a split has a pane to pick, so only then is one marked.
-        let focused = workspace.panes.split != nil && pane == workspace.panes.focused
+        let focused = workspace.panes.isSplit && pane == workspace.panes.focused
         let chrome = PaneChrome.shared
         // Not a button: the header is where the window is dragged from, as
         // a title bar is. `PaneHeaderView` takes its clicks.
@@ -515,8 +515,8 @@ struct PaneHeader: View {
         .lineLimit(1)
         // Room for the window's close, minimize and zoom buttons on the
         // left, and for the buttons on the right.
-        .padding(.leading, chrome.leading[pane])
-        .padding(.trailing, chrome.trailing[pane])
+        .padding(.leading, chrome.leading.indices.contains(pane) ? chrome.leading[pane] : 8)
+        .padding(.trailing, chrome.trailing.indices.contains(pane) ? chrome.trailing[pane] : 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Look.shared.sidebar)
         .overlay(alignment: .bottom) { Rectangle().fill(focused ? Look.shared.accent : Look.shared.divider).frame(height: focused ? 2 : 1) }
@@ -550,8 +550,8 @@ struct PaneHeader: View {
 final class PaneChrome {
     static let shared = PaneChrome()
     /// The headers' padding, for each pane.
-    var leading: [CGFloat] = [8, 8]
-    var trailing: [CGFloat] = [8, 8]
+    var leading: [CGFloat] = [8]
+    var trailing: [CGFloat] = [8]
     /// More room in a git tab's bar, which has its own padding. A git tab
     /// is always on its own, in the first pane.
     var gitBarLeading: CGFloat = 0
@@ -562,6 +562,9 @@ final class PaneChrome {
     }
 
     func set(_ value: CGFloat, _ key: ReferenceWritableKeyPath<PaneChrome, [CGFloat]>, _ i: Int) {
+        if self[keyPath: key].count <= i {
+            self[keyPath: key] += Array(repeating: 8, count: i + 1 - self[keyPath: key].count)
+        }
         if self[keyPath: key][i] != value { self[keyPath: key][i] = value }
     }
 }
@@ -590,11 +593,13 @@ final class PaneHeaderView: PaneHostingView<PaneHeader> {
 }
 
 /// Holds every terminal view, so hidden ones keep their size and keep
-/// running. Only the ones in the panes are visible: one, or two after a
-/// split, with a line between them.
+/// running. Only the ones in the panes are visible: one, or several after
+/// splitting, with a line between each two parts of a split.
 ///
 /// The terminal views never move to another parent view; a split only
-/// changes their frames.
+/// changes their frames. The views each pane has of its own, its header,
+/// buttons and the like, are made as more panes need them, and hidden while
+/// there are fewer.
 @MainActor
 final class PaneViewController: NSViewController {
     private let workspace: Workspace
@@ -603,54 +608,47 @@ final class PaneViewController: NSViewController {
     /// The terminal views, under everything else.
     private let terminals = NSView()
     private let editNote: (SessionKey) -> Void
-    private let noteButtons = [NSButton(), NSButton()]
-    private let zedButtons = [NSButton(), NSButton()]
-    private let gitButtons = [NSButton(), NSButton()]
+    private var noteButtons: [NSButton] = []
+    private var zedButtons: [NSButton] = []
+    private var gitButtons: [NSButton] = []
     /// One per pane, shown while the pane has no terminal.
-    private let placeholders: [PaneHostingView<EmptyPaneView>]
-    private let headers: [PaneHeaderView]
+    private var placeholders: [PaneHostingView<EmptyPaneView>] = []
+    private var headers: [PaneHeaderView] = []
     /// The model pickers, in the middle of the headers.
-    private let pickers: [ModelPickerView]
+    private var pickers: [ModelPickerView] = []
+    /// Fade the panes the user does not work in, as Ghostty does.
+    private var fades: [FadeView] = []
+    /// One per split, parent first.
+    private var dividers: [PaneDivider] = []
     /// The window's buttons: the split buttons and the Changes button, in
     /// the header of the pane at the top right, or in a git tab's bar.
     var windowButtons: NSView? {
         didSet {
             oldValue?.removeFromSuperview()
             _ = view
-            if let windowButtons { container.addSubview(windowButtons, positioned: .below, relativeTo: divider) }
+            if let windowButtons { container.addSubview(windowButtons, positioned: .below, relativeTo: dividers.first ?? container.highlight) }
             layoutPanes()
         }
     }
 
     /// The line between the pane's Note, Zed and Git buttons and the
-    /// window's.
+    /// window's. Views of each pane go below or above it, so they stack in
+    /// the right order however late they are made.
     private let buttonsLine = NSView()
-    /// Fades the pane the user does not work in, as Ghostty does.
-    private let fade = FadeView()
-    private let divider = PaneDivider()
-    /// Where the divider is while it is dragged. The split takes it when
-    /// the drag ends.
-    private var draggedRatio: CGFloat?
+    /// The split whose line is dragged, and where to. The split takes it
+    /// when the drag ends.
+    private var dragged: (path: [Int], ratio: CGFloat)?
     /// A session from the list is dragged over the pane area.
     var onSessionDrag: (() -> Void)?
+    private var fadeColor = NSColor.clear
+    private var dividerColor = NSColor.separatorColor
+    private var dividerThickColor = NSColor.separatorColor
 
     init(workspace: Workspace, look: Look, editNote: @escaping (SessionKey) -> Void) {
         self.workspace = workspace
         self.look = look
         self.editNote = editNote
-        headers = [0, 1].map { PaneHeaderView(rootView: PaneHeader(workspace: workspace, pane: $0)) }
-        pickers = [0, 1].map { ModelPickerView(rootView: ModelPicker(workspace: workspace, pane: $0)) }
-        placeholders = [0, 1].map { PaneHostingView(rootView: EmptyPaneView(workspace: workspace, look: look, pane: $0)) }
         super.init(nibName: nil, bundle: nil)
-        for (i, header) in headers.enumerated() {
-            header.onClick = { [weak workspace] in workspace?.focusPane(i) }
-        }
-        for (i, picker) in pickers.enumerated() {
-            // Not during a layout pass, which may have asked for the size.
-            picker.rootView = ModelPicker(workspace: workspace, pane: i) { [weak self] _ in
-                DispatchQueue.main.async { self?.layoutPanes() }
-            }
-        }
     }
 
     @available(*, unavailable)
@@ -671,21 +669,47 @@ final class PaneViewController: NSViewController {
         terminals.frame = container.bounds
         terminals.autoresizingMask = [.width, .height]
         container.addSubview(terminals)
-        for placeholder in placeholders {
-            container.addSubview(placeholder)
-        }
-        container.addSubview(fade)
-        for header in headers { container.addSubview(header) }
-        for picker in pickers { container.addSubview(picker) }
         buttonsLine.wantsLayer = true
         buttonsLine.isHidden = true
         container.addSubview(buttonsLine)
-        for (buttons, name, symbol, label, action) in [
-            (noteButtons, "note", "square.and.pencil", "Add Note", #selector(openNote(_:))),
-            (zedButtons, "zed", "chevron.left.forwardslash.chevron.right", "Open in Zed", #selector(openZed(_:))),
-            (gitButtons, "git", "arrow.triangle.branch", "Open Git", #selector(openGit(_:))),
-        ] {
-            for (i, button) in buttons.enumerated() {
+        container.addSubview(container.highlight)
+        container.target = { [weak self] key, point in self?.dropTarget(key, at: point)?.frame }
+        container.drop = { [weak self] key, point in self?.drop(key, at: point) }
+        container.entered = { [weak self] in self?.onSessionDrag?() }
+        view = root
+        makePaneViews(1)
+        restyle()
+    }
+
+    /// Makes the views of each pane, up to `count` panes. From bottom to
+    /// top: terminals, placeholders, fades, headers, pickers, the line,
+    /// buttons, the window's buttons, dividers, the drop highlight.
+    private func makePaneViews(_ count: Int) {
+        while headers.count < count {
+            let i = headers.count
+            let placeholder = PaneHostingView(rootView: EmptyPaneView(workspace: workspace, look: look, pane: i))
+            container.addSubview(placeholder, positioned: .above, relativeTo: terminals)
+            placeholders.append(placeholder)
+            let fade = FadeView()
+            fade.color = fadeColor
+            container.addSubview(fade, positioned: .below, relativeTo: headers.first ?? buttonsLine)
+            fades.append(fade)
+            let header = PaneHeaderView(rootView: PaneHeader(workspace: workspace, pane: i))
+            header.onClick = { [weak workspace] in workspace?.focusPane(i) }
+            container.addSubview(header, positioned: .below, relativeTo: pickers.first ?? buttonsLine)
+            headers.append(header)
+            // Not during a layout pass, which may have asked for the size.
+            let picker = ModelPickerView(rootView: ModelPicker(workspace: workspace, pane: i) { [weak self] _ in
+                DispatchQueue.main.async { self?.layoutPanes() }
+            })
+            container.addSubview(picker, positioned: .below, relativeTo: buttonsLine)
+            pickers.append(picker)
+            for (name, symbol, label, action) in [
+                ("note", "square.and.pencil", "Add Note", #selector(openNote(_:))),
+                ("zed", "chevron.left.forwardslash.chevron.right", "Open in Zed", #selector(openZed(_:))),
+                ("git", "arrow.triangle.branch", "Open Git", #selector(openGit(_:))),
+            ] {
+                let button = NSButton()
                 button.tag = i
                 button.identifier = NSUserInterfaceItemIdentifier("session-\(name)-\(i)")
                 button.title = ""
@@ -698,63 +722,100 @@ final class PaneViewController: NSViewController {
                 button.layer?.cornerRadius = 5
                 button.toolTip = label
                 button.setAccessibilityLabel(label)
+                button.contentTintColor = NSColor(look.secondary)
                 button.target = self
                 button.action = action
                 button.isHidden = true
-                container.addSubview(button)
+                container.addSubview(button, positioned: .above, relativeTo: buttonsLine)
+                switch name {
+                case "note": noteButtons.append(button)
+                case "zed": zedButtons.append(button)
+                default: gitButtons.append(button)
+                }
             }
         }
-        container.addSubview(divider)
-        container.addSubview(container.highlight)
-        divider.onDrag = { [weak self] point in self?.moveDivider(to: point) }
-        divider.onDragEnd = { [weak self] in
-            guard let self, let ratio = draggedRatio else { return }
-            draggedRatio = nil
-            workspace.setRatio(ratio)
-        }
-        divider.onReset = { [weak self] in self?.workspace.setRatio(0.5) }
-        container.target = { [weak self] key, point in self?.dropTarget(key, at: point)?.frame }
-        container.drop = { [weak self] key, point in self?.drop(key, at: point) }
-        container.entered = { [weak self] in self?.onSessionDrag?() }
-        view = root
-        restyle()
     }
 
-    /// Where a session dragged from the list to `point` would go. With one
-    /// pane, to the edge it is nearest, splitting the pane that way; on an
-    /// empty pane, there. In a split, to the pane under it. Nil where it
-    /// would not change anything.
-    private func dropTarget(_ key: SessionKey, at point: NSPoint) -> (frame: NSRect, pane: Int, direction: SplitDirection?)? {
+    /// Makes a divider for each split, up to `count` of them.
+    private func makeDividers(_ count: Int) {
+        while dividers.count < count {
+            let divider = PaneDivider()
+            divider.color = dividerColor
+            divider.thickColor = dividerThickColor
+            divider.onDrag = { [weak self, weak divider] point in
+                guard let self, let divider else { return }
+                moveDivider(divider, to: point)
+            }
+            divider.onDragEnd = { [weak self] in
+                guard let self, let dragged else { return }
+                self.dragged = nil
+                workspace.setRatio(dragged.ratio, at: dragged.path)
+            }
+            divider.onReset = { [weak self, weak divider] in
+                guard let self, let divider else { return }
+                workspace.setRatio(0.5, at: divider.path)
+            }
+            container.addSubview(divider, positioned: .below, relativeTo: container.highlight)
+            dividers.append(divider)
+        }
+    }
+
+    /// How much of a pane, from each edge, splits it when a session is
+    /// dropped there. The middle puts the session in the pane.
+    static let dropEdge: CGFloat = 0.3
+
+    private enum DropPlace {
+        /// Shows the session as a click in the list does.
+        case open
+        /// Into the pane of a split.
+        case pane(Int)
+        /// Into a new pane, next to the pane.
+        case edge(Int, SplitDirection, before: Bool)
+    }
+
+    /// Where a session dragged from the list to `point` would go. Near a
+    /// pane's edge, into a new pane on that side of it; in its middle, into
+    /// the pane. On an empty single pane, there. Nil where it would not
+    /// change anything.
+    private func dropTarget(_ key: SessionKey, at point: NSPoint) -> (frame: NSRect, place: DropPlace)? {
         let layout = workspace.panes
         let b = container.bounds
         guard b.width > 0, b.height > 0 else { return nil }
-        if let split = layout.split {
-            // A git tab never goes into a split.
-            guard workspace.canOpenInSplit(key) else { return nil }
-            let rects = paneRects(split, ratio: layout.ratio)
-            guard let i = rects.firstIndex(where: { $0.contains(point) }) else { return nil }
-            if workspace.tabs.first(where: { $0.key == layout.keys[i] })?.shows(key) == true { return nil }
-            return (rects[i], i, split)
-        }
-        guard workspace.current != nil else { return (b, 0, nil) }
-        // Not the shown session itself, a git tab, or any next to one.
-        guard workspace.canOpenInSplit(key) else { return nil }
-        let fromLeft = point.x / b.width, fromTop = (b.height - point.y) / b.height
-        let edges: [(distance: CGFloat, direction: SplitDirection, pane: Int)] = [
-            (fromLeft, .right, 0), (1 - fromLeft, .right, 1), (fromTop, .down, 0), (1 - fromTop, .down, 1),
+        if !layout.isSplit, workspace.current == nil { return (b, .open) }
+        let rects = paneRects(layout)
+        guard let i = rects.firstIndex(where: { $0.contains(point) }) else { return nil }
+        let r = rects[i]
+        guard r.width > 0, r.height > 0 else { return nil }
+        let fromLeft = (point.x - r.minX) / r.width, fromTop = (r.maxY - point.y) / r.height
+        let edges: [(distance: CGFloat, direction: SplitDirection, before: Bool)] = [
+            (fromLeft, .right, true), (1 - fromLeft, .right, false), (fromTop, .down, true), (1 - fromTop, .down, false),
         ]
         let edge = edges.min { $0.distance < $1.distance }!
-        // A new split starts even.
-        return (paneRects(edge.direction, ratio: 0.5)[edge.pane], edge.pane, edge.direction)
+        if edge.distance < Self.dropEdge, workspace.hasRoom(toSplit: i, edge.direction) {
+            // Not the pane's own session, a git tab, or any next to one.
+            guard workspace.canOpenInSplit(key, beside: i) else { return nil }
+            // A new split starts even.
+            let halves = PaneNode.pane(nil).splitting(0, edge.direction, before: edge.before, key: nil)
+                .frames(in: r, line: PaneDivider.thickness)
+            return (halves[edge.before ? 0 : 1], .edge(i, edge.direction, before: edge.before))
+        }
+        if !layout.isSplit {
+            return workspace.isCurrent(key) ? nil : (r, .open)
+        }
+        guard workspace.canOpenInSplit(key, beside: i) else { return nil }
+        return (r, .pane(i))
     }
 
     private func drop(_ key: SessionKey, at point: NSPoint) {
         guard let target = dropTarget(key, at: point) else { return }
-        if let direction = target.direction {
-            workspace.openInSplit(key, direction, pane: target.pane)
-        } else {
+        switch target.place {
+        case .open:
             workspace.selection = key
             workspace.open(key)
+        case let .pane(i):
+            workspace.openInPane(key, i)
+        case let .edge(i, direction, before):
+            workspace.openInSplit(key, direction, before: before, beside: i)
         }
     }
 
@@ -774,7 +835,7 @@ final class PaneViewController: NSViewController {
             if (view.window?.firstResponder as? NSView)?.isDescendant(of: sub) == true { view.window?.makeFirstResponder(nil) }
             sub.removeFromSuperview()
         }
-        let rects = paneRects(layout.split, ratio: layout.ratio)
+        let rects = paneRects(layout)
         for tab in tabs {
             let v = tab.content.paneView
             let pane = layout.keys.firstIndex(of: tab.key)
@@ -786,7 +847,7 @@ final class PaneViewController: NSViewController {
                 terminals.addSubview(v)
             }
             // A hidden first responder hands the keyboard to the next view
-            // on screen, which may be the other pane's terminal. Its find
+            // on screen, which may be another pane's terminal. Its find
             // bar's field too.
             if pane == nil, tab.content.isFocused { view.window?.makeFirstResponder(nil) }
             tab.content.setVisible(pane != nil)
@@ -816,14 +877,17 @@ final class PaneViewController: NSViewController {
         return NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: max(0, rect.height - Self.headerHeight))
     }
 
-    /// Puts the shown terminals, the placeholders, the divider and the fade
-    /// where the panes are.
+    /// Puts the shown terminals, the placeholders, the dividers and the
+    /// fades where the panes are.
     func layoutPanes() {
-        let layout = workspace.panes
-        let rects = paneRects(layout.split, ratio: draggedRatio ?? layout.ratio)
-        let hasHeader = rects.indices.map { i in
-            !(layout.keys.indices.contains(i) && layout.keys[i]?.agent == .git)
-        }
+        guard isViewLoaded else { return }
+        var layout = workspace.panes
+        if let dragged { layout.root = layout.root.setting(ratio: dragged.ratio, at: dragged.path) }
+        let b = container.bounds
+        if b.width > 0, b.height > 0 { workspace.paneAreaSize = b.size }
+        let rects = paneRects(layout)
+        makePaneViews(rects.count)
+        let hasHeader = rects.indices.map { i in layout.keys[i]?.agent != .git }
         let contentRects = rects.indices.map { contentRect(rects[$0], header: hasHeader[$0]) }
         for (i, header) in headers.enumerated() {
             header.isHidden = i >= rects.count || !hasHeader[i]
@@ -833,7 +897,7 @@ final class PaneViewController: NSViewController {
         }
         let chrome = PaneChrome.shared
         // The pane at the window's top right has the window's buttons.
-        let corner = layout.split == .right ? 1 : 0
+        let corner = rects.indices.first { abs(rects[$0].maxX - b.maxX) < 0.5 && abs(rects[$0].maxY - b.maxY) < 0.5 } ?? 0
         var windowButtonsMinX: CGFloat?
         if let windowButtons {
             windowButtons.isHidden = corner >= rects.count
@@ -845,7 +909,7 @@ final class PaneViewController: NSViewController {
             }
         }
         // A git tab has the window's buttons in its bar.
-        let gitTab = layout.split == nil && !hasHeader[0]
+        let gitTab = !layout.isSplit && !hasHeader[0]
         chrome.set(gitTab ? windowButtons?.frame.width ?? 0 : 0, \.gitBarTrailing)
         chrome.set(rects.isEmpty ? 0 : max(windowControlsRoom(rects[0]) - 6, 0), \.gitBarLeading)
         buttonsLine.isHidden = true
@@ -881,11 +945,13 @@ final class PaneViewController: NSViewController {
                     right = buttonsLine.frame.minX - Self.buttonsLineGap
                 }
             }
+            // A pane too narrow for its buttons shows none.
+            let fits = right - 3 * width - 2 * Self.buttonGap >= rects[i].minX + 8
             for (offset, control) in [gitButtons[i], zedButtons[i], button].enumerated() {
-                control.isHidden = key == nil
+                control.isHidden = key == nil || !fits
                 control.frame = NSRect(x: right - width - CGFloat(offset) * step, y: y, width: width, height: height)
             }
-            let buttonsMinX = key == nil ? right : right - 3 * width - 2 * Self.buttonGap
+            let buttonsMinX = key == nil || !fits ? right : right - 3 * width - 2 * Self.buttonGap
             let leading = 8 + windowControlsRoom(rects[i])
             // In the middle of the header, if there is room for it and some
             // of the text on its left.
@@ -911,22 +977,27 @@ final class PaneViewController: NSViewController {
             placeholder.isHidden = !empty.contains(i)
             if !placeholder.isHidden, placeholder.frame != contentRects[i] { placeholder.frame = contentRects[i] }
         }
-        guard let split = layout.split else {
-            divider.isHidden = true
-            fade.isHidden = true
-            return
+        for (i, fade) in fades.enumerated() {
+            fade.isHidden = !layout.isSplit || i >= rects.count || i == layout.focused
+            if !fade.isHidden { fade.frame = rects[i] }
         }
-        divider.isHidden = false
-        divider.vertical = split == .right
-        // The line is in the middle of the divider, which is wider so it is
-        // easy to grab.
-        let grab: CGFloat = 3, line = PaneDivider.thickness(split)
-        divider.frame = switch split {
-        case .right: NSRect(x: rects[0].maxX - grab, y: 0, width: line + 2 * grab, height: container.bounds.height)
-        case .down: NSRect(x: 0, y: rects[1].maxY - grab, width: container.bounds.width, height: line + 2 * grab)
+        let places = layout.root.dividers(in: b, line: PaneDivider.thickness)
+        makeDividers(places.count)
+        for (i, divider) in dividers.enumerated() {
+            divider.isHidden = i >= places.count
+            guard i < places.count else { continue }
+            let place = places[i]
+            divider.path = place.path
+            divider.area = place.area
+            divider.vertical = place.direction == .right
+            // The line is in the middle of the divider, which is wider so it
+            // is easy to grab.
+            let grab: CGFloat = 3
+            divider.frame = switch place.direction {
+            case .right: place.line.insetBy(dx: -grab, dy: 0)
+            case .down: place.line.insetBy(dx: 0, dy: -grab)
+            }
         }
-        fade.isHidden = false
-        fade.frame = rects[1 - layout.focused]
     }
 
     /// How far the window's close, minimize and zoom buttons reach into
@@ -963,52 +1034,35 @@ final class PaneViewController: NSViewController {
         workspace.openGit(workspace.shownFolder)
     }
 
-    /// Each pane's frame, left or top first, with the divider's line
-    /// between two. `ratio` is the first pane's share.
-    private func paneRects(_ split: SplitDirection?, ratio: CGFloat) -> [NSRect] {
-        let b = container.bounds
-        let line = split.map(PaneDivider.thickness) ?? 0
-        switch split {
-        case nil:
-            return [b]
-        case .right:
-            let first = ((b.width - line) * ratio).rounded()
-            return [
-                NSRect(x: 0, y: 0, width: first, height: b.height),
-                NSRect(x: first + line, y: 0, width: max(b.width - first - line, 0), height: b.height),
-            ]
-        case .down:
-            let first = ((b.height - line) * ratio).rounded()
-            return [
-                NSRect(x: 0, y: b.height - first, width: b.width, height: first),
-                NSRect(x: 0, y: 0, width: b.width, height: max(b.height - first - line, 0)),
-            ]
-        }
+    /// Each pane's frame, in pane order, with the dividers' lines between
+    /// them.
+    private func paneRects(_ layout: PaneLayout) -> [NSRect] {
+        layout.root.frames(in: container.bounds, line: PaneDivider.thickness)
     }
 
-    /// `point` is where the divider was dragged to, in the container.
-    private func moveDivider(to point: NSPoint) {
-        let b = container.bounds
-        guard b.width > 0, b.height > 0 else { return }
-        let ratio: CGFloat
-        switch workspace.panes.split {
-        case .right: ratio = point.x / b.width
-        case .down: ratio = (b.height - point.y) / b.height
-        case nil: return
-        }
-        draggedRatio = min(max(ratio, 0.15), 0.85)
+    /// `point` is where `divider` was dragged to, in the container.
+    private func moveDivider(_ divider: PaneDivider, to point: NSPoint) {
+        let area = divider.area
+        guard area.width > 0, area.height > 0 else { return }
+        let ratio = divider.vertical ? (point.x - area.minX) / area.width : (area.maxY - point.y) / area.height
+        dragged = (divider.path, min(max(ratio, 0.1), 0.9))
         layoutPanes()
     }
 
-    /// The divider and the fade follow the theme and the Ghostty config.
+    /// The dividers and the fades follow the theme and the Ghostty config.
     private func restyle() {
         withObservationTracking { [weak self] in
             guard let self else { return }
             let colors = look.colors
             let splitLook = GhosttyApp.splitLook
-            divider.color = NSColor(splitLook.divider ?? colors.background.mixed(with: colors.foreground, 0.15))
-            divider.thickColor = NSColor(splitLook.divider ?? colors.background.mixed(with: colors.foreground, 0.35))
-            fade.color = NSColor(splitLook.unfocusedFill ?? colors.background).withAlphaComponent(1 - splitLook.unfocusedOpacity)
+            dividerColor = NSColor(splitLook.divider ?? colors.background.mixed(with: colors.foreground, 0.15))
+            dividerThickColor = NSColor(splitLook.divider ?? colors.background.mixed(with: colors.foreground, 0.35))
+            fadeColor = NSColor(splitLook.unfocusedFill ?? colors.background).withAlphaComponent(1 - splitLook.unfocusedOpacity)
+            for divider in dividers {
+                divider.color = dividerColor
+                divider.thickColor = dividerThickColor
+            }
+            for fade in fades { fade.color = fadeColor }
             container.highlight.color = NSColor(look.accent)
             buttonsLine.layer?.backgroundColor = NSColor(look.divider).cgColor
             for button in noteButtons + zedButtons + gitButtons {
@@ -1185,9 +1239,14 @@ private final class FadeView: NSView {
     override func hitTest(_: NSPoint) -> NSView? { nil }
 }
 
-/// The line between two panes. Dragging it resizes them; a double-click
-/// makes them even.
+/// The line between the two parts of a split. Dragging it resizes them; a
+/// double-click makes them even.
 private final class PaneDivider: NSView {
+    /// Which split, as `PaneNode.setting(ratio:at:)` takes it.
+    var path: [Int] = []
+    /// The split's whole frame, in the divider's superview.
+    var area = NSRect.zero
+
     /// How thick the line is. The one between panes above each other is
     /// thicker, so it stands out from the terminal's own lines.
     static func thickness(_ split: SplitDirection) -> CGFloat {

@@ -662,10 +662,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func findNext(_: Any?) { activeTerminal?.findNext() }
     @objc func findPrevious(_: Any?) { activeTerminal?.findPrevious() }
 
-    @objc func splitRight(_: Any?) { workspace?.toggleSplit(.right) }
-    @objc func splitDown(_: Any?) { workspace?.toggleSplit(.down) }
+    @objc func splitRight(_: Any?) { workspace?.split(.right) }
+    @objc func splitDown(_: Any?) { workspace?.split(.down) }
     @objc func unsplit(_: Any?) { workspace?.unsplit() }
-    @objc func focusOtherPane(_: Any?) { workspace?.focusOtherPane() }
+    @objc func evenPanes(_: Any?) { workspace?.evenPanes() }
+    /// Go to Next Pane. Its old name keeps a shortcut the user set for it.
+    @objc func focusOtherPane(_: Any?) { workspace?.focusNextPane() }
+    @objc func focusPreviousPane(_: Any?) { workspace?.focusNextPane(-1) }
+    /// The tag is the side, in `PaneSide.allCases`.
+    @objc func focusPaneSide(_ sender: NSMenuItem) {
+        guard PaneSide.allCases.indices.contains(sender.tag) else { return }
+        workspace?.focusPane(PaneSide.allCases[sender.tag])
+    }
     @objc func toggleQuickTerminal(_: Any?) { quickTerminal?.toggle() }
     @objc func toggleGit(_: Any?) { windowController?.toggleGit() }
 
@@ -829,7 +837,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         #selector(toggleAllSessions(_:)), #selector(selectRange(_:)), #selector(focusList(_:)), #selector(focusFilter(_:)),
         #selector(focusTerminal(_:)), #selector(nextSession(_:)), #selector(previousSession(_:)), #selector(nextAttention(_:)),
         #selector(toggleSessionList(_:)), #selector(toggleAutoHide(_:)), #selector(splitRight(_:)), #selector(splitDown(_:)),
-        #selector(unsplit(_:)), #selector(focusOtherPane(_:)), #selector(toggleGit(_:)),
+        #selector(unsplit(_:)), #selector(evenPanes(_:)), #selector(focusOtherPane(_:)), #selector(focusPreviousPane(_:)),
+        #selector(focusPaneSide(_:)), #selector(toggleGit(_:)),
         #selector(openGit(_:)), #selector(showGitChanges(_:)), #selector(showGitHistory(_:)),
         #selector(switchBranch(_:)), #selector(newBranch(_:)), #selector(pathHistory(_:)), #selector(openCommit(_:)),
         #selector(gitFetch(_:)), #selector(gitPull(_:)), #selector(gitPush(_:)), #selector(gitRefresh(_:)),
@@ -884,13 +893,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(findNext(_:)), #selector(findPrevious(_:)):
             return !editingNote && activeTerminal?.isFinding == true
         case #selector(splitRight(_:)):
-            item.state = workspace.panes.split == .right ? .on : .off
-            return workspace.canSplit
+            return workspace.canSplit(.right)
         case #selector(splitDown(_:)):
-            item.state = workspace.panes.split == .down ? .on : .off
-            return workspace.canSplit
-        case #selector(unsplit(_:)), #selector(focusOtherPane(_:)):
-            return workspace.panes.split != nil
+            return workspace.canSplit(.down)
+        case #selector(unsplit(_:)), #selector(evenPanes(_:)), #selector(focusOtherPane(_:)), #selector(focusPreviousPane(_:)):
+            return workspace.panes.isSplit
+        case #selector(focusPaneSide(_:)):
+            guard PaneSide.allCases.indices.contains(item.tag) else { return false }
+            return workspace.panes.neighbor(of: workspace.panes.focused, PaneSide.allCases[item.tag]) != nil
         case #selector(nextAttention(_:)):
             return !workspace.attentionKeys.isEmpty
         case #selector(toggleAutoHide(_:)):
@@ -970,7 +980,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         view.addItem(.separator())
         add(view, "Go to Session List", #selector(focusList(_:)), "l")
         add(view, "Go to Terminal", #selector(focusTerminal(_:)), "j")
-        add(view, "Go to Other Pane", #selector(focusOtherPane(_:)), "j").keyEquivalentModifierMask = [.command, .option]
+        add(view, "Go to Next Pane", #selector(focusOtherPane(_:)), "j").keyEquivalentModifierMask = [.command, .option]
+        add(view, "Go to Previous Pane", #selector(focusPreviousPane(_:)), "J").keyEquivalentModifierMask = [.command, .option]
+        for (i, side) in PaneSide.allCases.enumerated() {
+            let (title, key) = switch side {
+            case .left: ("Go to Pane on the Left", NSLeftArrowFunctionKey)
+            case .right: ("Go to Pane on the Right", NSRightArrowFunctionKey)
+            case .up: ("Go to Pane Above", NSUpArrowFunctionKey)
+            case .down: ("Go to Pane Below", NSDownArrowFunctionKey)
+            }
+            let item = add(view, title, #selector(focusPaneSide(_:)), String(Character(UnicodeScalar(key)!)))
+            item.keyEquivalentModifierMask = [.command, .option]
+            item.tag = i
+        }
         view.addItem(.separator())
         let sidebar = add(view, "Toggle Session List", #selector(toggleSessionList(_:)), "s")
         sidebar.keyEquivalentModifierMask = [.command, .control]
@@ -980,6 +1002,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(view, "Split Right", #selector(splitRight(_:)), "d")
         add(view, "Split Down", #selector(splitDown(_:)), "D")
         add(view, "Unsplit", #selector(unsplit(_:)))
+        add(view, "Make Panes Even", #selector(evenPanes(_:)), "=").keyEquivalentModifierMask = [.command, .control]
         view.addItem(.separator())
         let quick = add(view, "Quick Terminal", #selector(toggleQuickTerminal(_:)))
         // Shows the global key. Without the hot key, e.g. when macOS

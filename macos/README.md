@@ -48,17 +48,17 @@ The list shows sessions from all repos. At start it shows today's sessions. The 
 - Open sessions come first in the list. A line separates them from other sessions when both are shown.
 - Drag an open session up or down in the list to change its place among the open sessions. It keeps that place on the next launch. Other sessions stay in order of when they were last used.
 
-To see two sessions at once, split the pane: ⌘D puts a second pane to the right, ⇧⌘D puts it below. The two buttons at the right end of the title bar do the same. The new pane opens a shell in the same folder as the shown session; press ⌘N or ⇧⌘N and ↩ there to start an agent in its place. To put a session from the list there instead, right-click it and pick **Open in Split Right** or **Open in Split Down**: it moves there if it runs, and is resumed there if not. If it was in another split, that split ends.
+To see several sessions at once, split the pane, as in Ghostty or iTerm2: ⌘D splits the focused pane in two side by side, ⇧⌘D one above the other. Split any pane again as often as you like, e.g. one pane on the left and two above each other on the right. The two split buttons at the right end of the top pane header do the same. A pane too small for two is not split. The new pane opens a shell in the same folder as the shown session; press ⌘N or ⇧⌘N and ↩ there to start an agent in its place. To put a session from the list there instead, right-click it and pick **Open in Split Right** or **Open in Split Down**: the focused pane splits, and the session moves there if it runs, and is resumed there if not. If it was in another pane, that pane closes and its neighbor takes the space.
 
-You can also drag a session from the list onto the terminal. With one pane, it goes to the edge you drop it near (left, right, top or bottom) and the pane splits that way. In a split, it goes into the pane you drop it on. A highlight shows where it will land.
+You can also drag a session from the list onto a pane. Near one of the pane's edges (left, right, top or bottom), the pane splits that way and the session goes into the new half. In the middle of a pane, the session takes that pane; if it was in another pane, the two trade places. A highlight shows where it will land.
 
-- A split works like a tab with two panes: what its panes show changes only when you put a session there yourself. Picking another session in the list, going to it with ⌘] or ⌘[, or starting one with ⌘T shows it on its own. The split waits, as it was, until you pick one of its sessions again. You can keep several splits this way.
-- One pane is the focused one; the other is faded. Click a pane, or press ⌥⌘J, to work in it. ⌘N there starts an agent in place of an idle shell, and ⌘W closes its session. An empty pane shows the session you pick in the list.
+- A split works like a tab with several panes: what its panes show changes only when you put a session there yourself. Picking another session in the list, going to it with ⌘] or ⌘[, or starting one with ⌘T shows it on its own. The split waits, as it was, until you pick one of its sessions again. You can keep several splits this way.
+- One pane is the focused one; the others are faded. Click a pane to work in it, or move with the keyboard: ⌥⌘←, ⌥⌘→, ⌥⌘↑ and ⌥⌘↓ go to the pane on that side, and ⌥⌘J and ⇧⌥⌘J go to the next and previous pane, around. ⌘N there starts an agent in place of an idle shell, and ⌘W closes its session. An empty pane shows the session you pick in the list.
 - A session already in a split is not opened twice: picking it shows its split and moves you to its pane.
-- In the list, the two sessions of a split sit next to each other in a box, and an icon shows which half each one is in. The box of the split on screen is colored. The focused pane's session has a colored bar, and the other pane's session a gray one.
-- Drag the line between the panes to resize them. Double-click it to make them even again. Each split keeps its own size.
-- ⌘D or ⇧⌘D turns the split the other way, and the same key again unsplits it. The title bar button for the current split is filled in; click it to unsplit. **View › Unsplit** does the same. The session that goes off screen keeps running in the list. A shell the split opened and you never typed in is closed.
-- Closing the session in a pane (⌘W), or exiting its shell, also ends the split, and the other pane takes the space. A hidden split ends the same way, and also when one of its agents quits.
+- In the list, the sessions of a split sit next to each other in a box, in pane order, and a small map of the split shows which pane each one is in. The box of the split on screen is colored. The focused pane's session has a colored bar, and the other panes' sessions a gray one.
+- Drag a line between panes to resize the two sides of it. Double-click it to make them even again. **View › Make Panes Even** (⌃⌘=) evens out all of them, so e.g. three panes side by side get a third of the width each. Each split keeps its own sizes.
+- **View › Unsplit** goes back to one pane, with the focused pane's session. The sessions that go off screen keep running in the list. A shell a split opened and you never typed in is closed.
+- Closing the session in a pane (⌘W), or exiting its shell, closes that pane, and its neighbor takes the space; with one pane left, the split ends. A hidden split loses a pane the same way, and also when one of its agents quits.
 - The splits come back on the next launch with the open tabs, hidden ones too.
 
 **View › Auto-Hide Session List** gives the terminal the whole window. Rest the mouse at the window's left edge and the list slides in over the terminal; it slides away once the mouse leaves it. While you type in its filter, it stays. ⌘L, ⇧⌘F and ⌃⌘S show it too, and then it stays until you go back to the terminal (⎋, ⌘J, or opening a session). A click outside it always hides it. The terminal keeps its size while the list comes and goes. Turn the setting off to put the list back next to the terminal.
@@ -128,8 +128,10 @@ The **Git** menu works on the git tab in the focused pane, or else on the Change
 | ⌘] / ⌘[ | next / previous running session |
 | ⇧⌘A | next session that needs you |
 | ⌘L / ⌘J | go to the session list / the terminal |
-| ⌘D / ⇧⌘D | split the pane right / down; again to unsplit |
-| ⌥⌘J | go to the other pane of a split |
+| ⌘D / ⇧⌘D | split the focused pane right / down |
+| ⌥⌘← → ↑ ↓ | go to the pane on that side |
+| ⌥⌘J / ⇧⌥⌘J | go to the next / previous pane |
+| ⌃⌘= | make the panes even |
 | ⌘F | find in the terminal |
 | ⌘G / ⇧⌘G | next / previous match |
 | ⇧⌘F | filter sessions |

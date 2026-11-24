@@ -33,18 +33,41 @@ pub enum SplitDirection {
     Down,
 }
 
-/// Two panes that were shown at once.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
-pub struct SavedSplit {
-    pub direction: SplitDirection,
-    /// The tab in the left or top pane, then in the right or bottom one, as
-    /// indexes into `SavedState::tabs`. None for a pane with no terminal.
-    pub panes: Vec<Option<u32>>,
-    /// The pane the user worked in: 0 or 1.
-    pub focused: u32,
+/// One node of a split's tree, in `SavedSplit::layout`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize, uniffi::Enum)]
+#[serde(rename_all = "lowercase", tag = "kind")]
+pub enum SavedPaneNode {
+    /// Two parts side by side or one above the other. Its first part
+    /// follows it in the list, then its second. `ratio` is the first
+    /// part's share.
+    Split {
+        direction: SplitDirection,
+        ratio: f64,
+    },
+    /// A pane: the next entry of `SavedSplit::panes`.
+    Pane,
 }
 
-#[derive(Clone, Default, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+/// Panes that were shown at once.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct SavedSplit {
+    /// How the whole pane area was split: the direction of the first split
+    /// in `layout`.
+    pub direction: SplitDirection,
+    /// The tab in each pane, left or top first, as indexes into
+    /// `SavedState::tabs`. None for a pane with no terminal.
+    pub panes: Vec<Option<u32>>,
+    /// The pane the user worked in, as an index into `panes`.
+    pub focused: u32,
+    /// The splits and panes, parent before its parts. Empty in files from
+    /// before there could be more than two panes: then the two `panes`
+    /// share the space evenly, split by `direction`.
+    #[uniffi(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layout: Vec<SavedPaneNode>,
+}
+
+#[derive(Clone, Default, Debug, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct SavedState {
     #[uniffi(default)]
     pub tabs: Vec<SavedTab>,
@@ -55,7 +78,7 @@ pub struct SavedState {
     #[uniffi(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<PathBuf>,
-    /// The split, if the window showed two panes.
+    /// The split, if the window showed more than one pane.
     #[uniffi(default)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split: Option<SavedSplit>,
@@ -375,6 +398,7 @@ mod tests {
                     direction: SplitDirection::Down,
                     panes: vec![Some(0), Some(1)],
                     focused: 0,
+                    layout: vec![],
                 }),
                 ..SavedState::default()
             },
@@ -388,15 +412,31 @@ mod tests {
             SavedState {
                 tabs: vec![tab("three"), tab("one"), tab("four"), tab("five")],
                 active: Some(1),
+                // Three panes: one on the left, two above each other on
+                // the right.
                 split: Some(SavedSplit {
                     direction: SplitDirection::Right,
-                    panes: vec![Some(0), Some(1)],
+                    panes: vec![Some(0), Some(1), None],
                     focused: 1,
+                    layout: vec![
+                        SavedPaneNode::Split {
+                            direction: SplitDirection::Right,
+                            ratio: 0.3,
+                        },
+                        SavedPaneNode::Pane,
+                        SavedPaneNode::Split {
+                            direction: SplitDirection::Down,
+                            ratio: 0.5,
+                        },
+                        SavedPaneNode::Pane,
+                        SavedPaneNode::Pane,
+                    ],
                 }),
                 hidden_splits: vec![SavedSplit {
                     direction: SplitDirection::Down,
                     panes: vec![Some(2), Some(3)],
                     focused: 0,
+                    layout: vec![],
                 }],
                 ..SavedState::default()
             },
@@ -404,6 +444,9 @@ mod tests {
         .unwrap();
         let text = fs::read_to_string(dir.join("open-tabs.json")).unwrap();
         assert!(text.contains(r#""direction":"right""#), "{text}");
+        assert!(text.contains(r#"{"kind":"pane"}"#), "{text}");
+        // The hidden split, as an older version wrote it, has no layout.
+        assert_eq!(text.matches(r#""layout""#).count(), 1, "{text}");
         let saved = take_in(&dir, 1, |_| false).unwrap().unwrap();
         let ids: Vec<_> = saved.tabs.iter().filter_map(|t| t.id.as_deref()).collect();
         assert_eq!(ids, ["two", "three", "one", "four", "five"]);
@@ -412,8 +455,21 @@ mod tests {
             saved.split,
             Some(SavedSplit {
                 direction: SplitDirection::Right,
-                panes: vec![Some(1), Some(2)],
+                panes: vec![Some(1), Some(2), None],
                 focused: 1,
+                layout: vec![
+                    SavedPaneNode::Split {
+                        direction: SplitDirection::Right,
+                        ratio: 0.3,
+                    },
+                    SavedPaneNode::Pane,
+                    SavedPaneNode::Split {
+                        direction: SplitDirection::Down,
+                        ratio: 0.5,
+                    },
+                    SavedPaneNode::Pane,
+                    SavedPaneNode::Pane,
+                ],
             })
         );
         assert_eq!(
@@ -422,6 +478,7 @@ mod tests {
                 direction: SplitDirection::Down,
                 panes: vec![Some(3), Some(4)],
                 focused: 0,
+                layout: vec![],
             }]
         );
         fs::remove_dir_all(dir).unwrap();

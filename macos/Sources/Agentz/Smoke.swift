@@ -307,7 +307,8 @@ final class SmokeTest {
         // The list puts the split's two sessions together and marks them.
         let at = ws.rows.firstIndex { $0.key == left.key }
         check("the list shows the split", at.map { ws.rows.indices.contains($0 + 1) && ws.rows[$0 + 1].key == right.key } ?? false
-            && ws.rows[at!].pane == SplitPane(direction: .right, index: 0, partner: right.key, shown: true)
+            && ws.rows[at!].pane?.index == 0 && ws.rows[at!].pane?.count == 2 && ws.rows[at!].pane?.shown == true
+            && ws.rows[at!].pane?.place == "left"
             && ws.rows[at!].box == .top && ws.rows[at! + 1].box == .bottom, "\(ws.rows.map(\.key))")
 
         // A new session opens on its own. The split waits off screen, as it
@@ -321,8 +322,9 @@ final class SmokeTest {
             "\(ws.panes) \(ws.hiddenSplits)")
         check("the split's tabs run on, hidden", left.isRunning && right.isRunning && leftView.isHidden && rightView.isHidden
             && thirdView.frame == underHeader(thirdView.superview?.bounds), "\(thirdView.frame)")
-        check("the list marks the hidden split", ws.rows.first { $0.key == right.key }?.pane
-            == SplitPane(direction: .right, index: 1, partner: left.key, shown: false))
+        let hiddenPane = ws.rows.first { $0.key == right.key }?.pane
+        check("the list marks the hidden split", hiddenPane?.index == 1 && hiddenPane?.shown == false && hiddenPane?.place == "right",
+            "\(String(describing: hiddenPane))")
 
         // Picking one of its sessions brings it back. Picking another hides
         // it again; its panes never change.
@@ -348,25 +350,63 @@ final class SmokeTest {
         ws.open(right.key)
         check("opening a shown session focuses its pane", ws.panes.focused == 1 && ws.panes.keys == [left.key, right.key])
 
+        // ⇧⌘D splits the focused pane again, as in Ghostty: the right one,
+        // into a top and a bottom pane.
         ws.split(.down)
-        check("split turns down", ws.panes.split == .down && leftView.frame.minY > rightView.frame.maxY
-            && leftView.frame.width == rightView.frame.width, "\(leftView.frame) \(rightView.frame)")
+        guard let extra = ws.currentTab, extra !== right, extra !== left else { return finish("no shell in the nested split") }
+        let extraView = extra.terminal!.view
+        check("a pane splits again", ws.panes.keys == [left.key, right.key, extra.key] && ws.panes.focused == 2
+            && ws.panes.split == .right, "\(ws.panes)")
+        check("the right pane is cut in two", !extraView.isHidden && leftView.frame.maxX < rightView.frame.minX
+            && rightView.frame.minX == extraView.frame.minX && rightView.frame.minY > extraView.frame.maxY
+            && leftView.frame.height > rightView.frame.height + extraView.frame.height, "\(leftView.frame) \(rightView.frame) \(extraView.frame)")
+        let rowAt = ws.rows.firstIndex { $0.key == left.key }
+        check("the list boxes all three", rowAt.map { i in
+            ws.rows.count > i + 2 && ws.rows[i ... i + 2].map(\.key) == [left.key, right.key, extra.key]
+                && ws.rows[i ... i + 2].map(\.box) == [.top, .middle, .bottom]
+        } ?? false, "\(ws.rows.map(\.key))")
+        check("and says where each one is", ws.rows.first { $0.key == extra.key }?.pane?.place == "bottom right")
+        // Moving between panes by side, and around.
+        ws.focusPane(.left)
+        let wentLeft = ws.panes.focused == 0
+        ws.focusPane(.left)
+        let stayed = ws.panes.focused == 0
+        ws.focusPane(.right)
+        let wentRight = ws.panes.focused == 1
+        ws.focusPane(.down)
+        let wentDown = ws.panes.focused == 2
+        ws.focusNextPane()
+        let around = ws.panes.focused == 0
+        ws.focusNextPane(-1)
+        check("moving between panes", wentLeft && stayed && wentRight && wentDown && around && ws.panes.focused == 2
+            && ws.selection == extra.key, "focused=\(ws.panes.focused)")
+        ws.focusPane(.up)
+        // Even: the left pane is as wide as the two on the right.
+        ws.evenPanes()
+        check("even panes", abs(leftView.frame.width - rightView.frame.width) <= 1
+            && abs(rightView.frame.height - extraView.frame.height) <= 2, "\(leftView.frame) \(rightView.frame) \(extraView.frame)")
+        ws.setRatio(0.7, at: [1])
+        check("a nested line moves on its own", rightView.frame.height > extraView.frame.height
+            && abs(leftView.frame.width - rightView.frame.width) <= 1, "\(rightView.frame) \(extraView.frame)")
 
         // A second split, while the first waits off screen.
         pick(third.key)
         ws.split(.right)
         guard let fourth = ws.currentTab, fourth !== third else { return finish("no shell in the second split") }
-        check("a second split", ws.panes.keys == [third.key, fourth.key] && ws.hiddenSplits.map(\.keys) == [[left.key, right.key]])
+        check("a second split", ws.panes.keys == [third.key, fourth.key]
+            && ws.hiddenSplits.map(\.keys) == [[left.key, right.key, extra.key]])
+        let nested = ws.hiddenSplits.first
         // Saved with the tabs: the shown split with `fourth` focused, and the
-        // hidden one with `right` focused.
+        // hidden one, three panes, with `right` focused.
         let splitState = ws.savedState()
         let savedKeys = { (split: SavedSplit?) in
             split?.panes.map { $0.flatMap { i in ws.tabs.indices.contains(Int(i)) ? ws.tabs[Int(i)].key : nil } }
         }
         check("saved state keeps both splits", splitState.split?.direction == .right && splitState.split?.focused == 1
             && savedKeys(splitState.split) == [third.key, fourth.key] && splitState.active == splitState.split?.panes[1]
-            && splitState.hiddenSplits.map(\.direction) == [.down] && splitState.hiddenSplits.first?.focused == 1
-            && savedKeys(splitState.hiddenSplits.first) == [left.key, right.key],
+            && splitState.hiddenSplits.map(\.direction) == [.right] && splitState.hiddenSplits.first?.focused == 1
+            && savedKeys(splitState.hiddenSplits.first) == [left.key, right.key, extra.key]
+            && splitState.hiddenSplits.first?.layout.count == 5,
             "\(String(describing: splitState.split)) \(splitState.hiddenSplits) active=\(String(describing: splitState.active))")
 
         // Unsplitting keeps the focused pane's tab; the other one runs on.
@@ -374,14 +414,15 @@ final class SmokeTest {
         check("unsplit keeps the focused tab", ws.panes == PaneLayout(keys: [fourth.key]))
         check("it fills the pane again, under its header", fourth.terminal!.view.frame == underHeader(fourth.terminal!.view.superview?.bounds), "\(fourth.terminal!.view.frame)")
         check("the other tab runs on, hidden", third.isRunning && thirdView.isHidden)
-        check("the hidden split stays", ws.hiddenSplits.map(\.keys) == [[left.key, right.key]])
+        check("the hidden split stays", ws.hiddenSplits.map(\.keys) == [[left.key, right.key, extra.key]])
 
         // A shell a split opened, that nobody typed in, goes once it is in
         // no split and the user moves on.
         pick(left.key)
         check("the untouched shell goes when the user moves on", !ws.tabs.contains { $0 === fourth })
         ws.unsplit()
-        check("unsplitting drops the split's untouched shell", ws.panes == PaneLayout(keys: [left.key]) && !ws.tabs.contains { $0 === right })
+        check("unsplitting drops the split's untouched shells", ws.panes == PaneLayout(keys: [left.key])
+            && !ws.tabs.contains { $0 === right || $0 === extra })
 
         // Closing a pane's tab, or exiting its shell, ends the split.
         ws.split(.right)
@@ -409,9 +450,11 @@ final class SmokeTest {
         let restoredKeys = { (split: SavedSplit?) in
             split?.panes.map { $0.flatMap { i in ws.tabs.indices.contains(Int(i)) ? ws.tabs[Int(i)].key : nil } }
         }
-        let restoredOK = ws.tabs.count == 4 && ws.panes.split == .right && ws.panes.focused == 1
+        // The nested split, with the lines where they were.
+        let restoredNested = ws.hiddenSplits.first.map { $0.root.with(keys: nested?.keys ?? []) == nested?.root } ?? false
+        let restoredOK = ws.tabs.count == 5 && ws.panes.split == .right && ws.panes.focused == 1
             && restoredKeys(splitState.split) == ws.panes.keys
-            && ws.hiddenSplits.map(\.split) == [.down] && ws.hiddenSplits.first?.focused == 1
+            && ws.hiddenSplits.map(\.count) == [3] && ws.hiddenSplits.first?.focused == 1 && restoredNested
             && restoredKeys(splitState.hiddenSplits.first) == ws.hiddenSplits.first?.keys
         check("restore brings both splits back", restoredOK, "\(ws.panes) \(ws.hiddenSplits) of \(ws.tabs.map(\.key))")
         if let first = ws.panes.keys[0].flatMap({ key in ws.tabs.first { $0.key == key } }),
@@ -443,8 +486,8 @@ final class SmokeTest {
         ws.openInSplit(onScreen.key, .down)
         check("the other pane's session trades places", ws.panes == PaneLayout(keys: [offScreen.key, onScreen.key], split: .down, focused: 1),
             "\(ws.panes)")
-        ws.toggleSplit(.down)
-        check("the same split again unsplits", ws.panes == PaneLayout(keys: [onScreen.key]), "\(ws.panes)")
+        ws.unsplit()
+        check("unsplit keeps the focused session", ws.panes == PaneLayout(keys: [onScreen.key]), "\(ws.panes)")
         // Out of a hidden split, which ends.
         ws.split(.right)
         guard let untouched = ws.currentTab, untouched !== onScreen else { return finish("no shell in the split to hide") }
@@ -514,6 +557,17 @@ final class SmokeTest {
         pane.draggingEnded(onto)
         check("dropped on the other pane, they trade places", ws.panes == PaneLayout(keys: [target.key, dragged.key], split: .down, focused: 1),
             "\(ws.panes)")
+        // Near the edge of a pane of a split, that pane splits.
+        ws.newSession(.shell, cwd: tmp)
+        guard let third = ws.currentTab, third !== target, third !== dragged else { return finish("no third shell to drag") }
+        pick(target.key)
+        let toTopRight = drag(third.key, 0.95, 0.25)
+        check("near a pane's edge, half of that pane lights up", pane.draggingEntered(toTopRight) != []
+            && pane.highlight.frame.minX > pane.bounds.midX && pane.highlight.frame.minY > pane.bounds.midY, "\(pane.highlight.frame)")
+        _ = pane.performDragOperation(toTopRight)
+        pane.draggingEnded(toTopRight)
+        check("the session splits that pane", ws.panes.keys == [target.key, third.key, dragged.key] && ws.panes.focused == 1
+            && ws.panes.split == .down, "\(ws.panes)")
         let fromElsewhere = FakeDrag(dragged.key, at: .zero, source: nil)
         check("drags from other apps are refused", pane.draggingEntered(fromElsewhere) == [])
         pane.draggingExited(nil)
@@ -1479,8 +1533,8 @@ final class SmokeTest {
 
         // A git tab always shows on its own: it can't be split, go into a
         // split, or get a session next to it.
-        check("it can't be split, or go into a split", !ws.canSplit && !ws.canOpenInSplit(key) && !ws.canOpenInSplit(shell.key))
-        ws.toggleSplit(.right)
+        check("it can't be split, or go into a split", !ws.canSplit(.right) && !ws.canOpenInSplit(key) && !ws.canOpenInSplit(shell.key))
+        ws.split(.right)
         ws.openInSplit(shell.key, .right)
         check("so it stays on its own", ws.panes.split == nil && ws.current == key, "\(ws.panes)")
         check("it is saved with the tabs", ws.savedState().tabs.contains { $0.agent == .git && realPath($0.cwd) == root })
