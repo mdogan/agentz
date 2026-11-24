@@ -10,7 +10,7 @@ let package = Package(
         // Ghostty's full embedding API (renderer, input, PTY) as a prebuilt
         // XCFramework, and Ghostty's themes for when Ghostty.app is not
         // installed. Only Sources/Agentz/Terminal.swift imports them.
-        .package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "2.2.2026110702"),
+        .package(url: "https://github.com/Lakr233/libghostty-spm.git", exact: "2.2.2026112401"),
         // The code editor in the git panel's Changes view: tree-sitter
         // highlighting, find, and a completion popup. Only
         // Sources/Agentz/Git/FileEditor.swift imports it.

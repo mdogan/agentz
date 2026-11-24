@@ -218,14 +218,15 @@ private struct ColumnResizer: View {
     }
 }
 
-/// The bar on top of a git tab: where HEAD is, the tabs, the repository's
-/// actions and the repository.
+/// The bar on top of a git tab: the worktree, where HEAD is, the tabs, the
+/// repository's actions and the repository.
 private struct GitSessionBar: View {
     let compact: Bool
     @EnvironmentObject private var store: RepositoryStore
 
     var body: some View {
         HStack(spacing: 2) {
+            WorktreeSwitcher().padding(.trailing, 4)
             Button {
                 store.showBranchPicker()
             } label: {
@@ -317,20 +318,105 @@ private struct GitSessionBar: View {
         }
     }
 
-    /// The repository, and the worktree when it is not the main one.
+    /// The repository. The worktree shows in the switcher on the left.
     private var repository: some View {
+        Text(store.repositoryName)
+            .font(.system(size: 11))
+            .foregroundStyle(Look.shared.secondary)
+            .lineLimit(1)
+            .help(store.repositoryURL.map { tilde($0.path) } ?? "")
+    }
+}
+
+/// The worktree a git tab shows, with a menu of the repository's
+/// worktrees. Picking one shows its git tab: there is one per worktree.
+/// The menu also makes a new worktree, and shows its git tab.
+private struct WorktreeSwitcher: View {
+    @EnvironmentObject private var store: RepositoryStore
+    /// The repository's worktrees, as the core lists them, while the New
+    /// Worktree sheet shows.
+    @State private var newWorktree: NewWorktreeRequest?
+
+    private struct NewWorktreeRequest: Identifiable {
+        let id = UUID()
+        let root: String
+        let worktrees: [Worktree]
+    }
+
+    private var name: String {
+        store.worktrees.first(where: \.isCurrent)?.displayName
+            ?? store.repositoryURL.map { baseName($0.path) } ?? "Worktree"
+    }
+
+    var body: some View {
         let look = Look.shared
-        return HStack(spacing: 3) {
-            Text(store.repositoryName)
-            if let root = store.repositoryURL, root != store.mainWorktreeURL {
-                Text("·").foregroundStyle(look.faint)
-                Text(baseName(root.path))
+        PopUpButton(look: look, help: "Switch to another worktree of \(store.repositoryName)", menu: menu) {
+            HStack(spacing: 5) {
+                Image(systemName: "rectangle.stack")
+                    .font(.system(size: 11))
+                    .foregroundStyle(look.secondary)
+                Text(name)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(look.text)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: 160)
             }
         }
-        .font(.system(size: 11))
-        .foregroundStyle(look.secondary)
-        .lineLimit(1)
-        .help(store.repositoryURL.map { tilde($0.path) } ?? "")
+        .fixedSize()
+        .accessibilityLabel("Worktree")
+        .accessibilityValue(name)
+        .sheet(item: $newWorktree) { request in
+            NewWorktreeView(
+                worktrees: request.worktrees,
+                current: worktree(containing: request.root, in: request.worktrees),
+                created: { [store] made in
+                    store.worktreeMade?(made)
+                    store.refresh()
+                    store.startSession?(.git, URL(fileURLWithPath: made.path, isDirectory: true))
+                },
+                switchTo: { [store] wt in
+                    store.startSession?(.git, URL(fileURLWithPath: wt.path, isDirectory: true))
+                },
+                close: { newWorktree = nil }
+            )
+            .lookWindowStyle()
+        }
+    }
+
+    /// Lists the worktrees the way the New Worktree sheet needs them, then
+    /// shows it.
+    private func askForNewWorktree() {
+        guard let root = store.repositoryURL?.path else { return }
+        Task {
+            let worktrees = await Task.detached { listWorktrees(root) }.value
+            guard !worktrees.isEmpty else { return }
+            newWorktree = NewWorktreeRequest(root: root, worktrees: worktrees)
+        }
+    }
+
+    /// The worktrees, the main one first as git lists them. A stale one has
+    /// no folder, so it can't be picked.
+    private func menu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        menu.addItem(.sectionHeader(title: "Worktrees"))
+        for worktree in store.worktrees where !worktree.isBare {
+            let detail = worktree.isPrunable
+                ? "folder is gone"
+                : worktree.branchName ?? (worktree.isDetached ? "detached" : nil)
+            let item = MenuAction(worktree.displayName, detail: detail) { [store] in
+                guard !worktree.isCurrent else { return }
+                store.startSession?(.git, URL(fileURLWithPath: worktree.path, isDirectory: true))
+            }
+            item.state = worktree.isCurrent ? .on : .off
+            item.isEnabled = !worktree.isPrunable
+            item.toolTip = tilde(worktree.path)
+            menu.addItem(item)
+        }
+        menu.addItem(.separator())
+        menu.addItem(MenuAction("New Worktree…", askForNewWorktree))
+        return menu
     }
 }
 
