@@ -517,18 +517,23 @@ const CLAUDE_START_SLACK: Duration = Duration::from_secs(1);
 /// What `RunningElsewhere::app` says for a Claude in the quick terminal.
 pub const QUICK_TERMINAL_APP: &str = "Quick Terminal";
 
-/// The Claude sessions running in processes that are not under `us`, our
-/// own pid, from `~/.claude/sessions/<pid>.json`. Those under `quick`, the
-/// quick terminal's shell, count too: it is ours, but not a tab. With
-/// `only`, just that session.
-pub fn claude_elsewhere(
+#[derive(Default)]
+pub struct ClaudeProcesses {
+    pub names: HashMap<String, String>,
+    /// Sessions outside our tabs, including the quick terminal.
+    pub elsewhere: Vec<RunningElsewhere>,
+}
+
+/// Names and locations of live Claude sessions from its process registry.
+/// With `only`, look up just that session.
+pub fn claude_processes(
     procs: &Snapshot,
     us: u32,
     quick: Option<u32>,
     only: Option<&str>,
-) -> Vec<RunningElsewhere> {
+) -> ClaudeProcesses {
     let Some(dir) = claude_dir().map(|d| d.join("sessions")) else {
-        return Vec::new();
+        return ClaudeProcesses::default();
     };
     let entries: Vec<_> = registry_entries(&dir)
         .into_iter()
@@ -537,15 +542,16 @@ pub fn claude_elsewhere(
     // Most of the time no session runs elsewhere, and the processes are
     // not read at all.
     if entries.is_empty() {
-        return Vec::new();
+        return ClaudeProcesses::default();
     }
-    claude_elsewhere_from(entries, procs.table(), us, quick)
+    claude_processes_from(entries, procs.table(), us, quick)
 }
 
 /// One `~/.claude/sessions/<pid>.json`.
 struct RegistryEntry {
     pid: u32,
     id: String,
+    name: Option<String>,
     busy: bool,
     started: Option<SystemTime>,
 }
@@ -570,6 +576,10 @@ fn parse_registry_entry(text: &str) -> Option<RegistryEntry> {
             .as_str()
             .filter(|s| !s.is_empty())?
             .to_string(),
+        name: v["name"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned),
         busy: v["status"] == "busy",
         started: v["startedAt"]
             .as_u64()
@@ -577,13 +587,16 @@ fn parse_registry_entry(text: &str) -> Option<RegistryEntry> {
     })
 }
 
-fn claude_elsewhere_from(
-    entries: Vec<RegistryEntry>,
+fn claude_processes_from(
+    mut entries: Vec<RegistryEntry>,
     procs: &HashMap<u32, Process>,
     us: u32,
     quick: Option<u32>,
-) -> Vec<RunningElsewhere> {
-    let mut out: Vec<_> = entries
+) -> ClaudeProcesses {
+    // If two processes have the same session open, use the newer one's name.
+    entries.sort_by_key(|e| (e.started, e.pid));
+    let mut names = HashMap::new();
+    let mut elsewhere: Vec<_> = entries
         .into_iter()
         .filter_map(|e| {
             let proc = procs.get(&e.pid)?;
@@ -591,6 +604,9 @@ fn claude_elsewhere_from(
                 && started > written + CLAUDE_START_SLACK
             {
                 return None;
+            }
+            if let Some(name) = e.name {
+                names.insert(e.id.clone(), name);
             }
             let lineage = lineage(procs, e.pid);
             if quick.is_some_and(|q| lineage.iter().any(|p| p.pid == q)) {
@@ -615,8 +631,8 @@ fn claude_elsewhere_from(
             })
         })
         .collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+    elsewhere.sort_by(|a, b| a.id.cmp(&b.id));
+    ClaudeProcesses { names, elsewhere }
 }
 
 /// The process, its parent, and so on up to the one launchd started.
@@ -1445,10 +1461,11 @@ mod tests {
         let entry = |pid, id: &str, busy| RegistryEntry {
             pid,
             id: id.into(),
+            name: Some(format!("name-{pid}")),
             busy,
             started: Some(t0 + Duration::from_millis(500)),
         };
-        let found = claude_elsewhere_from(
+        let found = claude_processes_from(
             vec![
                 entry(300, "orphan", false),
                 entry(102, "ghostty", true),
@@ -1462,7 +1479,7 @@ mod tests {
             Some(211),
         );
         assert_eq!(
-            found,
+            found.elsewhere,
             vec![
                 RunningElsewhere {
                     id: "ghostty".into(),
@@ -1481,6 +1498,11 @@ mod tests {
                 },
             ]
         );
+        assert_eq!(found.names.len(), 4);
+        assert_eq!(found.names["ours"], "name-202");
+        assert_eq!(found.names["ghostty"], "name-102");
+        assert!(!found.names.contains_key("stale"));
+        assert!(!found.names.contains_key("gone"));
     }
 
     #[test]
@@ -1489,7 +1511,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fs::write(
             dir.join("33503.json"),
-            r#"{"pid":33503,"sessionId":"a21d","startedAt":1791355232094,"status":"busy","kind":"interactive"}"#,
+            r#"{"pid":33503,"sessionId":"a21d","name":"my-app-3f","startedAt":1791355232094,"status":"busy","kind":"interactive"}"#,
         )
         .unwrap();
         fs::write(
@@ -1507,12 +1529,14 @@ mod tests {
         assert_eq!(found.len(), 1);
         let e = &found[0];
         assert_eq!((e.pid, e.id.as_str(), e.busy), (33503, "a21d", true));
+        assert_eq!(e.name.as_deref(), Some("my-app-3f"));
         assert_eq!(
             e.started,
             Some(SystemTime::UNIX_EPOCH + Duration::from_millis(1_791_355_232_094))
         );
         let idle = parse_registry_entry(r#"{"pid":7,"sessionId":"x","status":"idle"}"#).unwrap();
         assert!(!idle.busy);
+        assert_eq!(idle.name, None);
         assert_eq!(idle.started, None);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -1616,6 +1640,7 @@ mod tests {
             agent: Agent::Codex,
             id: id.into(),
             title: "Fix session titles".into(),
+            title_is_name: false,
             cwd: cwd.clone(),
             originator: Some(originator.into()),
             created: started,

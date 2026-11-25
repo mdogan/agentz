@@ -400,7 +400,7 @@ struct SidebarView: View {
             workspace.selection = row.key
             listFocused = true
         })
-        .contextMenu { rowMenu(row.key) }
+        .contextMenu { rowMenu(row) }
         // After the row's gestures, so a click on it does not also select
         // the row.
         .overlay(alignment: .trailing) {
@@ -436,18 +436,20 @@ struct SidebarView: View {
     }
 
     @ViewBuilder
-    private func rowMenu(_ key: SessionKey) -> some View {
-        if workspace.rows.first(where: { $0.key == key })?.missing == true {
+    private func rowMenu(_ row: Row) -> some View {
+        let key = row.key
+        if row.missing {
             // Its transcript is gone: there is nothing to resume.
             Button("Remove Bookmark") { workspace.toggleBookmark(key) }
             Button("Copy Session ID") { copy(key.id) }
         } else {
-            sessionMenu(key)
+            sessionMenu(row)
         }
     }
 
     @ViewBuilder
-    private func sessionMenu(_ key: SessionKey) -> some View {
+    private func sessionMenu(_ row: Row) -> some View {
+        let key = row.key
         let running = workspace.runningKeys.contains(key)
         Button(running ? "Show" : workspace.elsewhere[key] != nil ? "Fork…" : "Resume") { workspace.open(key) }
         if let key = workspace.agentKey(key) {
@@ -486,21 +488,22 @@ struct SidebarView: View {
             Button("Stop Leftover Processes") { actions.stopLeftovers(left) }
         }
         Divider()
-        if let row = workspace.rows.first(where: { $0.key == key }) {
-            ForEach([Agent.claude, .codex, .shell, .git], id: \.self) { agent in
-                Button(agent.newHere) { workspace.newSession(agent, cwd: row.cwd) }
-            }
-            Divider()
-            ForEach(FolderApp.installed) { app in
-                Button(app.title) { app.open(row.cwd) }
-            }
-            if let pr = row.pr, let url = URL(string: pr.url) {
-                Button("Open Pull Request #" + String(pr.number)) { NSWorkspace.shared.open(url) }
-            }
-            Button("Copy Folder Path") { copy(row.cwd) }
+        ForEach([Agent.claude, .codex, .shell, .git], id: \.self) { agent in
+            Button(agent.newHere) { workspace.newSession(agent, cwd: row.cwd) }
         }
+        Divider()
+        ForEach(FolderApp.installed) { app in
+            Button(app.title) { app.open(row.cwd) }
+        }
+        if let pr = row.pr, let url = URL(string: pr.url) {
+            Button("Open Pull Request #" + String(pr.number)) { NSWorkspace.shared.open(url) }
+        }
+        Button("Copy Folder Path") { copy(row.cwd) }
         if key.agent != .shell, !key.id.hasPrefix("new-") {
             Button("Copy Session ID") { copy(key.id) }
+        }
+        if let name = row.sessionName {
+            Button("Copy Session Name") { copy(name) }
         }
         if workspace.hasContents(key) {
             Divider()
@@ -780,7 +783,7 @@ private struct RowView: View {
             }
         }
         .contentShape(Rectangle())
-        .help("\(row.title)\n\(row.key.agent.name) · \(tilde(row.cwd))")
+        .help(row.help)
     }
 
     /// Where and when it last ran, and its pull request. The place and

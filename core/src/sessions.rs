@@ -39,6 +39,9 @@ pub struct Session {
     pub agent: Agent,
     pub id: String,
     pub title: String,
+    /// The title is a saved session name from Claude or Codex.
+    #[uniffi(default = false)]
+    pub title_is_name: bool,
     pub cwd: PathBuf,
     /// Codex's creator (`codex-tui`, `codex_exec`, ...).
     pub originator: Option<String>,
@@ -225,6 +228,7 @@ impl Scanner {
                 if entry.agent == Agent::Codex {
                     if let Some(name) = names.and_then(|names| names.get(&session.id)) {
                         session.title.clone_from(name);
+                        session.title_is_name = true;
                     }
                 } else if let Some(status) = statuses.get(&session.id) {
                     if let Some(context) = &mut session.context {
@@ -319,6 +323,7 @@ impl Scanner {
             agent,
             id: p.id.clone(),
             title,
+            title_is_name: p.custom_title.is_some(),
             cwd: PathBuf::from(p.cwd.clone()?),
             originator: p.originator.clone(),
             created: entry.created,
@@ -930,6 +935,7 @@ mod tests {
         let mut scanner = Scanner::default();
         let session = scanner.visit(&path, Agent::Claude, None).unwrap();
         assert_eq!(session.title, "fix the bug");
+        assert!(!session.title_is_name);
         assert_eq!(session.cwd, Path::new("/work"));
 
         // The half-written line is read once it is complete.
@@ -943,6 +949,7 @@ mod tests {
         drop(file);
         let session = scanner.visit(&path, Agent::Claude, None).unwrap();
         assert_eq!(session.title, "Named");
+        assert!(session.title_is_name);
         fs::remove_file(path).unwrap();
     }
 

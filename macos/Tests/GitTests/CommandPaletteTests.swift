@@ -83,8 +83,8 @@ struct CommandPaletteTests {
 
     @Test func sessionIndexRefreshesNotesAndKeepsEqualMatchesInOrder() async {
         let index = SessionSearchIndex()
-        func item(_ id: String, title: String, note: String) -> SwitcherSession {
-            let row = Row(key: SessionKey(.codex, id), title: title, cwd: "/tmp", place: "Project", updated: Date(), order: Date())
+        func item(_ id: String, title: String, note: String, name: String? = nil) -> SwitcherSession {
+            let row = Row(key: SessionKey(.claude, id), title: title, sessionName: name, cwd: "/tmp", place: "Project", updated: Date(), order: Date())
             return SwitcherSession(row: row, state: .notRunning, elsewhere: nil, isCurrent: false,
                                    note: SessionNote(id: UUID(), session: id, title: title, folder: "/tmp", text: note, updated: Date()))
         }
@@ -96,6 +96,32 @@ struct CommandPaletteTests {
         #expect(await index.search([b, a], snapshot: snapshot, query: "cafe").map(\.id) == [a.id])
         let edited = item("a", title: "Café", note: "new task")
         #expect(await index.search([b, edited], snapshot: UUID(), query: "task").map(\.id) == [a.id])
+        let named = item("a", title: "Café", note: "new task", name: "my-app-3f")
+        #expect(await index.search([b, named], snapshot: UUID(), query: "my-app-3f").map(\.id) == [a.id])
+        #expect(await index.search([b, edited], snapshot: UUID(), query: "my-app-3f").isEmpty)
+    }
+
+    @Test func sessionRowsRefreshLiveNamesWithoutATranscriptChange() {
+        let workspace = Workspace(projectDir: "/tmp")
+        let claude = Session(agent: .claude, id: "shared-id", title: "Fix the parser", cwd: "/tmp", originator: nil,
+                             created: Date(), updated: Date(), inProject: true, branch: nil, pr: nil, limit: nil,
+                             turnStarted: nil, action: nil, context: nil, model: nil, modelName: nil, effort: nil)
+        var codex = claude
+        codex.agent = .codex
+        codex.title = "parser-fix"
+        codex.titleIsName = true
+        var scan = Scan(sessions: [claude, codex], complete: true, shells: [], codexThreads: [:], limits: Limits(),
+                        worktrees: [], elsewhere: [], claudeNames: [claude.id: "my-app-3f"], leftovers: [])
+        workspace.apply(scan, dir: "/tmp")
+        workspace.filter = "my-app-3f"
+        #expect(workspace.rows.map(\.key) == [claude.key])
+        #expect(workspace.row(for: codex.key)?.sessionName == "parser-fix")
+
+        scan.sessions = nil
+        scan.claudeNames = [:]
+        workspace.apply(scan, dir: "/tmp")
+        #expect(workspace.rows.isEmpty)
+        #expect(workspace.row(for: claude.key)?.sessionName == nil)
     }
 
     @Test

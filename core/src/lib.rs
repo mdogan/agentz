@@ -200,6 +200,9 @@ pub struct Scan {
     pub worktrees: Vec<Worktree>,
     /// Claude sessions running outside this app.
     pub elsewhere: Vec<RunningElsewhere>,
+    /// Live Claude display names by session ID, including our own tabs.
+    #[uniffi(default)]
+    pub claude_names: HashMap<String, String>,
     /// Programs left running in the background, biggest first.
     pub leftovers: Vec<Leftover>,
 }
@@ -321,7 +324,7 @@ impl SessionScanner {
         let shells = procs::shell_processes(&pids(&shell_pids), &procs, sessions, codex_links);
         let threads = procs::codex_threads(&pids(&new_codex_pids), &procs, sessions, codex_links);
         let quick = quick_shell.and_then(|p| u32::try_from(p).ok());
-        let elsewhere = procs::claude_elsewhere(&procs, std::process::id(), quick, None);
+        let claude = procs::claude_processes(&procs, std::process::id(), quick, None);
         let leftovers = procs::leftovers(&procs, leftover_args);
         let limits = Limits {
             claude: usage::claude(),
@@ -337,7 +340,8 @@ impl SessionScanner {
                 .collect(),
             limits,
             worktrees,
-            elsewhere,
+            elsewhere: claude.elsewhere,
+            claude_names: claude.names,
             leftovers,
         }
     }
@@ -350,7 +354,8 @@ impl SessionScanner {
 pub fn claude_running_elsewhere(id: String, quick_shell: Option<i32>) -> Option<RunningElsewhere> {
     let procs = procs::Snapshot::default();
     let quick = quick_shell.and_then(|p| u32::try_from(p).ok());
-    procs::claude_elsewhere(&procs, std::process::id(), quick, Some(&id))
+    procs::claude_processes(&procs, std::process::id(), quick, Some(&id))
+        .elsewhere
         .into_iter()
         .max_by_key(|s| s.busy)
 }

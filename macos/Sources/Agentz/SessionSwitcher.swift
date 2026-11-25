@@ -15,7 +15,7 @@ struct SwitcherSession: Identifiable {
     /// Searched after the title: where it ran, its branch, its agent and
     /// its note.
     var detail: String {
-        [row.place, row.branch ?? "", row.key.agent.name, tilde(row.cwd), note?.text ?? ""].joined(separator: " ")
+        [row.sessionName, row.place, row.branch, row.key.agent.name, tilde(row.cwd), note?.text].compactMap { $0 }.joined(separator: " ")
     }
 
     /// Every session, whatever the list's range and filters, the ones shown
@@ -48,6 +48,7 @@ struct SwitcherSession: Identifiable {
 actor SessionSearchIndex {
     private struct Entry {
         let title: String
+        let sessionName: String?
         let place: String
         let branch: String?
         let cwd: String
@@ -57,6 +58,7 @@ actor SessionSearchIndex {
 
         init(_ s: SwitcherSession) {
             title = s.row.title
+            sessionName = s.row.sessionName
             place = s.row.place
             branch = s.row.branch
             cwd = s.row.cwd
@@ -66,7 +68,8 @@ actor SessionSearchIndex {
         }
 
         func matches(_ s: SwitcherSession) -> Bool {
-            title == s.row.title && place == s.row.place && branch == s.row.branch && cwd == s.row.cwd && note == s.note?.text
+            title == s.row.title && sessionName == s.row.sessionName && place == s.row.place
+                && branch == s.row.branch && cwd == s.row.cwd && note == s.note?.text
         }
     }
     private var cache: [SessionKey: Entry] = [:]
@@ -164,7 +167,7 @@ private struct SwitcherRow: View {
             }
             state.frame(width: 16)
         }
-        .help("\(row.title)\n\(row.key.agent.name) · \(tilde(row.cwd))")
+        .help(row.help)
     }
 
     /// What it wants, else what it does, else where and when it ran.

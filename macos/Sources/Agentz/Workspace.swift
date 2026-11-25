@@ -90,6 +90,7 @@ final class Tab {
 struct Row: Identifiable, Equatable {
     var key: SessionKey
     var title: String
+    var sessionName: String?
     var cwd: String
     /// `repo`, or `repo/worktree` outside the main checkout.
     var place: String
@@ -123,6 +124,11 @@ struct Row: Identifiable, Equatable {
     /// row's part of it, when another of them is right next to it.
     var box: BoxPart?
     var id: SessionKey { key }
+
+    var help: String {
+        [title, sessionName == title ? nil : sessionName, "\(key.agent.name) · \(tilde(cwd))"]
+            .compactMap { $0 }.joined(separator: "\n")
+    }
 
     /// The list's groups, in order: active, the rest.
     var group: Int { active ? 0 : 1 }
@@ -305,6 +311,7 @@ final class Workspace {
     private(set) var runningKeys: Set<SessionKey> = []
     /// Claude sessions running outside agentz, as of the last scan.
     private(set) var elsewhere: [SessionKey: RunningElsewhere] = [:]
+    private var claudeNames: [String: String] = [:]
     private(set) var busyKeys: Set<SessionKey> = []
     /// Rows whose agent finished or asked something while the user was not
     /// looking, until the user looks, with what it said.
@@ -728,6 +735,7 @@ final class Workspace {
         }
         let elsewhere = Dictionary(scan.elsewhere.map { (SessionKey(.claude, $0.id), $0) }) { a, b in a.busy ? a : b }
         if elsewhere != self.elsewhere { self.elsewhere = elsewhere; rowsChanged = true }
+        if claudeNames != scan.claudeNames { claudeNames = scan.claudeNames; rowsChanged = true }
         let shellsChanged = linkShells(scan.shells)
         let codexChanged = bindNewCodexSessions(scan.codexThreads)
         if let scanned = scan.sessions {
@@ -868,7 +876,8 @@ final class Workspace {
             let order = tab?.order ?? s.updated
             let place = place(s.cwd)
             return Row(
-                key: key, title: s.title, cwd: s.cwd, place: place, branch: shownBranch(s.branch, place: place), pr: s.pr,
+                key: key, title: s.title, sessionName: sessionName(for: key, transcript: s),
+                cwd: s.cwd, place: place, branch: shownBranch(s.branch, place: place), pr: s.pr,
                 updated: s.updated, turnStarted: s.turnStarted, action: s.action, context: s.context, order: order,
                 bookmarked: bookmarks.contains(key), active: tab != nil
             )
@@ -877,7 +886,8 @@ final class Workspace {
         // shell running an agent is shown as that agent's session.
         for r in tabs where !rows.contains(where: { r.shows($0.key) }) {
             guard !onlyBookmarks || bookmarks.contains(r.key) else { continue }
-            rows.append(Row(key: r.key, title: r.title, cwd: r.cwd, place: place(r.cwd), updated: r.spawnedAt, order: r.order,
+            rows.append(Row(key: r.key, title: r.title, sessionName: sessionName(for: r.linked ?? r.key),
+                            cwd: r.cwd, place: place(r.cwd), updated: r.spawnedAt, order: r.order,
                             bookmarked: bookmarks.contains(r.key), active: true, git: r.git?.status))
         }
         // Bookmarks the scan has not read yet, or whose session is gone,
@@ -892,17 +902,25 @@ final class Workspace {
         return rows
     }
 
+    private func sessionName(for key: SessionKey, transcript: Session? = nil) -> String? {
+        if key.agent == .claude, let live = claudeNames[key.id] { return live }
+        if let transcript, transcript.titleIsName { return transcript.title }
+        return nil
+    }
+
     /// A selected session can be outside the current sidebar filter.
     func row(for key: SessionKey) -> Row? {
         if let row = tabRows.first(where: { $0.key == key }) { return row }
         if let session = sessions.first(where: { $0.key == key }) {
             let place = place(session.cwd)
-            return Row(key: key, title: session.title, cwd: session.cwd, place: place,
+            return Row(key: key, title: session.title, sessionName: sessionName(for: key, transcript: session),
+                       cwd: session.cwd, place: place,
                        branch: shownBranch(session.branch, place: place), pr: session.pr,
                        updated: session.updated, order: session.updated, bookmarked: bookmarks.contains(key))
         }
         guard let tab = tabs.first(where: { $0.shows(key) }) else { return nil }
-        return Row(key: key, title: tab.title, cwd: tab.cwd, place: place(tab.cwd), updated: tab.spawnedAt, order: tab.order)
+        return Row(key: key, title: tab.title, sessionName: sessionName(for: tab.linked ?? key),
+                   cwd: tab.cwd, place: place(tab.cwd), updated: tab.spawnedAt, order: tab.order)
     }
 
     /// Every session, whatever the range, repository and filter, for the
@@ -934,7 +952,8 @@ final class Workspace {
         if !filter.isEmpty {
             let q = filter.lowercased()
             rows = rows.filter {
-                $0.title.lowercased().contains(q) || $0.cwd.lowercased().contains(q) || $0.key.agent.name.contains(q)
+                $0.title.lowercased().contains(q) || $0.sessionName?.localizedStandardContains(filter) == true
+                    || $0.cwd.lowercased().contains(q) || $0.key.agent.name.contains(q)
                     || notes.note(for: $0.key)?.text.localizedStandardContains(filter) == true
             }
         }
