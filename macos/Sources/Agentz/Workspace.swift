@@ -2033,6 +2033,7 @@ final class Scanner {
         watcher = FolderWatcher(Array(directories), ignoring: [], fileEvents: true) { [weak self] paths in
             guard let self else { return }
             guard let paths else { lastFull = .distantPast; return }
+            var statusChanged = false
             for path in paths {
                 guard let root = roots.first(where: { pathStarts(path, with: $0.real) }) else { continue }
                 // Antigravity's conversations are SQLite files, `<id>.db`
@@ -2041,10 +2042,12 @@ final class Scanner {
                     || root.logical.hasSuffix("/antigravity-context")
                     || root.logical.hasSuffix("/antigravity-cli/conversations") {
                     changedPaths.insert(root.logical + path.dropFirst(root.real.count))
+                    if root.logical.hasSuffix("/antigravity-context") { statusChanged = true }
                 } else if isDirectory(path) || (path as NSString).pathExtension.isEmpty {
                     lastFull = .distantPast
                 }
             }
+            if statusChanged { scan() }
         }
         scan()
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in

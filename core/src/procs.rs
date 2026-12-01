@@ -528,15 +528,36 @@ fn is_antigravity_tui(proc: &Process) -> bool {
         )
 }
 
-/// The conversation an `agy` process has open: the steps file it keeps
-/// open. If it has more than one, as when it runs a sub-agent, the one with
-/// a row in the list, else the first.
+/// The conversation an `agy` process has open: its presence lock
+/// (`presence/<id>.lock`, held for the whole session even while the SQLite
+/// pool closes idle `.db` connections), falling back to `conversations/<id>.db`.
+/// If it has more than one, as when it runs a sub-agent, the one with a row
+/// in the list wins, else the first.
 fn antigravity_session(pid: u32, sessions: &[Session]) -> Option<String> {
-    let dir = antigravity::conversations_dir()?;
-    let open: Vec<String> = open_files(pid)
+    let presence = antigravity::presence_dir()?;
+    let conversations = antigravity::conversations_dir()?;
+    let files = open_files(pid);
+    antigravity_session_from_files(&files, &presence, &conversations, sessions)
+}
+
+fn antigravity_session_from_files(
+    files: &[PathBuf],
+    presence: &Path,
+    conversations: &Path,
+    sessions: &[Session],
+) -> Option<String> {
+    let mut open: Vec<String> = files
         .iter()
-        .filter_map(|p| antigravity::conversation_id(p, &dir))
+        .filter_map(|p| antigravity::presence_id(p, presence))
         .collect();
+    for id in files
+        .iter()
+        .filter_map(|p| antigravity::conversation_id(p, conversations))
+    {
+        if !open.contains(&id) {
+            open.push(id);
+        }
+    }
     open.iter()
         .find(|id| {
             sessions
@@ -1703,6 +1724,69 @@ mod tests {
         assert!(!agy(&["agy", "-p", "hi"]));
         assert!(!agy(&["antigravity", "models"]));
         assert!(!agy(&["gravity"]));
+    }
+
+    #[test]
+    fn antigravity_session_uses_presence_lock_when_db_is_closed() {
+        let presence = Path::new("/h/presence");
+        let conversations = Path::new("/h/conversations");
+        let known = Session {
+            agent: Agent::Antigravity,
+            id: "parent-id".into(),
+            title: "Parent".into(),
+            title_is_name: false,
+            cwd: PathBuf::from("/work"),
+            originator: None,
+            created: SystemTime::UNIX_EPOCH,
+            updated: SystemTime::UNIX_EPOCH,
+            in_project: true,
+            branch: None,
+            pr: None,
+            limit: None,
+            turn_started: None,
+            action: None,
+            context: None,
+            model: None,
+            model_name: None,
+            effort: None,
+            busy: None,
+        };
+        // Only the presence lock is open (SQLite pool closed the `.db`).
+        assert_eq!(
+            antigravity_session_from_files(
+                &[presence.join("parent-id.lock")],
+                presence,
+                conversations,
+                std::slice::from_ref(&known),
+            )
+            .as_deref(),
+            Some("parent-id")
+        );
+        // Falls back to `.db` if no presence lock is open.
+        assert_eq!(
+            antigravity_session_from_files(
+                &[conversations.join("parent-id.db")],
+                presence,
+                conversations,
+                std::slice::from_ref(&known),
+            )
+            .as_deref(),
+            Some("parent-id")
+        );
+        // Prefers a known top-level conversation over a sub-agent's files.
+        assert_eq!(
+            antigravity_session_from_files(
+                &[
+                    presence.join("sub-id.lock"),
+                    conversations.join("parent-id.db"),
+                ],
+                presence,
+                conversations,
+                &[known],
+            )
+            .as_deref(),
+            Some("parent-id")
+        );
     }
 
     #[test]

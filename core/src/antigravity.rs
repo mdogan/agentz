@@ -35,9 +35,22 @@ pub fn conversations_dir() -> Option<PathBuf> {
     Some(home()?.join("conversations"))
 }
 
+/// Where each running `agy` holds a presence lock for its conversation.
+pub fn presence_dir() -> Option<PathBuf> {
+    Some(home()?.join("presence"))
+}
+
 /// The id of a conversation from its steps file, `<home>/conversations/<id>.db`.
 pub fn conversation_id(path: &Path, conversations: &Path) -> Option<String> {
     if path.parent()? != conversations || path.extension()? != "db" {
+        return None;
+    }
+    Some(path.file_stem()?.to_str()?.to_string())
+}
+
+/// The id of a conversation from its presence lock, `<home>/presence/<id>.lock`.
+pub fn presence_id(path: &Path, presence: &Path) -> Option<String> {
+    if path.parent()? != presence || path.extension()? != "lock" {
         return None;
     }
     Some(path.file_stem()?.to_str()?.to_string())
@@ -743,6 +756,14 @@ mod tests {
         );
         assert_eq!(conversation_id(&dir.join("8b0d93c9.db-wal"), dir), None);
         assert_eq!(conversation_id(Path::new("/h/other/x.db"), dir), None);
+
+        let presence = Path::new("/h/presence");
+        assert_eq!(
+            presence_id(&presence.join("8b0d93c9.lock"), presence).as_deref(),
+            Some("8b0d93c9")
+        );
+        assert_eq!(presence_id(&presence.join("8b0d93c9.db"), presence), None);
+        assert_eq!(presence_id(Path::new("/h/other/x.lock"), presence), None);
     }
 
     #[test]

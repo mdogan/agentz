@@ -189,7 +189,7 @@ struct SidebarView: View {
                             .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(look.color(for: agent))
                             .accessibilityHidden(true)
-                        Text(agent.displayName)
+                        Text(agent == .antigravity ? "Agy" : agent.displayName)
                             .font(.system(size: fontSize, weight: .medium))
                             .lineLimit(1)
                     }
