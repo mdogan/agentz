@@ -187,8 +187,8 @@ final class ModelSwitcher {
 // MARK: - Views
 
 /// The picker in pane `pane`'s header, with how full the context is next
-/// to it. Empty unless the pane shows a running Claude or Codex: Antigravity
-/// keeps no model per session that agentz can read.
+/// to it. Empty unless the pane shows a running agent. For Antigravity it
+/// only shows what its status line said: agentz cannot change its model.
 struct ModelPicker: View {
     let workspace: Workspace
     let pane: Int
@@ -198,7 +198,9 @@ struct ModelPicker: View {
     @State private var hovered = false
 
     var body: some View {
-        if let target {
+        if let target, target.agent == .antigravity {
+            antigravity(target)
+        } else if let target {
             let look = Look.shared
             let switcher = ModelSwitcher.shared
             let state = state(target)
@@ -238,12 +240,38 @@ struct ModelPicker: View {
         }
     }
 
+    /// Antigravity's model, effort level and context, once its status line
+    /// said them, which it does before the first prompt is saved.
+    @ViewBuilder
+    private func antigravity(_ target: ModelTarget) -> some View {
+        let look = Look.shared
+        let session = target.session
+        if session?.modelName != nil || session?.context != nil {
+            HStack(spacing: 8) {
+                if let name = session?.modelName {
+                    Text(session?.effort.map { "\(name) · \($0)" } ?? name)
+                        .padding(.horizontal, 8)
+                        .help("Change the model with /model in Antigravity")
+                }
+                if let context = session?.context {
+                    ContextGauge(context: context, agent: target.agent, look: look)
+                }
+            }
+            .frame(height: 24)
+            .font(.system(size: 12))
+            .lineLimit(1)
+            .foregroundStyle(look.text)
+            .fixedSize()
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { onSize($0) }
+        }
+    }
+
     /// The session the pane runs, and its terminal.
     private var target: ModelTarget? {
         guard workspace.panes.keys.indices.contains(pane), let key = workspace.panes.keys[pane],
               let tab = workspace.tabs.first(where: { $0.key == key }),
               tab.isRunning, let terminal = tab.terminal,
-              let agentKey = workspace.agentKey(key), agentKey.agent != .antigravity
+              let agentKey = workspace.agentKey(key), agentKey.agent.isAgent
         else { return nil }
         let session = workspace.sessions.first { $0.key == agentKey }
         return ModelTarget(key: agentKey, agent: agentKey.agent, terminal: terminal, session: session)

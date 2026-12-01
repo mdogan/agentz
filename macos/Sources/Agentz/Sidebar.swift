@@ -546,8 +546,11 @@ struct SidebarView: View {
 
     private var footer: some View {
         let now = unixNow()
-        let usage = [(Agent.claude, workspace.limits.claude), (Agent.codex, workspace.limits.codex)]
+        // An agent whose button is off in Settings hides its limits too.
+        let usage = [(Agent.claude, workspace.limits.claude), (Agent.codex, workspace.limits.codex),
+                     (Agent.antigravity, workspace.limits.antigravity)]
             .compactMap { agent, u in u.map { (agent, $0) } }
+            .filter { StartButtons.shared.isShown($0.0) }
         return VStack(alignment: .leading, spacing: 10) {
             if let status = workspace.status {
                 Label(status, systemImage: "info.circle")
@@ -1068,7 +1071,7 @@ struct ContextGauge: View {
         }
         let size = agent == .claude
             ? "Claude tells its size only to agentz's status line, which this session did not run. "
-                + "Agentz › Install Claude Status Line adds it to sessions started outside agentz."
+                + "Installing it in Agentz › Settings… › General › Status Line adds it to sessions started outside agentz."
             : "Its size is not known."
         return "Context: \(used) tokens\n\(size)"
     }

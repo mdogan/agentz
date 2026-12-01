@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::action::{self, Action};
 use crate::antigravity;
-use crate::usage::ClaudeStatuses;
+use crate::usage::{self, LiveStatuses};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "lowercase")]
@@ -146,7 +146,8 @@ pub struct Scanner {
     /// Codex rollout files from the last scan, newest first.
     codex_files: Vec<PathBuf>,
     thread_names: ThreadNames,
-    claude_statuses: ClaudeStatuses,
+    claude_statuses: LiveStatuses,
+    antigravity_statuses: LiveStatuses,
     antigravity: antigravity::Reader,
     /// Antigravity's sessions from the last time its files were read.
     antigravity_sessions: Vec<Session>,
@@ -233,7 +234,9 @@ impl Scanner {
     fn list(&mut self) -> Vec<Session> {
         let names =
             codex_home().map(|home| self.thread_names.read(&home.join("session_index.jsonl")));
-        let statuses = self.claude_statuses.read();
+        let statuses = self
+            .claude_statuses
+            .read(usage::context_windows_dir().as_deref());
         let mut files = Vec::new();
         let mut sessions = Vec::new();
         for (path, entry) in &self.cache {
@@ -263,7 +266,22 @@ impl Scanner {
                 sessions.push(session);
             }
         }
-        sessions.extend(self.antigravity_sessions.iter().cloned());
+        let statuses = self
+            .antigravity_statuses
+            .read(usage::antigravity_status_dir().as_deref());
+        sessions.extend(self.antigravity_sessions.iter().map(|session| {
+            let mut session = session.clone();
+            if let Some(status) = statuses.get(&session.id) {
+                session.context = status.used.map(|used| ContextWindow {
+                    used,
+                    size: status.size,
+                });
+                session.model.clone_from(&status.model);
+                session.model_name.clone_from(&status.model_name);
+                session.effort.clone_from(&status.effort);
+            }
+            session
+        }));
         files.sort_unstable();
         self.codex_files = files.into_iter().map(|(_, p)| p.clone()).collect();
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
@@ -740,8 +758,8 @@ fn codex_settings(v: &Value, p: &mut Parsed) -> bool {
 }
 
 /// A transcript's timestamp, like `2026-09-03T09:32:07.350Z`. Only UTC
-/// times, which is what Claude and Codex write.
-fn parse_time(s: &str) -> Option<SystemTime> {
+/// times, which is what Claude, Codex and Antigravity write.
+pub(crate) fn parse_time(s: &str) -> Option<SystemTime> {
     let s = s.strip_suffix('Z')?;
     let (date, time) = s.split_once('T')?;
     let mut d = date.splitn(3, '-').map(|x| x.parse::<i64>().ok());

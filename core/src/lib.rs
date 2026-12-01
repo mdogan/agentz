@@ -242,6 +242,7 @@ pub fn archive_watch_paths() -> Vec<PathBuf> {
     }
     paths.extend(antigravity::conversations_dir());
     paths.extend(usage::context_windows_dir());
+    paths.extend(usage::antigravity_status_dir());
     paths
 }
 
@@ -334,6 +335,7 @@ impl SessionScanner {
         let limits = Limits {
             claude: usage::claude(),
             codex: codex_usage.read(scanner.codex_files()),
+            antigravity: usage::antigravity(),
         };
         Scan {
             sessions: changed.then(|| sessions.clone()),
@@ -398,20 +400,29 @@ pub fn working_directory(pid: i32) -> Option<PathBuf> {
     procs::working_dir(u32::try_from(pid).ok()?)
 }
 
-// ---------- Claude's status line ----------
+// ---------- Claude's and Antigravity's status line ----------
 
 #[derive(uniffi::Record)]
-pub struct ClaudeSettings {
-    /// The `--settings` value that makes Claude run `<exe> statusline`.
+pub struct StatusLineSettings {
+    /// The `--settings` value that makes the agent run `<exe> statusline`.
     pub settings: String,
     /// The user's own status line command, for `user_status_line_var()`.
     pub user_command: Option<String>,
 }
 
 #[uniffi::export]
-pub fn claude_settings(cwd: PathBuf, exe: PathBuf) -> Option<ClaudeSettings> {
+pub fn claude_settings(cwd: PathBuf, exe: PathBuf) -> Option<StatusLineSettings> {
     let (settings, user_command) = usage::claude_settings(&cwd, &exe)?;
-    Some(ClaudeSettings {
+    Some(StatusLineSettings {
+        settings,
+        user_command,
+    })
+}
+
+#[uniffi::export]
+pub fn antigravity_settings(exe: PathBuf) -> Option<StatusLineSettings> {
+    let (settings, user_command) = usage::antigravity_settings(&exe)?;
+    Some(StatusLineSettings {
         settings,
         user_command,
     })
@@ -424,14 +435,20 @@ pub fn user_status_line_var() -> String {
     usage::USER_STATUS_LINE_VAR.to_string()
 }
 
-/// `agentz statusline install|uninstall`. Returns what was done.
+/// `agentz statusline install|uninstall [claude|agy]`, for Claude or
+/// Antigravity. Returns what was done.
 #[uniffi::export]
-pub fn configure_status_line(action: String, exe: PathBuf) -> Result<String, CoreError> {
-    Ok(usage::configure_status_line(&action, &exe)?)
+pub fn configure_status_line(
+    agent: Agent,
+    action: String,
+    exe: PathBuf,
+) -> Result<String, CoreError> {
+    Ok(usage::configure_status_line(agent, &action, &exe)?)
 }
 
-/// `agentz statusline`: reads Claude's status from stdin, saves the rate
-/// limits, runs the user's own status line and returns its exit code.
+/// `agentz statusline`: reads Claude's or Antigravity's status from stdin,
+/// saves the rate limits, runs the user's own status line and returns its
+/// exit code.
 #[uniffi::export]
 pub fn run_status_line() -> i32 {
     usage::status_line().unwrap_or_else(|e| {

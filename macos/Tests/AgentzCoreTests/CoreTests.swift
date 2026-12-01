@@ -43,7 +43,7 @@ final class BridgeTests: XCTestCase {
         XCTAssertEqual(Agent.agents.filter(\.isAgent), [.claude, .codex, .antigravity])
         XCTAssertFalse(Agent.shell.isAgent)
         XCTAssertNil(Agent(name: "vim"))
-        XCTAssertEqual(Limits(), Limits(claude: nil, codex: nil))
+        XCTAssertEqual(Limits(), Limits(claude: nil, codex: nil, antigravity: nil))
     }
 }
 

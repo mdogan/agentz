@@ -302,7 +302,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 setRecentProjectsLimit: { [weak self] limit in self?.setRecentFoldersLimit(limit) },
                 selectTheme: { [weak self] name in self?.pickTheme(name) },
                 notificationSettings: { [weak self] in self?.notificationSettings(nil) },
-                statusLine: { [weak self] install in self?.configureStatusLine(install ? "install" : "uninstall") }
+                statusLine: { [weak self] agent, install in self?.configureStatusLine(agent, install ? "install" : "uninstall") }
             ))
             settingsWindow = SettingsWindowController(bindings: keyBindings, general: general)
         }
@@ -751,10 +751,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         shortcutsWindow?.showWindow(nil)
     }
 
-    private func configureStatusLine(_ action: String) {
+    private func configureStatusLine(_ agent: Agent, _ action: String) {
         let alert = NSAlert()
         do {
-            alert.messageText = try AgentzCore.configureStatusLine(action, Bundle.main.executablePath ?? "agentz")
+            alert.messageText = try AgentzCore.configureStatusLine(agent, action, Bundle.main.executablePath ?? "agentz")
         } catch {
             alert.alertStyle = .warning
             alert.messageText = "\(error)"

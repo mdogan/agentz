@@ -764,7 +764,11 @@ final class Workspace {
         var out: [SessionKey: LimitInfo] = [:]
         for s in sessions {
             guard let stop = s.limit, stop.at > week else { continue }
-            let usage = s.agent == .codex ? limits.codex : limits.claude
+            let usage = switch s.agent {
+            case .codex: limits.codex
+            case .antigravity: limits.antigravity
+            default: limits.claude
+            }
             out[s.key] = LimitInfo(stop: stop, reset: limitReset(stop.message, at: stop.at) ?? limitReset(usage, after: stop.at))
         }
         return out
@@ -2012,6 +2016,7 @@ final class Scanner {
                 // Antigravity's conversations are SQLite files, `<id>.db`
                 // and its `-wal`.
                 if path.hasSuffix(".jsonl") || root.logical.hasSuffix("/claude-context")
+                    || root.logical.hasSuffix("/antigravity-context")
                     || root.logical.hasSuffix("/antigravity-cli/conversations") {
                     changedPaths.insert(root.logical + path.dropFirst(root.real.count))
                 } else if isDirectory(path) || (path as NSString).pathExtension.isEmpty {

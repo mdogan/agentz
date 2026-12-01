@@ -3,9 +3,10 @@ import AppKit
 
 let usage = """
 usage: agentz [folder]                  open the app for a folder (default: here)
-       agentz statusline                Claude's status line command (reads stdin)
-       agentz statusline install        report limits from every manual `claude` launch
-       agentz statusline uninstall      restore the earlier status line
+       agentz statusline                Claude's and Antigravity's status line command (reads stdin)
+       agentz statusline install [agy]  report limits from every `claude` (or `agy`) started by hand
+       agentz statusline uninstall [agy]
+                                        restore the earlier status line
        agentz --list                    list this project's sessions
 """
 
@@ -14,8 +15,16 @@ let args = Array(CommandLine.arguments.dropFirst())
 switch args.first {
 case "statusline":
     if args.count > 1 {
+        let agent: Agent
+        switch args.count > 2 ? args[2] : "claude" {
+        case "claude": agent = .claude
+        case "agy", "antigravity": agent = .antigravity
+        default:
+            FileHandle.standardError.write(Data("agentz: usage: agentz statusline [install|uninstall] [claude|agy]\n".utf8))
+            exit(1)
+        }
         do {
-            print(try configureStatusLine(args[1], Bundle.main.executablePath ?? CommandLine.arguments[0]))
+            print(try configureStatusLine(agent, args[1], Bundle.main.executablePath ?? CommandLine.arguments[0]))
             exit(0)
         } catch {
             FileHandle.standardError.write(Data("agentz: \(error)\n".utf8))

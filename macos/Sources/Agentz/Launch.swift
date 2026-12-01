@@ -14,11 +14,17 @@ struct Launch {
     static func agent(_ agent: Agent, args: [String], cwd: String) -> Launch {
         var args = args
         var env: [String: String] = [:]
-        // Claude only tells its status line how much of the rate limits is
-        // left, so we put ours in front of the user's.
-        if agent == .claude, let exe = Bundle.main.executablePath, let claude = claudeSettings(cwd, exe) {
-            args += ["--settings", claude.settings]
-            if let theirs = claude.userCommand { env[userStatusLineVar()] = theirs }
+        // Claude and Antigravity only tell their status line how much of
+        // the rate limits is left, so we put ours in front of the user's.
+        let exe = Bundle.main.executablePath
+        let statusLine: StatusLineSettings? = switch agent {
+        case .claude: exe.flatMap { claudeSettings(cwd, $0) }
+        case .antigravity: exe.flatMap { antigravitySettings($0) }
+        default: nil
+        }
+        if let statusLine {
+            args += ["--settings", statusLine.settings]
+            if let theirs = statusLine.userCommand { env[userStatusLineVar()] = theirs }
         }
         let (program, extraVar) = switch agent {
         case .claude: ("claude", "AGENTZ_CLAUDE_ARGS")

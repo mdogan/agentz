@@ -19,7 +19,7 @@ final class GeneralSettings {
         var setRecentProjectsLimit: (Int) -> Void
         var selectTheme: (String?) -> Void
         var notificationSettings: () -> Void
-        var statusLine: (_ install: Bool) -> Void
+        var statusLine: (_ agent: Agent, _ install: Bool) -> Void
     }
 
     @ObservationIgnored let actions: Actions
@@ -173,14 +173,18 @@ struct GeneralSettingsView: View {
                             .buttonStyle(SettingsButtonStyle())
                     }
                 }
-                SettingsSection("Claude Status Line") {
-                    SettingsRow("Status line",
-                                detail: "Gives agentz Claude's rate limits and context window size from a claude you start by hand.") {
-                        HStack(spacing: 6) {
-                            Button("Install") { model.actions.statusLine(true) }
-                            Button("Uninstall") { model.actions.statusLine(false) }
+                SettingsSection("Status Line") {
+                    ForEach([
+                        (Agent.claude, "Gives agentz Claude's rate limits and context window size from a claude you start by hand."),
+                        (Agent.antigravity, "Gives agentz Antigravity's rate limits, model and context from an agy you start by hand."),
+                    ], id: \.0) { agent, detail in
+                        SettingsRow(agent.displayName, detail: detail) {
+                            HStack(spacing: 6) {
+                                Button("Install") { model.actions.statusLine(agent, true) }
+                                Button("Uninstall") { model.actions.statusLine(agent, false) }
+                            }
+                            .buttonStyle(SettingsButtonStyle())
                         }
-                        .buttonStyle(SettingsButtonStyle())
                     }
                 }
             }
@@ -204,7 +208,7 @@ struct GeneralSettingsView: View {
         switch agent {
         case .shell: "Starts a shell, above the session list and on a hovered session."
         case .git: "Opens a repo's git tab, above the session list and on a hovered session."
-        default: "Starts a new \(agent.displayName) session, above the session list and on a hovered session."
+        default: "Starts a new \(agent.displayName) session, above the session list and on a hovered session. Off also hides its rate limits."
         }
     }
 
