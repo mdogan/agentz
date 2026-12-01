@@ -177,6 +177,10 @@ fn status_line_command(exe: &Path) -> String {
     format!("{} statusline", shell_quote(&exe.to_string_lossy()))
 }
 
+fn title_command(exe: &Path) -> String {
+    format!("{} title", shell_quote(&exe.to_string_lossy()))
+}
+
 fn command(line: &Value) -> Option<String> {
     line["command"]
         .as_str()
@@ -468,6 +472,32 @@ pub fn status_line() -> anyhow::Result<i32> {
     Ok(child.wait()?.code().unwrap_or(1))
 }
 
+/// `agentz title`: Antigravity runs this on each state change with its
+/// status as JSON on stdin, and sets the terminal title from stdout.
+/// Prefixes with `◐` while working and `✳` otherwise so `TurnTracker`
+/// sees when the agent is busy.
+pub fn title() -> anyhow::Result<i32> {
+    let mut input = Vec::new();
+    std::io::stdin().read_to_end(&mut input)?;
+    let v = serde_json::from_slice::<Value>(&input).unwrap_or_default();
+    println!("{}", antigravity_title(&v));
+    Ok(0)
+}
+
+fn antigravity_title(v: &Value) -> String {
+    let working = matches!(v["agent_state"].as_str(), Some("working" | "tool_use"))
+        && v["tool_confirmation_pending"] != Value::Bool(true);
+    let mark = if working { "◐" } else { "✳" };
+    match v["conversation_title"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(title) => format!("{mark} {title}"),
+        None => format!("{mark} Antigravity"),
+    }
+}
+
 /// Quotes `s` for `sh`.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -684,6 +714,14 @@ pub(crate) fn antigravity_status_dir() -> Option<PathBuf> {
     )
 }
 
+/// What the status line last saved for one Antigravity conversation.
+pub fn antigravity_status(id: &str) -> Option<LiveStatus> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return None;
+    }
+    LiveStatus::parse(&fs::read_to_string(antigravity_status_dir()?.join(id)).ok()?)
+}
+
 pub fn antigravity() -> Option<Usage> {
     let text = fs::read_to_string(antigravity_file()?).ok()?;
     parse_antigravity(&serde_json::from_str(&text).ok()?)
@@ -761,7 +799,12 @@ fn antigravity_settings_for(home: &Path, exe: &Path) -> (String, Option<String>)
     line["type"] = Value::String("command".into());
     line["command"] = Value::String(ours);
     line["enabled"] = Value::Bool(true);
-    let settings = serde_json::json!({ "statusLine": line });
+    let title = serde_json::json!({
+        "type": "command",
+        "command": title_command(exe),
+        "enabled": true,
+    });
+    let settings = serde_json::json!({ "statusLine": line, "title": title });
     (settings.to_string(), user_cmd)
 }
 
@@ -1131,7 +1174,43 @@ mod tests {
         let (line, theirs) = settings(&home);
         assert_eq!(line["stack_with_default"], true);
         assert_eq!(theirs, None);
+
+        // Title hook is also set so TurnTracker sees working/idle state.
+        let (text, _) = antigravity_settings_for(&home, exe);
+        let parsed: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            parsed["title"],
+            serde_json::json!({
+                "type": "command",
+                "command": "'/Applications/Agentz.app/Contents/MacOS/agentz' title",
+                "enabled": true,
+            })
+        );
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn antigravity_title_reports_working_and_idle_states() {
+        assert_eq!(
+            antigravity_title(&serde_json::json!({ "agent_state": "working", "conversation_title": "Fix bug" })),
+            "◐ Fix bug"
+        );
+        assert_eq!(
+            antigravity_title(&serde_json::json!({ "agent_state": "tool_use" })),
+            "◐ Antigravity"
+        );
+        assert_eq!(
+            antigravity_title(&serde_json::json!({ "agent_state": "tool_use", "tool_confirmation_pending": true })),
+            "✳ Antigravity"
+        );
+        assert_eq!(
+            antigravity_title(&serde_json::json!({ "agent_state": "idle", "conversation_title": "Fix bug" })),
+            "✳ Fix bug"
+        );
+        assert_eq!(
+            antigravity_title(&serde_json::json!({ "agent_state": "reviewing" })),
+            "✳ Antigravity"
+        );
     }
 
     #[test]

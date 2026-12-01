@@ -48,14 +48,49 @@ struct ModelPickerTests {
       enter select · esc back
     """
 
+    private let agyAutocomplete = """
+    ────────────────────────────────────────────────
+    > /model gemini-4-carbon-medium
+    ────────────────────────────────────────────────
+    > Gemini 4 Carbon (Medium)  gemini-4-carbon-medium
+      ↑/↓ Navigate · enter Select · tab Complete
+    ? for shortcuts                   auto · Gemini 4 Neon · medium
+    """
+
+    private let agyMenu = """
+    Switch Model
+
+      Search:
+       ────────────────────
+
+    > Gemini 4 Neon     (current)
+      Gemini 4 Carbon
+      Orchestrator
+
+      Effort  ◂ ●━━◉──○──○ ▸
+    Keyboard: ↑/↓ Navigate  ←/→ Effort  enter Select  esc Go Back
+    """
+
+    private let agyTrust = """
+    Do you trust the contents of this project?
+
+    > Yes, I trust this folder
+      No, exit
+
+      ↑/↓ Navigate · enter Confirm
+    """
+
     @Test func theInputBoxIsTheLowestLineWithThePromptSign() {
         #expect(AgentInput.text(in: claudeIdle, agent: .claude) == "/effort low")
         #expect(AgentInput.text(in: codexDraft, agent: .codex) == "my draft/model --reasoning=high")
+        #expect(AgentInput.text(in: agyAutocomplete, agent: .antigravity) == "/model gemini-4-carbon-medium")
     }
 
     @Test func aMenuInPlaceOfTheInputBoxIsNotOne() {
         #expect(AgentInput.text(in: claudeMenu, agent: .claude) == nil)
         #expect(AgentInput.text(in: codexMenu, agent: .codex) == nil)
+        #expect(AgentInput.text(in: agyMenu, agent: .antigravity) == nil)
+        #expect(AgentInput.text(in: agyTrust, agent: .antigravity) == nil)
     }
 
     @Test func claudeGetsOneCommandForEachChange() {
@@ -73,6 +108,19 @@ struct ModelPickerTests {
         #expect(AgentInput.commands(.codex, model: sol, effort: nil, current: high) == ["/model gpt-6.2-sol --reasoning=high"])
         #expect(AgentInput.commands(.codex, model: sol, effort: nil, current: ultra) == ["/model gpt-6.2-sol --reasoning=low"])
         #expect(AgentInput.commands(.codex, model: nil, effort: "medium", current: high) == ["/model --reasoning=medium"])
+    }
+
+    @Test func antigravityBuildsSlugForModelAndEffortCommandForEffortOnly() {
+        let carbon = ModelChoice(id: "gemini-4-carbon", name: "Gemini 4 Carbon", description: nil,
+                                 efforts: ["low", "medium", "high"], defaultEffort: "medium")
+        let orchestrator = ModelChoice(id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)",
+                                       description: nil, efforts: [], defaultEffort: nil)
+        let high = ModelState(model: "Gemini 4 Neon (High)", name: "Gemini 4 Neon", effort: "high")
+        let xhigh = ModelState(model: "Gemini 4 Neon (XHigh)", name: "Gemini 4 Neon", effort: "xhigh")
+        #expect(AgentInput.commands(.antigravity, model: carbon, effort: nil, current: high) == ["/model gemini-4-carbon-high"])
+        #expect(AgentInput.commands(.antigravity, model: carbon, effort: nil, current: xhigh) == ["/model gemini-4-carbon-medium"])
+        #expect(AgentInput.commands(.antigravity, model: orchestrator, effort: nil, current: high) == ["/model gemini-pro-orchestrator-neon"])
+        #expect(AgentInput.commands(.antigravity, model: nil, effort: "low", current: high) == ["/effort low"])
     }
 
     @Test func claudeModelNamesComeFromTheirIds() {

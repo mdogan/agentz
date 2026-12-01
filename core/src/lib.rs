@@ -457,6 +457,16 @@ pub fn run_status_line() -> i32 {
     })
 }
 
+/// `agentz title`: reads Antigravity's status from stdin and prints a window
+/// title prefixed with `◐` while working or `✳` when idle.
+#[uniffi::export]
+pub fn run_title() -> i32 {
+    usage::title().unwrap_or_else(|e| {
+        eprintln!("agentz: {e:#}");
+        1
+    })
+}
+
 /// Quotes `s` for `sh`.
 #[uniffi::export]
 pub fn shell_quote(s: String) -> String {
@@ -472,8 +482,15 @@ pub fn model_choices(agent: Agent) -> Vec<ModelChoice> {
     models::choices(agent)
 }
 
-/// A Claude session's model and effort level as its status line last
-/// said, for a session with no transcript yet.
+/// Runs `agy models` to refresh Antigravity's cached models list and returns
+/// them.
+#[uniffi::export]
+pub fn refresh_antigravity_models() -> Vec<ModelChoice> {
+    models::refresh_antigravity_choices()
+}
+
+/// A Claude or Antigravity session's model and effort level as its status
+/// line last said, for a session with no transcript yet.
 #[derive(uniffi::Record)]
 pub struct LiveModel {
     pub model: Option<String>,
@@ -484,6 +501,17 @@ pub struct LiveModel {
 #[uniffi::export]
 pub fn claude_live_model(id: String) -> Option<LiveModel> {
     let status = usage::claude_status(&id)?;
+    status.model.as_ref()?;
+    Some(LiveModel {
+        model: status.model,
+        model_name: status.model_name,
+        effort: status.effort,
+    })
+}
+
+#[uniffi::export]
+pub fn antigravity_live_model(id: String) -> Option<LiveModel> {
+    let status = usage::antigravity_status(&id)?;
     status.model.as_ref()?;
     Some(LiveModel {
         model: status.model,
@@ -505,6 +533,19 @@ pub fn codex_default_model() -> Option<LiveModel> {
     })
 }
 
+/// Antigravity's default model and effort level from its settings, for a
+/// new session before its first prompt. Nil if its settings set no model.
+#[uniffi::export]
+pub fn antigravity_default_model() -> Option<LiveModel> {
+    let (model, model_name, effort) = models::antigravity_default_model();
+    model.as_ref()?;
+    Some(LiveModel {
+        model,
+        model_name,
+        effort,
+    })
+}
+
 /// Claude's default model and effort levels as they are now, for
 /// `restore_claude_defaults`. Nil if its settings can't be read.
 #[uniffi::export]
@@ -517,6 +558,21 @@ pub fn claude_defaults() -> Option<String> {
 #[uniffi::export]
 pub fn restore_claude_defaults(saved: String) -> Result<bool, CoreError> {
     Ok(models::restore_claude_defaults(&saved)?)
+}
+
+/// Antigravity's default model as it is now, for
+/// `restore_antigravity_defaults`. Nil if its settings can't be read.
+#[uniffi::export]
+pub fn antigravity_defaults() -> Option<String> {
+    models::antigravity_defaults()
+}
+
+/// Puts back the default `antigravity_defaults` returned, which
+/// Antigravity's `/model` and `/effort` change. True if it wrote the
+/// settings.
+#[uniffi::export]
+pub fn restore_antigravity_defaults(saved: String) -> Result<bool, CoreError> {
+    Ok(models::restore_antigravity_defaults(&saved)?)
 }
 
 // ---------- saved tabs ----------

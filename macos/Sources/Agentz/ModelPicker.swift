@@ -1,17 +1,19 @@
 // The model and effort picker in an agent's pane header.
 //
 // It changes the running session by typing the agent's own command into
-// its terminal: `/model <alias>` or `/effort <level>` for Claude, and
-// `/model <model> --reasoning=<level>` for Codex. Both run these at once,
-// even while busy, and the change counts from the next request.
+// its terminal: `/model <alias>` or `/effort <level>` for Claude,
+// `/model <model> --reasoning=<level>` for Codex, and `/model <slug>` or
+// `/effort <level>` for Antigravity. All run these at once, and the change
+// counts from the next request.
 //
 // Typing is safe only into an input box that is empty: the command is
 // pasted, and Enter is pressed only when the box shows exactly the
 // command. Else what was pasted is deleted again, and the user's draft is
 // as it was.
 //
-// Claude also saves the choice as the default for new sessions; the core
-// saves its defaults before and puts them back after (see models.rs).
+// Claude and Antigravity also save the choice as the default for new
+// sessions; the core saves their defaults before and puts them back after
+// (see models.rs).
 
 import AgentzCore
 import AppKit
@@ -28,16 +30,23 @@ struct ModelState: Equatable {
 
 /// Reads an agent's input box from its screen.
 enum AgentInput {
-    /// The sign in front of the input box: Claude's `❯`, Codex's `›`.
+    /// The sign in front of the input box: Claude's `❯`, Codex's `›`,
+    /// Antigravity's `>`.
     static func prompt(_ agent: Agent) -> Character {
-        agent == .codex ? "›" : "❯"
+        switch agent {
+        case .codex: "›"
+        case .antigravity: ">"
+        default: "❯"
+        }
     }
 
     /// The text in the input box: the lowest line that starts with the
     /// prompt sign, among the last lines that show. Nil when there is none:
     /// the agent asks something or shows a menu there. Past prompts start
-    /// with the sign too, but Claude's box has a rule above it, and Codex
-    /// marks the picked item of a menu, which is numbered, with the sign.
+    /// with the sign too, but Claude's box has a rule above it, Antigravity's
+    /// has a rule both above and below it (which skips its autocomplete popup
+    /// under the box), and Codex marks the picked item of a menu, which is
+    /// numbered, with the sign.
     static func text(in screen: String, agent: Agent) -> String? {
         let prompt = prompt(agent)
         // Claude puts a no-break space after its sign.
@@ -53,6 +62,12 @@ enum AgentInput {
             case .claude:
                 let above = i > lines.startIndex ? lines[i - 1].drop(while: \.isWhitespace) : ""
                 return above.first == "─" ? text : nil
+            case .antigravity:
+                let above = i > lines.startIndex ? lines[i - 1].drop(while: \.isWhitespace) : ""
+                let next = lines.index(after: i)
+                let below = next < lines.endIndex ? lines[next].drop(while: \.isWhitespace) : ""
+                if above.first == "─", below.first == "─" { return text }
+                continue
             default:
                 return text.range(of: #"^\d+\. "#, options: .regularExpression) == nil ? text : nil
             }
@@ -71,7 +86,13 @@ enum AgentInput {
             let wanted = effort ?? current.effort
             let level = wanted.flatMap { model.efforts.contains($0) ? $0 : nil } ?? model.defaultEffort
             return [level.map { "/model \(model.id) --reasoning=\($0)" } ?? "/model \(model.id)"]
-        case .antigravity, .shell, .git:
+        case .antigravity:
+            guard let model else { return effort.map { ["/effort \($0)"] } ?? [] }
+            guard !model.efforts.isEmpty else { return ["/model \(model.id)"] }
+            let wanted = effort ?? current.effort
+            let level = wanted.flatMap { model.efforts.contains($0) ? $0 : nil } ?? model.defaultEffort
+            return [level.map { "/model \(model.id)-\($0)" } ?? "/model \(model.id)"]
+        case .shell, .git:
             return []
         }
     }
@@ -89,13 +110,45 @@ final class ModelSwitcher {
     private(set) var problems: [SessionKey: String] = [:]
     /// What was last changed to, shown until the session tells itself.
     private(set) var sent: [SessionKey: ModelState] = [:]
-    /// One change at a time: Claude's defaults are saved and put back
-    /// around each, and two at once would save the other's.
+    /// Antigravity's models, cached on disk and refreshed via `agy models`.
+    private(set) var antigravityChoices: [ModelChoice] = []
+    private(set) var loadingAntigravity = false
+    /// One change at a time: Claude's and Antigravity's defaults are saved
+    /// and put back around each, and two at once would save the other's.
     @ObservationIgnored private var queue: Task<Void, Never>?
+    @ObservationIgnored private var refreshedAntigravityAt: Date?
 
-    /// Codex's models, read when its menu opens.
+    /// Models for `agent`, read when its menu opens.
     func choices(_ agent: Agent) -> [ModelChoice] {
-        modelChoices(agent)
+        if agent == .antigravity {
+            if antigravityChoices.isEmpty {
+                antigravityChoices = modelChoices(.antigravity)
+            }
+            return antigravityChoices
+        }
+        return modelChoices(agent)
+    }
+
+    /// Refreshes Antigravity's models list via `agy models` off the main
+    /// thread if it has not been refreshed recently.
+    func refreshAntigravityIfNeeded() {
+        guard !loadingAntigravity else { return }
+        if !antigravityChoices.isEmpty, let last = refreshedAntigravityAt,
+           Date().timeIntervalSince(last) < 600 {
+            return
+        }
+        loadingAntigravity = true
+        Task { [weak self] in
+            let fresh = await Task.detached(priority: .userInitiated) {
+                refreshAntigravityModels()
+            }.value
+            guard let self else { return }
+            if !fresh.isEmpty {
+                antigravityChoices = fresh
+                refreshedAntigravityAt = Date()
+            }
+            loadingAntigravity = false
+        }
     }
 
     func change(_ key: SessionKey, agent: Agent, terminal: Terminal, model: ModelChoice?, effort: String?, current: ModelState) {
@@ -107,7 +160,11 @@ final class ModelSwitcher {
         queue = Task { [weak self] in
             await previous?.value
             guard let self else { return }
-            let saved = agent == .claude ? claudeDefaults() : nil
+            let saved: String? = switch agent {
+            case .claude: claudeDefaults()
+            case .antigravity: antigravityDefaults()
+            default: nil
+            }
             var problem: String?
             var typed = false
             for command in commands {
@@ -115,14 +172,24 @@ final class ModelSwitcher {
                 if problem != nil { break }
                 typed = true
             }
-            if typed, let saved { await restoreDefaults(saved) }
+            if typed, let saved { await restoreDefaults(saved, agent: agent) }
             if problem == nil {
                 var state = sent[key] ?? current
                 if let model {
                     state.model = model.id
                     state.name = model.name
+                    if model.efforts.isEmpty {
+                        state.effort = nil
+                    } else if let effort {
+                        state.effort = effort
+                    } else if let cur = state.effort, !model.efforts.contains(cur) {
+                        state.effort = model.defaultEffort
+                    } else if state.effort == nil {
+                        state.effort = model.defaultEffort
+                    }
+                } else if let effort {
+                    state.effort = effort
                 }
-                if let effort { state.effort = effort }
                 sent[key] = state
             }
             problems[key] = problem
@@ -170,13 +237,17 @@ final class ModelSwitcher {
         return nil
     }
 
-    /// Puts back Claude's defaults once it saved its own. It saves them
-    /// right after the command, or after its question was answered.
-    private func restoreDefaults(_ saved: String) async {
+    /// Puts back Claude's or Antigravity's defaults once it saved its own.
+    /// It saves them right after the command, or after Claude's question was
+    /// answered.
+    private func restoreDefaults(_ saved: String, agent: Agent) async {
         let end = Date().addingTimeInterval(8)
         var restored: Date?
         while Date() < end {
-            if (try? restoreClaudeDefaults(saved)) == true { restored = Date() }
+            let didRestore = agent == .antigravity
+                ? (try? restoreAntigravityDefaults(saved)) == true
+                : (try? restoreClaudeDefaults(saved)) == true
+            if didRestore { restored = Date() }
             // Claude may save twice: the model, then its effort level.
             if let restored, Date().timeIntervalSince(restored) > 1.5 { return }
             try? await Task.sleep(for: .milliseconds(150))
@@ -187,8 +258,7 @@ final class ModelSwitcher {
 // MARK: - Views
 
 /// The picker in pane `pane`'s header, with how full the context is next
-/// to it. Empty unless the pane shows a running agent. For Antigravity it
-/// only shows what its status line said: agentz cannot change its model.
+/// to it. Empty unless the pane shows a running agent.
 struct ModelPicker: View {
     let workspace: Workspace
     let pane: Int
@@ -198,9 +268,7 @@ struct ModelPicker: View {
     @State private var hovered = false
 
     var body: some View {
-        if let target, target.agent == .antigravity {
-            antigravity(target)
-        } else if let target {
+        if let target {
             let look = Look.shared
             let switcher = ModelSwitcher.shared
             let state = state(target)
@@ -240,32 +308,6 @@ struct ModelPicker: View {
         }
     }
 
-    /// Antigravity's model, effort level and context, once its status line
-    /// said them, which it does before the first prompt is saved.
-    @ViewBuilder
-    private func antigravity(_ target: ModelTarget) -> some View {
-        let look = Look.shared
-        let session = target.session
-        if session?.modelName != nil || session?.context != nil {
-            HStack(spacing: 8) {
-                if let name = session?.modelName {
-                    Text(session?.effort.map { "\(name) · \($0)" } ?? name)
-                        .padding(.horizontal, 8)
-                        .help("Change the model with /model in Antigravity")
-                }
-                if let context = session?.context {
-                    ContextGauge(context: context, agent: target.agent, look: look)
-                }
-            }
-            .frame(height: 24)
-            .font(.system(size: 12))
-            .lineLimit(1)
-            .foregroundStyle(look.text)
-            .fixedSize()
-            .onGeometryChange(for: CGSize.self) { $0.size } action: { onSize($0) }
-        }
-    }
-
     /// The session the pane runs, and its terminal.
     private var target: ModelTarget? {
         guard workspace.panes.keys.indices.contains(pane), let key = workspace.panes.keys[pane],
@@ -277,20 +319,29 @@ struct ModelPicker: View {
         return ModelTarget(key: agentKey, agent: agentKey.agent, terminal: terminal, session: session)
     }
 
-    /// What the session says, else what Claude's status line saved, else
-    /// what was last sent, else Codex's defaults: a new Codex session
-    /// writes its rollout only with its first prompt.
+    /// What the session says, else what its status line saved, else what was
+    /// last sent, else Codex's or Antigravity's defaults: a new session writes
+    /// its rollout or conversation only with its first prompt.
     private func state(_ target: ModelTarget) -> ModelState {
         var state = ModelState(model: target.session?.model, name: target.session?.modelName, effort: target.session?.effort)
-        if state.model == nil, target.agent == .claude, let live = claudeLiveModel(target.key.id) {
-            state = ModelState(model: live.model, name: live.modelName, effort: live.effort)
+        if state.model == nil {
+            if target.agent == .claude, let live = claudeLiveModel(target.key.id) {
+                state = ModelState(model: live.model, name: live.modelName, effort: live.effort)
+            } else if target.agent == .antigravity, let live = antigravityLiveModel(target.key.id) {
+                state = ModelState(model: live.model, name: live.modelName, effort: live.effort)
+            }
         }
         let sent = ModelSwitcher.shared.sent[target.key]
         if state.model == nil { state.model = sent?.model; state.name = sent?.name }
         if state.effort == nil { state.effort = sent?.effort }
-        if target.agent == .codex, target.session == nil, let defaults = codexDefaultModel() {
-            if state.model == nil { state.model = defaults.model }
-            if state.effort == nil { state.effort = defaults.effort }
+        if target.session == nil {
+            if target.agent == .codex, let defaults = codexDefaultModel() {
+                if state.model == nil { state.model = defaults.model }
+                if state.effort == nil { state.effort = defaults.effort }
+            } else if target.agent == .antigravity, let defaults = antigravityDefaultModel() {
+                if state.model == nil { state.model = defaults.model; state.name = defaults.modelName }
+                if state.effort == nil { state.effort = defaults.effort }
+            }
         }
         return state
     }
@@ -310,10 +361,10 @@ struct ModelTarget {
 }
 
 /// A model's name from its id: `claude-opus-5-5` is `Opus 5.5`; a Codex
-/// model's name is in its models list.
+/// or Antigravity model's name is in its models list.
 func modelName(_ id: String, agent: Agent) -> String {
-    if agent == .codex {
-        return modelChoices(.codex).first { $0.id == id }?.name ?? id
+    if agent == .codex || agent == .antigravity {
+        return modelChoices(agent).first { $0.id == id }?.name ?? id
     }
     var parts = id.split(separator: "-").map(String.init)
     if parts.first == "claude" { parts.removeFirst() }
@@ -334,16 +385,32 @@ private struct ModelMenu: View {
 
     var body: some View {
         let switcher = ModelSwitcher.shared
-        let current = currentChoice
-        let levels = current?.efforts ?? choices.first?.efforts ?? []
+        let activeChoices = target.agent == .antigravity ? switcher.antigravityChoices : choices
+        let current = currentChoice(in: activeChoices)
+        let levels = current?.efforts ?? (target.agent == .antigravity ? [] : activeChoices.first?.efforts ?? [])
         VStack(alignment: .leading, spacing: 10) {
             Text("Model").font(.system(size: 11, weight: .semibold)).foregroundStyle(look.secondary)
-            VStack(spacing: 2) {
-                ForEach(choices, id: \.id) { choice in
-                    ModelRow(choice: choice, selected: choice.id == current?.id, look: look) {
-                        guard choice.id != current?.id else { return }
-                        switcher.change(target.key, agent: target.agent, terminal: target.terminal,
-                                        model: choice, effort: nil, current: state)
+            if activeChoices.isEmpty, target.agent == .antigravity {
+                if switcher.loadingAntigravity {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("Loading models…").font(.system(size: 12)).foregroundStyle(look.secondary)
+                    }
+                    .padding(.vertical, 4)
+                } else {
+                    Text("No models found. Make sure agy is installed and signed in.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(look.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                VStack(spacing: 2) {
+                    ForEach(activeChoices, id: \.id) { choice in
+                        ModelRow(choice: choice, selected: choice.id == current?.id, look: look) {
+                            guard choice.id != current?.id else { return }
+                            switcher.change(target.key, agent: target.agent, terminal: target.terminal,
+                                            model: choice, effort: nil, current: state)
+                        }
                     }
                 }
             }
@@ -373,9 +440,19 @@ private struct ModelMenu: View {
         .disabled(switcher.sending.contains(target.key))
         .onAppear {
             choices = switcher.choices(target.agent)
-            syncLevel()
+            if target.agent == .antigravity {
+                switcher.refreshAntigravityIfNeeded()
+            }
+            syncLevel(in: target.agent == .antigravity ? switcher.antigravityChoices : choices)
         }
-        .onChange(of: state) { syncLevel() }
+        .onChange(of: state) {
+            syncLevel(in: target.agent == .antigravity ? switcher.antigravityChoices : choices)
+        }
+        .onChange(of: switcher.antigravityChoices) {
+            if target.agent == .antigravity {
+                syncLevel(in: switcher.antigravityChoices)
+            }
+        }
     }
 
     private var note: String {
@@ -385,14 +462,21 @@ private struct ModelMenu: View {
     }
 
     /// The choice the session runs: for Claude, the alias in its model's
-    /// id, like `opus` in `claude-opus-5-5`.
-    private var currentChoice: ModelChoice? {
+    /// id, like `opus` in `claude-opus-5-5`; for Antigravity, its id or
+    /// display name (its status line reports the label).
+    private func currentChoice(in list: [ModelChoice]) -> ModelChoice? {
         guard let model = state.model else { return nil }
-        return choices.first { target.agent == .claude ? model.contains($0.id) : model == $0.id }
+        return list.first { choice in
+            switch target.agent {
+            case .claude: model.contains(choice.id)
+            case .antigravity: choice.id == model || choice.name == state.name || choice.name == model
+            default: model == choice.id
+            }
+        }
     }
 
-    private func syncLevel() {
-        let levels = currentChoice?.efforts ?? choices.first?.efforts ?? []
+    private func syncLevel(in list: [ModelChoice]) {
+        let levels = currentChoice(in: list)?.efforts ?? (target.agent == .antigravity ? [] : list.first?.efforts ?? [])
         if let effort = state.effort, let i = levels.firstIndex(of: effort) { level = Double(i) }
     }
 }
