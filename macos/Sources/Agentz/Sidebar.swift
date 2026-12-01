@@ -77,10 +77,11 @@ struct SidebarView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                // With the arrows that say they open a menu if those fit.
                 ViewThatFits(in: .horizontal) {
-                    startButtons(chevrons: true)
-                    startButtons(chevrons: false)
+                    startButtons(fontSize: 12, chevrons: true)
+                    startButtons(fontSize: 12)
+                    startButtons(fontSize: 10)
+                    startButtons(fontSize: 10, stacked: true)
                 }
                 // The buttons' hover padding, so the icon lines up with the
                 // filter below.
@@ -89,6 +90,7 @@ struct SidebarView: View {
                     Image(systemName: "line.3.horizontal.decrease")
                         .foregroundStyle(workspace.repo == nil ? look.text : look.accent)
                 }
+                .fixedSize()
                 .padding(.trailing, -5)
             }
             HStack(spacing: 6) {
@@ -175,17 +177,23 @@ struct SidebarView: View {
         }
     }
 
-    /// Claude, Codex, Antigravity, Shell and Git, each with its menu, by
-    /// their icons only, without those turned off in Settings. They share
-    /// the row up to the filter button.
-    private func startButtons(chevrons: Bool) -> some View {
-        HStack(spacing: 2) {
-            ForEach(StartButtons.shared.shown(in: [.claude, .codex, .antigravity, .shell, .git]), id: \.self) { agent in
-                PopUpButton(look: look, help: startHelp(agent), chevron: chevrons, fill: true, menu: { startMenu(agent) }) {
-                    agent.icon(size: 17)
-                        .foregroundStyle(look.color(for: agent))
-                        .accessibilityLabel(agent.displayName)
-                        .frame(height: 20)
+    /// At the narrowest widths, put the names under the icons so they still fit.
+    private func startButtons(fontSize: CGFloat, chevrons: Bool = false, stacked: Bool = false) -> some View {
+        let layout = stacked ? AnyLayout(VStackLayout(spacing: 1)) : AnyLayout(HStackLayout(spacing: 3))
+        return HStack(spacing: 2) {
+            ForEach(StartButtons.shared.shown(in: StartButtons.all), id: \.self) { agent in
+                PopUpButton(look: look, help: startHelp(agent), chevron: chevrons, fill: true,
+                            horizontalPadding: chevrons ? 5 : 1, menu: { startMenu(agent) }) {
+                    layout {
+                        agent.icon
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(look.color(for: agent))
+                            .accessibilityHidden(true)
+                        Text(agent.displayName)
+                            .font(.system(size: fontSize, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .fixedSize()
                 }
             }
         }
@@ -1478,17 +1486,6 @@ extension Agent {
                 .accessibilityLabel(displayName)
         case .shell: Image(systemName: "terminal")
         case .git: Image(systemName: "arrow.triangle.branch")
-        }
-    }
-
-    /// The icon at `size` points, for where it stands alone.
-    @ViewBuilder func icon(size: CGFloat) -> some View {
-        switch self {
-        case .claude, .codex, .antigravity:
-            icon.frame(width: size, height: size)
-        // Symbols look bigger than the marks at the same size.
-        case .shell, .git:
-            icon.font(.system(size: size * 0.85, weight: .medium))
         }
     }
 
