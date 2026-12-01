@@ -118,6 +118,18 @@ struct GeneralSettingsView: View {
                             .labelsHidden()
                     }
                 }
+                SettingsSection("Buttons") {
+                    let hidden = StartButtons.shared.hidden
+                    ForEach(StartButtons.all, id: \.self) { agent in
+                        SettingsRow(agent.displayName, detail: buttonDetail(agent)) {
+                            Toggle("", isOn: Binding(get: { !hidden.contains(agent) },
+                                                     set: { StartButtons.shared.set(agent, shown: $0) }))
+                                .toggleStyle(.switch)
+                                .controlSize(.small)
+                                .labelsHidden()
+                        }
+                    }
+                }
                 SettingsSection("Terminal") {
                     SettingsRow("Font size", detail: model.ownFontSize ? "Set here or with ⌘+ and ⌘-." : "From your Ghostty config.") {
                         HStack(spacing: 6) {
@@ -183,6 +195,16 @@ struct GeneralSettingsView: View {
         }
         .onDisappear {
             if editingRecentProjectsLimit { saveRecentProjectsLimit() }
+        }
+    }
+
+    /// What the button of `agent` does, above the session list and on a
+    /// hovered row.
+    private func buttonDetail(_ agent: Agent) -> String {
+        switch agent {
+        case .shell: "Starts a shell, above the session list and on a hovered session."
+        case .git: "Opens a repo's git tab, above the session list and on a hovered session."
+        default: "Starts a new \(agent.displayName) session, above the session list and on a hovered session."
         }
     }
 

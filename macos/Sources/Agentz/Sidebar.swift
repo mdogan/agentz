@@ -176,10 +176,11 @@ struct SidebarView: View {
     }
 
     /// Claude, Codex, Antigravity, Shell and Git, each with its menu, by
-    /// their icons only. They share the row up to the filter button.
+    /// their icons only, without those turned off in Settings. They share
+    /// the row up to the filter button.
     private func startButtons(chevrons: Bool) -> some View {
         HStack(spacing: 2) {
-            ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
+            ForEach(StartButtons.shared.shown(in: [.claude, .codex, .antigravity, .shell, .git]), id: \.self) { agent in
                 PopUpButton(look: look, help: startHelp(agent), chevron: chevrons, fill: true, menu: { startMenu(agent) }) {
                     agent.icon(size: 17)
                         .foregroundStyle(look.color(for: agent))
@@ -372,8 +373,9 @@ struct SidebarView: View {
         let quit = workspace.quitKeys.contains(row.key)
         let closable = running || quit
         let compact = actionLayout == .menu
-        let showsActions = hovered == row.key || compact
-        let actionWidth = compact ? RowButtons.size : RowButtons.width(closable: closable)
+        let starts = StartButtons.shared.shown(in: RowButtons.order)
+        let showsActions = (hovered == row.key || compact) && (!starts.isEmpty || closable)
+        let actionWidth = compact ? RowButtons.size : RowButtons.width(starts.count, closable: closable)
         return RowView(
             row: row,
             look: look,
@@ -416,6 +418,7 @@ struct SidebarView: View {
             if showsActions {
                 RowButtons(
                     look: look,
+                    agents: starts,
                     closable: closable,
                     compact: compact,
                     start: { agent in workspace.newSession(agent, cwd: row.cwd) },
@@ -1182,25 +1185,28 @@ private enum RowActionLayout {
 /// folder, and stop the session's agent or shell, like File › Close Session.
 private struct RowButtons: View {
     let look: Look
+    /// What it can start, without those turned off in Settings.
+    let agents: [Agent]
     let closable: Bool
     let compact: Bool
     let start: (Agent) -> Void
     let close: () -> Void
 
     static let size: CGFloat = 22
+    static let order: [Agent] = [.claude, .codex, .antigravity, .git, .shell]
 
-    static func width(closable: Bool) -> CGFloat {
-        size * (closable ? 5 : 4)
+    static func width(_ starts: Int, closable: Bool) -> CGFloat {
+        size * CGFloat(starts + (closable ? 1 : 0))
     }
 
     var body: some View {
         if compact {
             Menu {
-                ForEach([Agent.claude, .codex, .antigravity, .git, .shell], id: \.self) { agent in
+                ForEach(agents, id: \.self) { agent in
                     Button(agent.newHere) { start(agent) }
                 }
                 if closable {
-                    Divider()
+                    if !agents.isEmpty { Divider() }
                     Button("Close Session", action: close)
                 }
             } label: {
@@ -1217,7 +1223,7 @@ private struct RowButtons: View {
 
     private var buttons: some View {
         HStack(spacing: 0) {
-            ForEach([Agent.claude, .codex, .antigravity, .git, .shell], id: \.self) { agent in
+            ForEach(agents, id: \.self) { agent in
                 RowButton(look: look, help: agent.newHere, action: { start(agent) }) { _ in
                     agent.icon
                         .font(.system(size: 13))
@@ -1231,6 +1237,41 @@ private struct RowButtons: View {
                         .foregroundStyle(hovered ? look.text : look.secondary)
                 }
             }
+        }
+    }
+}
+
+/// Which of the buttons that start Claude, Codex, Antigravity, a shell or
+/// Git show above the session list and on a hovered row. Agentz ›
+/// Settings… › General turns them on and off; all show at first.
+@MainActor
+@Observable
+final class StartButtons {
+    static let shared = StartButtons()
+    static let all: [Agent] = [.claude, .codex, .antigravity, .shell, .git]
+    private static let hiddenKey = "hiddenStartButtons"
+
+    private(set) var hidden: Set<Agent>
+
+    private init() {
+        // The smoke test starts from all of them, and keeps them.
+        let names = SmokeTest.logPath == nil ? UserDefaults.standard.stringArray(forKey: Self.hiddenKey) ?? [] : []
+        hidden = Set(names.compactMap(Agent.init(name:)))
+    }
+
+    func isShown(_ agent: Agent) -> Bool {
+        !hidden.contains(agent)
+    }
+
+    /// `agents` in their order, without the hidden ones.
+    func shown(in agents: [Agent]) -> [Agent] {
+        agents.filter(isShown)
+    }
+
+    func set(_ agent: Agent, shown: Bool) {
+        if shown { hidden.remove(agent) } else { hidden.insert(agent) }
+        if SmokeTest.logPath == nil {
+            UserDefaults.standard.set(hidden.map(\.name).sorted(), forKey: Self.hiddenKey)
         }
     }
 }
