@@ -196,7 +196,7 @@ struct SessionNotesTests {
                               created: Date(), updated: Date(), inProject: true, branch: nil, pr: nil,
                               limit: nil, turnStarted: nil, action: nil, context: nil, model: nil, modelName: nil, effort: nil)
         func scan(_ sessions: [Session]) -> Scan {
-            Scan(sessions: sessions, complete: true, shells: [], codexThreads: [:], limits: Limits(),
+            Scan(sessions: sessions, complete: true, shells: [], newSessions: [:], limits: Limits(),
                  worktrees: [], elsewhere: [], leftovers: [])
         }
         workspace.apply(scan([session]), dir: "/tmp")

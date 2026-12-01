@@ -110,7 +110,7 @@ struct CommandPaletteTests {
         codex.agent = .codex
         codex.title = "parser-fix"
         codex.titleIsName = true
-        var scan = Scan(sessions: [claude, codex], complete: true, shells: [], codexThreads: [:], limits: Limits(),
+        var scan = Scan(sessions: [claude, codex], complete: true, shells: [], newSessions: [:], limits: Limits(),
                         worktrees: [], elsewhere: [], claudeNames: [claude.id: "my-app-3f"], leftovers: [])
         workspace.apply(scan, dir: "/tmp")
         workspace.filter = "my-app-3f"

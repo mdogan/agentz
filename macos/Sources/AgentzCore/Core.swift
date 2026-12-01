@@ -4,17 +4,28 @@
 import Foundation
 
 public extension Agent {
+    /// The agents agentz starts and lists sessions of, in their order on
+    /// screen.
+    static let agents: [Agent] = [.claude, .codex, .antigravity]
+
+    /// Claude, Codex or Antigravity: it has sessions with transcripts,
+    /// unlike a shell or a git tab.
+    var isAgent: Bool {
+        Agent.agents.contains(self)
+    }
+
     var name: String {
         switch self {
         case .claude: "claude"
         case .codex: "codex"
+        case .antigravity: "antigravity"
         case .shell: "shell"
         case .git: "git"
         }
     }
 
     init?(name: String) {
-        guard let agent = [Agent.claude, .codex, .shell, .git].first(where: { $0.name == name }) else { return nil }
+        guard let agent = [Agent.claude, .codex, .antigravity, .shell, .git].first(where: { $0.name == name }) else { return nil }
         self = agent
     }
 }

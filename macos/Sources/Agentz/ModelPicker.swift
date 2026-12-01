@@ -71,7 +71,7 @@ enum AgentInput {
             let wanted = effort ?? current.effort
             let level = wanted.flatMap { model.efforts.contains($0) ? $0 : nil } ?? model.defaultEffort
             return [level.map { "/model \(model.id) --reasoning=\($0)" } ?? "/model \(model.id)"]
-        case .shell, .git:
+        case .antigravity, .shell, .git:
             return []
         }
     }
@@ -187,7 +187,8 @@ final class ModelSwitcher {
 // MARK: - Views
 
 /// The picker in pane `pane`'s header, with how full the context is next
-/// to it. Empty unless the pane shows a running Claude or Codex.
+/// to it. Empty unless the pane shows a running Claude or Codex: Antigravity
+/// keeps no model per session that agentz can read.
 struct ModelPicker: View {
     let workspace: Workspace
     let pane: Int
@@ -242,7 +243,7 @@ struct ModelPicker: View {
         guard workspace.panes.keys.indices.contains(pane), let key = workspace.panes.keys[pane],
               let tab = workspace.tabs.first(where: { $0.key == key }),
               tab.isRunning, let terminal = tab.terminal,
-              let agentKey = workspace.agentKey(key)
+              let agentKey = workspace.agentKey(key), agentKey.agent != .antigravity
         else { return nil }
         let session = workspace.sessions.first { $0.key == agentKey }
         return ModelTarget(key: agentKey, agent: agentKey.agent, terminal: terminal, session: session)

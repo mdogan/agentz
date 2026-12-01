@@ -20,8 +20,11 @@ struct Launch {
             args += ["--settings", claude.settings]
             if let theirs = claude.userCommand { env[userStatusLineVar()] = theirs }
         }
-        let program = agent == .claude ? "claude" : "codex"
-        let extraVar = agent == .claude ? "AGENTZ_CLAUDE_ARGS" : "AGENTZ_CODEX_ARGS"
+        let (program, extraVar) = switch agent {
+        case .claude: ("claude", "AGENTZ_CLAUDE_ARGS")
+        case .antigravity: ("agy", "AGENTZ_AGY_ARGS")
+        default: ("codex", "AGENTZ_CODEX_ARGS")
+        }
         var argv = [program]
         // Extra flags go first so they also apply to `codex resume`.
         let extra = (ProcessInfo.processInfo.environment[extraVar] ?? "")

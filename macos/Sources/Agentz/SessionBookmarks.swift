@@ -2,7 +2,7 @@ import AgentzCore
 import Foundation
 import Observation
 
-/// A Claude or Codex session the user wants to find again later.
+/// A Claude, Codex or Antigravity session the user wants to find again later.
 struct SessionBookmark: Codable, Equatable {
     /// The session's key, as `agent:id`.
     var session: String
@@ -56,10 +56,10 @@ final class SessionBookmarks {
         }
     }
 
-    /// Only Claude and Codex sessions can be bookmarked: shells and git tabs
+    /// Only agent sessions can be bookmarked: shells and git tabs
     /// have nothing to resume.
     static func canBookmark(_ key: SessionKey) -> Bool {
-        key.agent == .claude || key.agent == .codex
+        key.agent.isAgent
     }
 
     func contains(_ key: SessionKey) -> Bool {
@@ -82,7 +82,7 @@ final class SessionBookmarks {
         changed()
     }
 
-    /// A new Codex session got its real id.
+    /// A new Codex or Antigravity session got its real id.
     func rebind(from old: SessionKey, to new: SessionKey) {
         guard !isReadOnly, old != new, let i = bookmarks.firstIndex(where: { $0.session == old.description }) else { return }
         if contains(new) {

@@ -149,7 +149,7 @@ final class SessionNotes {
     }
 
     /// Keep the draft's identity, so an open editor and its undo stack follow
-    /// a new Codex tab when its real thread ID becomes known. If that thread
+    /// a new Codex or Antigravity tab when its real ID becomes known. If that thread
     /// already has a note, preserve both texts in the resulting note.
     func rebind(from old: SessionKey, to new: SessionKey) {
         guard !isReadOnly, old != new, let draft = note(for: old),

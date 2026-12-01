@@ -2,7 +2,7 @@
 //! done, from what the agent signals to its terminal:
 //!
 //! - Claude reports progress (OSC 9;4) while it works, because it sees
-//!   `TERM_PROGRAM=ghostty`.
+//!   `TERM_PROGRAM=ghostty`. Antigravity reports progress the same way.
 //! - Codex shows a spinner in the window title while it works, and sends a
 //!   notification (OSC 9 or 777) when it is done and not looked at.
 //!

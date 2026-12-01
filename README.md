@@ -1,12 +1,12 @@
 # agentz
 
-A native macOS app that holds your Claude Code and Codex sessions in one place: a list of sessions, and the selected one running next to it in a [Ghostty](https://ghostty.org) terminal. Resume any session with one click, keep several agents running, and get a notification when one is done.
+A native macOS app that holds your Claude Code, Codex and Antigravity sessions in one place: a list of sessions, and the selected one running next to it in a [Ghostty](https://ghostty.org) terminal. Resume any session with one click, keep several agents running, and get a notification when one is done.
 
 See [macos/README.md](macos/README.md) for how to use it. The Rust core it uses is in `core/`.
 
 ## Screenshots
 
-**Sessions and status.** Keep Claude Code and Codex sessions together, see which agents are working or need you, and track context usage and rate limits. The Changes panel shows changed files beside the terminal.
+**Sessions and status.** Keep Claude Code, Codex and Antigravity sessions together, see which agents are working or need you, and track context usage and rate limits. The Changes panel shows changed files beside the terminal.
 
 ![Session list, Codex terminal, and Changes panel](docs/screenshots/sessions.png)
 

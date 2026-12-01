@@ -700,7 +700,7 @@ final class SmokeTest {
         let oldElsewhere = ws.elsewhere
         // Ignore real agents outside this smoke run for these checks.
         func applyElsewhere(_ elsewhere: [RunningElsewhere]) {
-            ws.apply(Scan(sessions: nil, complete: true, shells: [], codexThreads: [:], limits: ws.limits,
+            ws.apply(Scan(sessions: nil, complete: true, shells: [], newSessions: [:], limits: ws.limits,
                           worktrees: ws.worktrees, elsewhere: elsewhere, leftovers: []), dir: tmp)
         }
         applyElsewhere([])
@@ -1841,7 +1841,7 @@ final class SmokeTest {
             target.sendEvent(event)
         }
         func scan(_ sessions: [Session], threads: [Int32: String] = [:], shells: [ShellProcess] = []) -> Scan {
-            Scan(sessions: sessions, complete: true, shells: shells, codexThreads: threads, limits: Limits(), worktrees: [], elsewhere: [], leftovers: [])
+            Scan(sessions: sessions, complete: true, shells: shells, newSessions: threads, limits: Limits(), worktrees: [], elsewhere: [], leftovers: [])
         }
         // Git actions use disposable repositories, never the user's checkout.
         let otherFolder = folder + "/other"

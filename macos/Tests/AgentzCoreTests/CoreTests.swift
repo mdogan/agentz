@@ -39,6 +39,9 @@ final class BridgeTests: XCTestCase {
         XCTAssertNil(SessionKey(parsing: "shell:"))
         XCTAssertNil(SessionKey(parsing: "shell"))
         XCTAssertEqual(Agent(name: "shell"), .shell)
+        XCTAssertEqual(SessionKey(parsing: "antigravity:8b0d93c9"), SessionKey(.antigravity, "8b0d93c9"))
+        XCTAssertEqual(Agent.agents.filter(\.isAgent), [.claude, .codex, .antigravity])
+        XCTAssertFalse(Agent.shell.isAgent)
         XCTAssertNil(Agent(name: "vim"))
         XCTAssertEqual(Limits(), Limits(claude: nil, codex: nil))
     }

@@ -1,4 +1,5 @@
-//! Everything agentz knows about Claude Code and Codex, without any UI:
+//! Everything agentz knows about Claude Code, Codex and Antigravity, without
+//! any UI:
 //! session transcripts, projects, saved tabs, rate limits and the status
 //! line, the processes running inside our shells, and what was left running.
 //!
@@ -17,6 +18,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::SystemTime;
 
 mod action;
+mod antigravity;
 mod export;
 mod models;
 mod procs;
@@ -192,8 +194,8 @@ pub struct Scan {
     /// Then scan again right away for the rest.
     pub complete: bool,
     pub shells: Vec<ShellProcess>,
-    /// The thread each new Codex has open, by pid.
-    pub codex_threads: HashMap<i32, String>,
+    /// The session each new Codex or Antigravity has open, by pid.
+    pub new_sessions: HashMap<i32, String>,
     pub limits: Limits,
     /// The worktrees of the scanned folder's repo, main first. Empty
     /// outside a repo.
@@ -238,6 +240,7 @@ pub fn archive_watch_paths() -> Vec<PathBuf> {
         paths.push(dir.join("sessions"));
         paths.push(dir.join("session_index.jsonl"));
     }
+    paths.extend(antigravity::conversations_dir());
     paths.extend(usage::context_windows_dir());
     paths
 }
@@ -261,8 +264,9 @@ impl SessionScanner {
     }
 
     /// Everything the app shows. `dir` is the folder whose project the
-    /// window shows; `shell_pids` are our shells; `new_codex_pids` are
-    /// Codex sessions we started that don't know their id yet;
+    /// window shows; `shell_pids` are our shells; `new_agent_pids` are
+    /// Codex and Antigravity sessions we started that don't know their id
+    /// yet;
     /// `quick_shell` is the quick terminal's shell, if it runs. The list
     /// shows sessions changed `since` then: the first scan reads only
     /// those, so they show sooner, and is not `complete`.
@@ -270,7 +274,7 @@ impl SessionScanner {
         &self,
         dir: PathBuf,
         shell_pids: Vec<i32>,
-        new_codex_pids: Vec<i32>,
+        new_agent_pids: Vec<i32>,
         quick_shell: Option<i32>,
         since: Option<SystemTime>,
         changed_paths: Option<Vec<PathBuf>>,
@@ -322,7 +326,8 @@ impl SessionScanner {
         let sessions = &returned.as_ref().unwrap().1;
         let procs = procs::Snapshot::default();
         let shells = procs::shell_processes(&pids(&shell_pids), &procs, sessions, codex_links);
-        let threads = procs::codex_threads(&pids(&new_codex_pids), &procs, sessions, codex_links);
+        let new_sessions =
+            procs::new_sessions(&pids(&new_agent_pids), &procs, sessions, codex_links);
         let quick = quick_shell.and_then(|p| u32::try_from(p).ok());
         let claude = procs::claude_processes(&procs, std::process::id(), quick, None);
         let leftovers = procs::leftovers(&procs, leftover_args);
@@ -334,7 +339,7 @@ impl SessionScanner {
             sessions: changed.then(|| sessions.clone()),
             complete: since.is_none(),
             shells: shells.into_iter().map(Into::into).collect(),
-            codex_threads: threads
+            new_sessions: new_sessions
                 .into_iter()
                 .map(|(pid, id)| (pid as i32, id))
                 .collect(),
@@ -368,9 +373,9 @@ pub fn stop_leftovers(leftovers: Vec<Leftover>) -> u32 {
     u32::try_from(procs::stop(&leftovers)).unwrap_or(u32::MAX)
 }
 
-/// The conversation of the Claude or Codex session `id` as Markdown, from
-/// its transcript. None for shells and git tabs, and before the agent wrote
-/// its transcript.
+/// The conversation of the Claude, Codex or Antigravity session `id` as
+/// Markdown, from its transcript. None for shells and git tabs, and before
+/// the agent wrote its transcript.
 #[uniffi::export]
 pub fn transcript_markdown(agent: Agent, id: String) -> Option<String> {
     export::markdown(agent, &id)

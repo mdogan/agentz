@@ -7,10 +7,15 @@
 - [Codex SVG](https://raw.githubusercontent.com/lobehub/lobe-icons/8a1b2821bb768c484fe8da20c5e1838b6bf551a9/packages/static-svg/icons/codex.svg)
 - [Claude SVG](https://raw.githubusercontent.com/lobehub/lobe-icons/8a1b2821bb768c484fe8da20c5e1838b6bf551a9/packages/static-svg/icons/claude.svg)
 
+The Antigravity mark is from a later commit,
+`5034719d101444e1e5931831bdc1a858c9111f8a`:
+
+- [Antigravity SVG](https://raw.githubusercontent.com/lobehub/lobe-icons/5034719d101444e1e5931831bdc1a858c9111f8a/packages/static-svg/icons/antigravity.svg)
+
 Convert each SVG with `rsvg-convert --format pdf --width 24pt --height 24pt
 --output <Name>.pdf <name>.svg`. The asset catalog preserves vector data and
 renders the marks as templates using the app's theme colors. The marks belong
-to OpenAI and Anthropic, respectively.
+to OpenAI, Anthropic and Google, respectively.
 
 ## Lobe Icons license
 

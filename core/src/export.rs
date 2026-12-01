@@ -6,6 +6,9 @@
 //! The terminal can't give this when the agent draws on the alternate
 //! screen, as Claude's fullscreen mode and Codex do: then the terminal only
 //! has the rows on screen.
+//!
+//! Claude and Codex keep a JSONL transcript; Antigravity keeps its steps in
+//! SQLite, which `antigravity.rs` reads.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -15,6 +18,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::action::{self, Action, ActionKind};
+use crate::antigravity::{self, Entry};
 use crate::sessions::{Agent, claude_dir, codex_home};
 
 /// One piece of the conversation, in order.
@@ -28,7 +32,26 @@ enum Part {
 /// The conversation of session `id`, or None when its transcript is not
 /// there (yet), or `agent` keeps none.
 pub fn markdown(agent: Agent, id: &str) -> Option<String> {
+    if agent == Agent::Antigravity {
+        let mut markdown = Markdown::default();
+        for part in antigravity_parts(id)? {
+            markdown.push(agent, part);
+        }
+        return Some(markdown.finish());
+    }
     render_file(agent, &transcript_path(agent, id)?)
+}
+
+fn antigravity_parts(id: &str) -> Option<Vec<Part>> {
+    let parts = antigravity::conversation(id)?
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::User(text) => Part::User(text),
+            Entry::Answer(text) => Part::Text(text),
+            Entry::Tool(action) => Part::Tool(action),
+        })
+        .collect();
+    Some(parts)
 }
 
 fn render_file(agent: Agent, path: &Path) -> Option<String> {
@@ -53,6 +76,13 @@ pub struct TranscriptPreview {
 }
 
 pub fn preview(agent: Agent, id: &str, count: u32) -> Option<TranscriptPreview> {
+    if agent == Agent::Antigravity {
+        let mut turns = Turns::new(count as usize);
+        antigravity_parts(id)?
+            .into_iter()
+            .for_each(|part| turns.push(part));
+        return Some(turns.finish(false));
+    }
     preview_file(agent, &transcript_path(agent, id)?, count as usize)
 }
 
@@ -81,29 +111,49 @@ fn collect_turns(
     count: usize,
     partial: bool,
 ) -> Option<TranscriptPreview> {
-    let mut turns = VecDeque::new();
-    let mut total = 0;
-    let mut prompts = 0;
-    visit_parts(agent, reader, partial, |part| {
+    let mut turns = Turns::new(count);
+    visit_parts(agent, reader, partial, |part| turns.push(part))?;
+    Some(turns.finish(partial))
+}
+
+/// Keeps the newest `count` turns of the parts pushed.
+struct Turns {
+    count: usize,
+    turns: VecDeque<PreviewTurn>,
+    total: usize,
+    prompts: usize,
+}
+
+impl Turns {
+    fn new(count: usize) -> Self {
+        Turns {
+            count,
+            turns: VecDeque::new(),
+            total: 0,
+            prompts: 0,
+        }
+    }
+
+    fn push(&mut self, part: Part) {
         if matches!(part, Part::Tool(_)) {
             return;
         }
         if matches!(part, Part::User(_)) {
-            prompts += 1;
+            self.prompts += 1;
         }
-        if matches!(part, Part::User(_)) || total == 0 {
-            total += 1;
-            if turns.len() == count {
-                turns.pop_front();
+        if matches!(part, Part::User(_)) || self.total == 0 {
+            self.total += 1;
+            if self.turns.len() == self.count {
+                self.turns.pop_front();
             }
-            if count > 0 {
-                turns.push_back(PreviewTurn {
+            if self.count > 0 {
+                self.turns.push_back(PreviewTurn {
                     prompt: String::new(),
                     answer: String::new(),
                 });
             }
         }
-        if let Some(turn) = turns.back_mut() {
+        if let Some(turn) = self.turns.back_mut() {
             match part {
                 Part::User(prompt) => turn.prompt = prompt,
                 Part::Text(text) => {
@@ -115,15 +165,19 @@ fn collect_turns(
                 Part::Tool(_) => {}
             }
         }
-    })?;
-    Some(TranscriptPreview {
-        turns: turns.into(),
-        has_older: if partial {
-            prompts > count
-        } else {
-            total > count
-        },
-    })
+    }
+
+    /// `partial`: the parts started somewhere in the middle.
+    fn finish(self, partial: bool) -> TranscriptPreview {
+        TranscriptPreview {
+            turns: self.turns.into(),
+            has_older: if partial {
+                self.prompts > self.count
+            } else {
+                self.total > self.count
+            },
+        }
+    }
 }
 
 struct ClaudeRecord {
@@ -174,7 +228,7 @@ fn visit_parts(
                     .map(str::to_owned);
                 records.push(ClaudeRecord { parent, parts });
             }
-            Agent::Shell | Agent::Git => return None,
+            Agent::Antigravity | Agent::Shell | Agent::Git => return None,
         }
     }
     if agent == Agent::Claude {
@@ -221,7 +275,7 @@ fn transcript_path(agent: Agent, id: &str) -> Option<PathBuf> {
                 .find(|p| p.is_file())
         }
         Agent::Codex => find_file(&codex_home()?.join("sessions"), &format!("-{id}.jsonl")),
-        Agent::Shell | Agent::Git => None,
+        Agent::Antigravity | Agent::Shell | Agent::Git => None,
     }
 }
 
@@ -339,12 +393,11 @@ impl Markdown {
             if self.in_list {
                 self.text.push('\n');
             }
-            let name = if user {
-                "You"
-            } else if agent == Agent::Codex {
-                "Codex"
-            } else {
-                "Claude"
+            let name = match agent {
+                _ if user => "You",
+                Agent::Codex => "Codex",
+                Agent::Antigravity => "Antigravity",
+                _ => "Claude",
             };
             self.text.push_str(&format!("## {name}\n\n"));
             self.user = Some(user);

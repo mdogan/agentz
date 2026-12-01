@@ -1,8 +1,11 @@
-//! Discovers Claude Code and Codex sessions from their on-disk transcripts.
+//! Discovers Claude Code, Codex and Antigravity sessions from their on-disk
+//! transcripts.
 //!
 //! Claude Code: `~/.claude/projects/<encoded-cwd>/<session-id>.jsonl`
 //! Codex:       `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<session-id>.jsonl`
 //!              plus `~/.codex/session_index.jsonl` for thread names.
+//! Antigravity: SQLite files in `~/.gemini/antigravity-cli/`, read by
+//!              `antigravity.rs`.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::action::{self, Action};
+use crate::antigravity;
 use crate::usage::ClaudeStatuses;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize, uniffi::Enum)]
@@ -21,6 +25,8 @@ use crate::usage::ClaudeStatuses;
 pub enum Agent {
     Claude,
     Codex,
+    /// The Antigravity CLI, `agy`.
+    Antigravity,
     /// A plain shell started from agentz. It has no transcript.
     Shell,
     /// A repository's git client in a tab of its own. It has no
@@ -141,6 +147,9 @@ pub struct Scanner {
     codex_files: Vec<PathBuf>,
     thread_names: ThreadNames,
     claude_statuses: ClaudeStatuses,
+    antigravity: antigravity::Reader,
+    /// Antigravity's sessions from the last time its files were read.
+    antigravity_sessions: Vec<Session>,
 }
 
 /// Codex's `session_index.jsonl`, read again only when it changes.
@@ -185,12 +194,19 @@ impl Scanner {
             }
         }
         self.cache.retain(|path, _| seen.contains(path));
+        self.antigravity_sessions = self.antigravity.sessions();
         self.list()
     }
 
     pub fn changed(&mut self, paths: &[PathBuf]) -> Vec<Session> {
         let claude = claude_projects_dir();
         let codex = codex_home().map(|h| h.join("sessions"));
+        let antigravity = antigravity::conversations_dir();
+        if let Some(dir) = &antigravity
+            && paths.iter().any(|p| p.starts_with(dir))
+        {
+            self.antigravity_sessions = self.antigravity.sessions();
+        }
         for path in paths {
             if path.extension().is_none_or(|ext| ext != "jsonl") {
                 continue;
@@ -247,6 +263,7 @@ impl Scanner {
                 sessions.push(session);
             }
         }
+        sessions.extend(self.antigravity_sessions.iter().cloned());
         files.sort_unstable();
         self.codex_files = files.into_iter().map(|(_, p)| p.clone()).collect();
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));
@@ -375,7 +392,7 @@ fn parse(path: &Path, agent: Agent, prev: Parsed, whole: bool) -> Parsed {
                 p
             }
         }
-        Agent::Shell | Agent::Git => prev,
+        Agent::Antigravity | Agent::Shell | Agent::Git => prev,
     }
 }
 

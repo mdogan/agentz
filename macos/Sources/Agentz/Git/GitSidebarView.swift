@@ -224,7 +224,7 @@ private struct WorktreeSidebarRow: View {
         })
         .help(worktree.path)
         .contextMenu {
-            ForEach([Agent.claude, .codex, .shell, .git], id: \.self) { agent in
+            ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
                 Button(agent.newHere) {
                     open(agent)
                 }

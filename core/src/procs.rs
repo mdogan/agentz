@@ -7,6 +7,7 @@
 //!              file open. Since 0.157 a shared `codex app-server` daemon
 //!              writes it instead, so we pair each `codex` process with a
 //!              thread that is open (has a lock file) in the same folder.
+//! Antigravity: keeps its conversation's `conversations/<id>.db` open.
 //! Left running: a program started in the background, e.g. a dev server an
 //!              agent started with `nohup`, goes on when the shell that
 //!              started it ends, and launchd adopts it. Its folder and start
@@ -21,6 +22,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 
+use crate::antigravity;
 use crate::sessions::{Agent, Session, SessionKey, claude_dir, codex_home};
 
 /// A thread's lock is created after its process starts. Outside macOS the
@@ -131,13 +133,14 @@ pub fn shell_processes(
         procs.table(),
         claude_dir().map(|d| d.join("sessions")).as_deref(),
         &mut codex_threads,
+        &|pid| antigravity_session(pid, sessions),
     )
 }
 
-/// The thread each of these `codex` processes has open, for the ones
-/// where that is certain. Every `codex` on the machine takes part in the
-/// pairing, so one process can't take another one's thread.
-pub fn codex_threads(
+/// The session each of these `codex` or `agy` processes has open, for the
+/// ones where that is certain. Every `codex` on the machine takes part in
+/// the pairing, so one process can't take another one's thread.
+pub fn new_sessions(
     pids: &[u32],
     procs: &Snapshot,
     sessions: &[Session],
@@ -145,12 +148,14 @@ pub fn codex_threads(
 ) -> HashMap<u32, String> {
     let mut out = HashMap::new();
     for &pid in pids {
-        let id = codex_session(pid).or_else(|| {
-            procs
-                .codex_threads(sessions, codex_links)
-                .get(&pid)
-                .cloned()
-        });
+        let id = codex_session(pid)
+            .or_else(|| antigravity_session(pid, sessions))
+            .or_else(|| {
+                procs
+                    .codex_threads(sessions, codex_links)
+                    .get(&pid)
+                    .cloned()
+            });
         if let Some(id) = id {
             out.insert(pid, id);
         }
@@ -163,6 +168,7 @@ fn shell_processes_from_table(
     procs: &HashMap<u32, Process>,
     claude_sessions: Option<&Path>,
     mut codex_threads: &mut dyn FnMut() -> HashMap<u32, String>,
+    antigravity_session: &dyn Fn(u32) -> Option<String>,
 ) -> Vec<ShellProcess> {
     // Only looked up once a shell turns out to run Codex.
     let codex_threads_by_pid = OnceCell::new();
@@ -216,6 +222,15 @@ fn shell_processes_from_table(
                         .flatten()
                         .map(|id| SessionKey {
                             agent: Agent::Codex,
+                            id,
+                        })
+                })
+                .or_else(|| {
+                    is_antigravity_tui(proc)
+                        .then(|| antigravity_session(pid))
+                        .flatten()
+                        .map(|id| SessionKey {
+                            agent: Agent::Antigravity,
                             id,
                         })
                 });
@@ -480,6 +495,56 @@ fn is_codex_tui(proc: &Process) -> bool {
                     | "help"
             )
         )
+}
+
+/// An interactive `agy`, not one of its other commands or a one-shot
+/// prompt. Its launcher runs `antigravity`.
+fn is_antigravity_tui(proc: &Process) -> bool {
+    matches!(basename(proc.argv0()), "agy" | "antigravity")
+        && !matches!(
+            proc.arg1(),
+            Some(
+                "acp"
+                    | "agent"
+                    | "agents"
+                    | "changelog"
+                    | "conversations"
+                    | "help"
+                    | "install"
+                    | "mcp"
+                    | "mic-serve"
+                    | "models"
+                    | "plugin"
+                    | "plugins"
+                    | "remote-control"
+                    | "update"
+                    | "-p"
+                    | "--print"
+                    | "--prompt"
+                    | "-h"
+                    | "--help"
+                    | "--version"
+            )
+        )
+}
+
+/// The conversation an `agy` process has open: the steps file it keeps
+/// open. If it has more than one, as when it runs a sub-agent, the one with
+/// a row in the list, else the first.
+fn antigravity_session(pid: u32, sessions: &[Session]) -> Option<String> {
+    let dir = antigravity::conversations_dir()?;
+    let open: Vec<String> = open_files(pid)
+        .iter()
+        .filter_map(|p| antigravity::conversation_id(p, &dir))
+        .collect();
+    open.iter()
+        .find(|id| {
+            sessions
+                .iter()
+                .any(|s| s.agent == Agent::Antigravity && &s.id == *id)
+        })
+        .or(open.first())
+        .cloned()
 }
 
 /// These commands can have open threads too; they must claim their own lock
@@ -1421,11 +1486,11 @@ mod tests {
         add(31, 30, 30, Some(30), "/usr/bin/cat");
         add(40, 1, 30, Some(30), "/usr/bin/unrelated");
 
-        let found = shell_processes_from_table(&[10], &procs, None, &mut HashMap::new);
+        let found = shell_processes_from_table(&[10], &procs, None, &mut HashMap::new, &|_| None);
         assert_eq!(found[0].foreground, Some((30, "sleep".into())));
 
         procs.get_mut(&10).unwrap().tpgid = Some(10);
-        let found = shell_processes_from_table(&[10], &procs, None, &mut HashMap::new);
+        let found = shell_processes_from_table(&[10], &procs, None, &mut HashMap::new, &|_| None);
         assert_eq!(found[0].foreground, None);
     }
 
@@ -1628,6 +1693,19 @@ mod tests {
     }
 
     #[test]
+    fn interactive_antigravity_is_a_shell_session() {
+        let agy = |args: &[&str]| is_antigravity_tui(&process(3, 1, 2, Some(2), args));
+        // `agy` execs this.
+        assert!(agy(&[
+            "/opt/homebrew/Caskroom/antigravity-cli/1.5.20/antigravity"
+        ]));
+        assert!(agy(&["agy", "--conversation", "8b0d93c9"]));
+        assert!(!agy(&["agy", "-p", "hi"]));
+        assert!(!agy(&["antigravity", "models"]));
+        assert!(!agy(&["gravity"]));
+    }
+
+    #[test]
     fn terminal_marker_links_codex_with_a_different_originator() {
         let home = std::env::temp_dir().join(format!("agentz-codex-{}", uuid::Uuid::new_v4()));
         let locks = home.join("thread-writer-locks");
@@ -1706,7 +1784,8 @@ mod tests {
                 process(100, 20, 20, Some(20), &["codex", "--profile", "hinoki"]),
             ),
         ]);
-        let shells = shell_processes_from_table(&[10], &procs, None, &mut || links.clone());
+        let shells =
+            shell_processes_from_table(&[10], &procs, None, &mut || links.clone(), &|_| None);
         assert_eq!(
             shells[0].agent.as_ref().map(|key| key.id.as_str()),
             Some("terminal")

@@ -77,21 +77,14 @@ struct SidebarView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                HStack(spacing: 2) {
-                    ForEach([Agent.claude, .codex, .shell, .git], id: \.self) { agent in
-                        PopUpButton(look: look, help: startHelp(agent), menu: { startMenu(agent) }) {
-                            agent.icon
-                                .foregroundStyle(look.color(for: agent))
-                            Text(agent.displayName)
-                                .lineLimit(1)
-                        }
-                        .font(.system(size: 12, weight: .medium))
-                    }
+                // With the arrows that say they open a menu if those fit.
+                ViewThatFits(in: .horizontal) {
+                    startButtons(chevrons: true)
+                    startButtons(chevrons: false)
                 }
                 // The buttons' hover padding, so the icon lines up with the
                 // filter below.
                 .padding(.leading, -5)
-                Spacer(minLength: 0)
                 PopUpButton(look: look, help: filterHelp, chevron: false, menu: filterMenu) {
                     Image(systemName: "line.3.horizontal.decrease")
                         .foregroundStyle(workspace.repo == nil ? look.text : look.accent)
@@ -182,8 +175,24 @@ struct SidebarView: View {
         }
     }
 
+    /// Claude, Codex, Antigravity, Shell and Git, each with its menu, by
+    /// their icons only. They share the row up to the filter button.
+    private func startButtons(chevrons: Bool) -> some View {
+        HStack(spacing: 2) {
+            ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
+                PopUpButton(look: look, help: startHelp(agent), chevron: chevrons, fill: true, menu: { startMenu(agent) }) {
+                    agent.icon(size: 17)
+                        .foregroundStyle(look.color(for: agent))
+                        .accessibilityLabel(agent.displayName)
+                        .frame(height: 20)
+                }
+            }
+        }
+    }
+
     /// Where to start a new session: a recent folder, or in a git repo one
     /// of its worktrees.
+
     private func startHelp(_ agent: Agent) -> String {
         agent == .git
             ? "Open a repo's git in a tab of its own. Pick a repo, or a worktree of it."
@@ -488,7 +497,7 @@ struct SidebarView: View {
             Button("Stop Leftover Processes") { actions.stopLeftovers(left) }
         }
         Divider()
-        ForEach([Agent.claude, .codex, .shell, .git], id: \.self) { agent in
+        ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
             Button(agent.newHere) { workspace.newSession(agent, cwd: row.cwd) }
         }
         Divider()
@@ -1161,7 +1170,7 @@ private enum RowActionLayout {
     case menu, onHover, reserved
 
     init(width: CGFloat) {
-        // The default 260-point sidebar fits all five buttons on hover.
+        // The default 260-point sidebar fits all six buttons on hover.
         // Wider rows can keep that space reserved even before hovering.
         if width < 250 { self = .menu }
         else if width < 380 { self = .onHover }
@@ -1187,7 +1196,7 @@ private struct RowButtons: View {
     var body: some View {
         if compact {
             Menu {
-                ForEach([Agent.claude, .codex, .git, .shell], id: \.self) { agent in
+                ForEach([Agent.claude, .codex, .antigravity, .git, .shell], id: \.self) { agent in
                     Button(agent.newHere) { start(agent) }
                 }
                 if closable {
@@ -1208,7 +1217,7 @@ private struct RowButtons: View {
 
     private var buttons: some View {
         HStack(spacing: 0) {
-            ForEach([Agent.claude, .codex, .git, .shell], id: \.self) { agent in
+            ForEach([Agent.claude, .codex, .antigravity, .git, .shell], id: \.self) { agent in
                 RowButton(look: look, help: agent.newHere, action: { start(agent) }) { _ in
                     agent.icon
                         .font(.system(size: 13))
@@ -1384,6 +1393,7 @@ struct EmptyPaneView: View {
                 Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 6) {
                     hint("⌘N", "New Claude session")
                     hint("⇧⌘N", "New Codex session")
+                    hint("⌃⌘N", "New Antigravity session")
                     hint("⌘T", "New shell")
                     hint("⌘D / ⇧⌘D", "Split the pane right / down")
                     hint("⌥⌘ arrows", "Go to the pane on that side")
@@ -1415,7 +1425,7 @@ extension Agent {
     /// Original brand marks, tinted to match the surrounding controls.
     @ViewBuilder var icon: some View {
         switch self {
-        case .claude, .codex:
+        case .claude, .codex, .antigravity:
             Image(displayName, bundle: .module)
                 .renderingMode(.template)
                 .resizable()
@@ -1427,10 +1437,22 @@ extension Agent {
         }
     }
 
+    /// The icon at `size` points, for where it stands alone.
+    @ViewBuilder func icon(size: CGFloat) -> some View {
+        switch self {
+        case .claude, .codex, .antigravity:
+            icon.frame(width: size, height: size)
+        // Symbols look bigger than the marks at the same size.
+        case .shell, .git:
+            icon.font(.system(size: size * 0.85, weight: .medium))
+        }
+    }
+
     var displayName: String {
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .antigravity: "Antigravity"
         case .shell: "Shell"
         case .git: "Git"
         }

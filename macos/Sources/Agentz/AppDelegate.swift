@@ -435,9 +435,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func newClaude(_: Any?) { askWhereToStart(.claude) }
     @objc func newCodex(_: Any?) { askWhereToStart(.codex) }
+    @objc func newAntigravity(_: Any?) { askWhereToStart(.antigravity) }
     @objc func newShell(_: Any?) { askWhereToStart(.shell) }
 
-    /// ⌘N, ⇧⌘N and ⌘T: asks for a recent folder or a worktree of its repo,
+    /// ⌘N, ⇧⌘N, ⌃⌘N and ⌘T: asks for a recent folder or a worktree of its repo,
     /// with the shown session's folder picked already. An agent takes the
     /// place of the shown shell if it is idle.
     private func askWhereToStart(_ agent: Agent) {
@@ -833,7 +834,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// while the quick terminal has the keyboard.
     private static let sessionActions: Set<Selector> = [
         #selector(editSessionNote(_:)), #selector(toggleBookmark(_:)), #selector(showBookmarks(_:)), #selector(showSessionSwitcher(_:)),
-        #selector(newClaude(_:)), #selector(newCodex(_:)), #selector(newShell(_:)),
+        #selector(newClaude(_:)), #selector(newCodex(_:)), #selector(newAntigravity(_:)), #selector(newShell(_:)),
         #selector(toggleAllSessions(_:)), #selector(selectRange(_:)), #selector(focusList(_:)), #selector(focusFilter(_:)),
         #selector(focusTerminal(_:)), #selector(nextSession(_:)), #selector(previousSession(_:)), #selector(nextAttention(_:)),
         #selector(toggleSessionList(_:)), #selector(toggleAutoHide(_:)), #selector(splitRight(_:)), #selector(splitDown(_:)),
@@ -856,7 +857,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 && (NSApp.keyWindow ?? windowController?.window)?.attachedSheet == nil
         case #selector(showSessionSwitcher(_:)):
             return !palette.isShown && windowController?.window?.attachedSheet == nil
-        case #selector(newClaude(_:)), #selector(newCodex(_:)), #selector(newShell(_:)):
+        case #selector(newClaude(_:)), #selector(newCodex(_:)), #selector(newAntigravity(_:)), #selector(newShell(_:)):
             // One asks already, or something else does.
             return windowController?.window?.attachedSheet == nil
         case #selector(toggleAllSessions(_:)):
@@ -950,6 +951,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let file = submenu(main, "File")
         add(file, "New Claude Session…", #selector(newClaude(_:)), "n")
         add(file, "New Codex Session…", #selector(newCodex(_:)), "N")
+        add(file, "New Antigravity Session…", #selector(newAntigravity(_:)), "n").keyEquivalentModifierMask = [.command, .control]
         add(file, "New Shell…", #selector(newShell(_:)), "t")
         file.addItem(.separator())
         add(file, "Open Folder…", #selector(openFolder(_:)), "o")

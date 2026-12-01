@@ -433,7 +433,7 @@ final class Workspace {
     /// and Git tabs have no agent session, for notes or bookmarks.
     func agentKey(_ key: SessionKey) -> SessionKey? {
         let key = tabs.first(where: { $0.key == key })?.linked ?? key
-        return key.agent == .claude || key.agent == .codex ? key : nil
+        return key.agent.isAgent ? key : nil
     }
 
     /// The agent session of the selected row, else of the shown tab.
@@ -491,9 +491,10 @@ final class Workspace {
         tabs.filter { $0.key.agent == .shell && $0.isRunning }.compactMap { $0.terminal?.pid }
     }
 
-    /// Pids of the Codex processes we started whose thread we don't know.
-    var newCodexPids: [Int32] {
-        tabs.filter { $0.key.agent == .codex && $0.key.id.hasPrefix("new-") && $0.isRunning }
+    /// Pids of the Codex and Antigravity processes we started whose session
+    /// id we don't know.
+    var newAgentPids: [Int32] {
+        tabs.filter { $0.key.id.hasPrefix("new-") && ($0.key.agent == .codex || $0.key.agent == .antigravity) && $0.isRunning }
             .compactMap { $0.terminal?.pid }
     }
 
@@ -737,7 +738,7 @@ final class Workspace {
         if elsewhere != self.elsewhere { self.elsewhere = elsewhere; rowsChanged = true }
         if claudeNames != scan.claudeNames { claudeNames = scan.claudeNames; rowsChanged = true }
         let shellsChanged = linkShells(scan.shells)
-        let codexChanged = bindNewCodexSessions(scan.codexThreads)
+        let newChanged = bindNewSessions(scan.newSessions)
         if let scanned = scan.sessions {
             notes.refreshMetadata(scanned)
             bookmarks.refreshMetadata(scanned)
@@ -751,7 +752,7 @@ final class Workspace {
             let left = owners(of: scan.leftovers)
             if left != leftovers { leftovers = left }
         }
-        if rowsChanged || shellsChanged || codexChanged { rebuildRows() }
+        if rowsChanged || shellsChanged || newChanged { rebuildRows() }
         else { refreshStates() }
         keepOpenTabs()
     }
@@ -828,14 +829,14 @@ final class Workspace {
         return changed
     }
 
-    /// Codex does not let us choose the id of a new session. Once the
-    /// process we started has a thread open (`threads`, by pid), the tab
-    /// takes that thread's id.
-    private func bindNewCodexSessions(_ threads: [Int32: String]) -> Bool {
+    /// Codex and Antigravity do not let us choose the id of a new session.
+    /// Once the process we started has one open (`found`, by pid), the tab
+    /// takes that session's id.
+    private func bindNewSessions(_ found: [Int32: String]) -> Bool {
         var changed = false
-        for r in tabs where r.key.agent == .codex && r.key.id.hasPrefix("new-") {
-            guard let id = r.terminal?.pid.flatMap({ threads[$0] }) else { continue }
-            let key = SessionKey(.codex, id)
+        for r in tabs where (r.key.agent == .codex || r.key.agent == .antigravity) && r.key.id.hasPrefix("new-") {
+            guard let id = r.terminal?.pid.flatMap({ found[$0] }) else { continue }
+            let key = SessionKey(r.key.agent, id)
             guard !tabs.contains(where: { $0 !== r && $0.shows(key) }) else { continue }
             let old = r.key
             changed = true
@@ -1132,7 +1133,7 @@ final class Workspace {
         }
         // The tab of an agent that quit makes way for the resumed one.
         tabs.removeAll { $0.shows(key) && !$0.isRunning }
-        // A Codex session that never got a transcript starts fresh.
+        // A Codex or Antigravity session that never got its id starts fresh.
         let resume = key.id.hasPrefix("new-") || key.agent == .shell ? nil : key.id
         startFromActiveShell(key.agent, resume: resume, cwd: cwd, title: title)
     }
@@ -1712,6 +1713,12 @@ final class Workspace {
             // Draft notes may outlive the process, so provisional IDs must
             // not be reused on the next app launch.
             key = SessionKey(.codex, "new-\(UUID().uuidString.lowercased())")
+        case let (.antigravity, id?):
+            key = SessionKey(.antigravity, id)
+            args = ["--conversation", id]
+        case (.antigravity, nil):
+            // Like Codex, it picks the id itself.
+            key = SessionKey(.antigravity, "new-\(UUID().uuidString.lowercased())")
         case (.shell, _):
             key = SessionKey(.shell, "shell-\(nextNewId)")
             nextNewId += 1
@@ -1970,7 +1977,7 @@ final class Scanner {
         scanning = true
         let dir = workspace.projectDir
         let pids = workspace.shellPids
-        let codexPids = workspace.newCodexPids
+        let newPids = workspace.newAgentPids
         let quickPid = workspace.quickShellPid()
         let since = workspace.range.since(now: Date())
         let full = !workspace.allLoaded || Date().timeIntervalSince(lastFull) >= 60
@@ -1979,7 +1986,7 @@ final class Scanner {
         changedPaths.removeAll()
         let scanner = self.scanner
         queue.async {
-            let scan = scanner.scan(dir, pids, codexPids, quickPid, since, changes)
+            let scan = scanner.scan(dir, pids, newPids, quickPid, since, changes)
             DispatchQueue.main.async {
                 self.scanning = false
                 self.workspace?.apply(scan, dir: dir)
@@ -2002,7 +2009,10 @@ final class Scanner {
             guard let paths else { lastFull = .distantPast; return }
             for path in paths {
                 guard let root = roots.first(where: { pathStarts(path, with: $0.real) }) else { continue }
-                if path.hasSuffix(".jsonl") || root.logical.hasSuffix("/claude-context") {
+                // Antigravity's conversations are SQLite files, `<id>.db`
+                // and its `-wal`.
+                if path.hasSuffix(".jsonl") || root.logical.hasSuffix("/claude-context")
+                    || root.logical.hasSuffix("/antigravity-cli/conversations") {
                     changedPaths.insert(root.logical + path.dropFirst(root.real.count))
                 } else if isDirectory(path) || (path as NSString).pathExtension.isEmpty {
                     lastFull = .distantPast

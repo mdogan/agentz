@@ -119,6 +119,68 @@ fn codex_tool(name: &str, args: &Value) -> Option<Action> {
     action.or_else(|| tool(name))
 }
 
+/// An Antigravity tool call, by its name and arguments. Its arguments are
+/// named like `CommandLine` or `AbsolutePath`. None for one that only
+/// waits for an earlier call, like a command's status.
+pub fn antigravity(name: &str, args: &Value) -> Option<Action> {
+    // Its argument named any of `keys`, ignoring case and `_`.
+    let field = |keys: &[&str]| -> &str {
+        let Some(map) = args.as_object() else {
+            return "";
+        };
+        let plain = |k: &str| k.replace('_', "").to_ascii_lowercase();
+        keys.iter()
+            .find_map(|key| {
+                map.iter()
+                    .find(|(k, v)| plain(k) == plain(key) && v.is_string())
+                    .map(|(_, v)| text(v))
+            })
+            .unwrap_or_default()
+    };
+    let path = || {
+        field(&[
+            "AbsolutePath",
+            "TargetFile",
+            "Path",
+            "FilePath",
+            "File",
+            "DirectoryPath",
+        ])
+    };
+    let action = match name {
+        "command_status" | "send_command_input" => return None,
+        "manage_task" if field(&["Action"]) == "status" => return None,
+        // What it says a command does reads better than a long command.
+        "run_command" => Action::new(
+            Command,
+            or(field(&["toolSummary"]), field(&["CommandLine", "Command"])),
+        ),
+        "read_file" | "view_file" | "view_code_item" => file(Read, path()),
+        "write_to_file"
+        | "write_file"
+        | "create_file"
+        | "edit_file"
+        | "replace_file_content"
+        | "multi_replace_file_content"
+        | "delete_file" => file(Edit, path()),
+        "apply_patch" => args
+            .as_object()
+            .into_iter()
+            .flat_map(|m| m.values())
+            .find_map(|v| patch(text(v)))
+            .or_else(|| file(Edit, path())),
+        "grep_search" | "codebase_search" | "find_by_name" | "glob" => {
+            Action::new(Search, field(&["Query", "Pattern", "SearchPattern"]))
+        }
+        "list_dir" => file(Search, path()),
+        "search_web" => Action::new(Web, field(&["Query"])),
+        "read_url_content" => Action::new(Web, without_scheme(field(&["Url"]))),
+        "browser_subagent" => Action::new(Agent, field(&["TaskName", "Task"])),
+        _ => None,
+    };
+    action.or_else(|| tool(name))
+}
+
 /// Codex's code mode runs JavaScript that calls its tools, e.g. `const r =
 /// await tools.exec_command({cmd:"git status"})`. The first tool it calls
 /// tells what it does, and a patch in it is an edit.
@@ -418,6 +480,59 @@ mod tests {
             act(Tool, "exec_command")
         );
         assert_eq!(exec("text(JSON.stringify(results));"), None);
+    }
+
+    #[test]
+    fn antigravity_tools() {
+        let call = |name: &str, args: Value| antigravity(name, &args);
+        assert_eq!(
+            call(
+                "run_command",
+                json!({"CommandLine": "go test ./...", "toolSummary": "Run the tests"})
+            ),
+            act(Command, "Run the tests")
+        );
+        assert_eq!(
+            call("run_command", json!({"CommandLine": "git status"})),
+            act(Command, "git status")
+        );
+        assert_eq!(
+            call("read_file", json!({"Path": "/w/main.go", "StartLine": 3})),
+            act(Read, "main.go")
+        );
+        assert_eq!(
+            call("view_file", json!({"AbsolutePath": "/w/a.rs"})),
+            act(Read, "a.rs")
+        );
+        assert_eq!(
+            call("replace_file_content", json!({"TargetFile": "/w/b.rs"})),
+            act(Edit, "b.rs")
+        );
+        assert_eq!(
+            call(
+                "grep_search",
+                json!({"Query": "fn main", "SearchPath": "/w"})
+            ),
+            act(Search, "fn main")
+        );
+        assert_eq!(
+            call("read_url_content", json!({"Url": "https://example.com/x"})),
+            act(Web, "example.com/x")
+        );
+        // Waiting for an earlier call.
+        assert_eq!(call("command_status", json!({"CommandId": "1"})), None);
+        assert_eq!(
+            call("manage_task", json!({"Action": "status", "TaskId": "t"})),
+            None
+        );
+        assert_eq!(
+            call("manage_task", json!({"Action": "cancel"})),
+            act(Tool, "manage_task")
+        );
+        assert_eq!(
+            call("generate_image", Value::Null),
+            act(Tool, "generate_image")
+        );
     }
 
     #[test]

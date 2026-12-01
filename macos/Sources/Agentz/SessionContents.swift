@@ -74,7 +74,7 @@ extension Workspace {
     /// shell with its terminal.
     func hasContents(_ key: SessionKey) -> Bool {
         switch key.agent {
-        case .claude, .codex: true
+        case .claude, .codex, .antigravity: true
         case .shell: tabs.contains { $0.shows(key) && $0.terminal != nil }
         case .git: false
         }
@@ -85,7 +85,7 @@ extension Workspace {
     func contents(of key: SessionKey) async -> SessionContents? {
         let tab = tabs.first { $0.shows(key) }
         // A shell row stands for the agent running in it, if any.
-        let agentKey = key.agent == .claude || key.agent == .codex ? key : tab?.linked
+        let agentKey = key.agent.isAgent ? key : tab?.linked
         if let agentKey {
             let title = rows.first { $0.key == agentKey }?.title
                 ?? sessions.first { $0.key == agentKey }?.title

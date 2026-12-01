@@ -121,7 +121,7 @@ struct BranchActionItems: View {
             Divider()
             let existing = store.worktree(holding: reference)
             Menu(existing == nil ? "New Worktree" : "Open Its Worktree") {
-                ForEach([Agent.claude, .codex, .shell, .git], id: \.self) { agent in
+                ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
                     Button(Self.title(of: agent)) {
                         store.newWorktree(for: reference, agent: agent)
                     }

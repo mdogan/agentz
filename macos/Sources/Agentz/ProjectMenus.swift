@@ -11,14 +11,17 @@ struct PopUpButton<Label: View>: View {
     let help: String
     let menu: () -> NSMenu
     let chevron: Bool
+    /// Takes all the width it is given, with its label in the middle.
+    let fill: Bool
     let label: Label
     @State private var anchor = MenuAnchor()
     @State private var hovered = false
 
-    init(look: Look, help: String, chevron: Bool = true, menu: @escaping () -> NSMenu, @ViewBuilder label: () -> Label) {
+    init(look: Look, help: String, chevron: Bool = true, fill: Bool = false, menu: @escaping () -> NSMenu, @ViewBuilder label: () -> Label) {
         self.look = look
         self.help = help
         self.chevron = chevron
+        self.fill = fill
         self.menu = menu
         self.label = label()
     }
@@ -33,6 +36,7 @@ struct PopUpButton<Label: View>: View {
                         .foregroundStyle(look.secondary)
                 }
             }
+            .frame(maxWidth: fill ? .infinity : nil)
             .padding(.horizontal, 5)
             .padding(.vertical, 3)
             .background(hovered ? look.hover : .clear, in: RoundedRectangle(cornerRadius: 5))

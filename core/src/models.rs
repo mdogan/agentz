@@ -60,7 +60,7 @@ pub fn choices(agent: Agent) -> Vec<ModelChoice> {
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
             .map(|v| codex_choices(&v))
             .unwrap_or_default(),
-        Agent::Shell | Agent::Git => Vec::new(),
+        Agent::Antigravity | Agent::Shell | Agent::Git => Vec::new(),
     }
 }
 
