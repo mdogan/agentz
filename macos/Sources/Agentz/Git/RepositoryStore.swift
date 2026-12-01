@@ -339,11 +339,11 @@ final class RepositoryStore: ObservableObject {
         }
     }
 
-    func openZedEditor() {
+    func openInEditor() {
         guard let root = repositoryURL else { return }
         Task {
             do {
-                try await ZedLauncher().openRepository(at: root)
+                try await EditorLauncher().openRepository(at: root)
             } catch {
                 self.show(error)
             }

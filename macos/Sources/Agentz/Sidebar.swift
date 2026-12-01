@@ -512,8 +512,15 @@ struct SidebarView: View {
             Button(agent.newHere) { workspace.newSession(agent, cwd: row.cwd) }
         }
         Divider()
-        ForEach(FolderApp.installed) { app in
-            Button(app.title) { app.open(row.cwd) }
+        Button("Open in Finder") {
+            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: row.cwd)
+        }
+        Button(EditorSettings.shared.editor.openTitle) {
+            let folder = URL(fileURLWithPath: row.cwd)
+            Task {
+                do { try await EditorLauncher().openRepository(at: folder) }
+                catch { workspace.setStatus(error.localizedDescription) }
+            }
         }
         if let pr = row.pr, let url = URL(string: pr.url) {
             Button("Open Pull Request #" + String(pr.number)) { NSWorkspace.shared.open(url) }
@@ -1150,33 +1157,6 @@ private struct SplitPaneIcon: View {
         }
         .frame(width: 14, height: 10)
         .accessibilityHidden(true)
-    }
-}
-
-/// An app a session's folder opens in.
-@MainActor
-struct FolderApp: Identifiable {
-    let id: String
-    let title: String
-    let url: URL
-
-    static let zed = "dev.zed.Zed"
-
-    /// Finder, and Zed when it is installed. Looked up once.
-    static let installed: [FolderApp] = [
-        ("com.apple.finder", "Open in Finder"),
-        (zed, "Open in Zed"),
-    ].compactMap { id, title in
-        NSWorkspace.shared.urlForApplication(withBundleIdentifier: id).map { FolderApp(id: id, title: title, url: $0) }
-    }
-
-    func open(_ dir: String) {
-        let folder = URL(fileURLWithPath: dir)
-        if id == "com.apple.finder" {
-            NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder.path)
-        } else {
-            NSWorkspace.shared.open([folder], withApplicationAt: url, configuration: NSWorkspace.OpenConfiguration())
-        }
     }
 }
 

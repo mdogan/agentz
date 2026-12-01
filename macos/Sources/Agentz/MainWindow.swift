@@ -609,7 +609,7 @@ final class PaneViewController: NSViewController {
     private let terminals = NSView()
     private let editNote: (SessionKey) -> Void
     private var noteButtons: [NSButton] = []
-    private var zedButtons: [NSButton] = []
+    private var editorButtons: [NSButton] = []
     private var gitButtons: [NSButton] = []
     /// One per pane, shown while the pane has no terminal.
     private var placeholders: [PaneHostingView<EmptyPaneView>] = []
@@ -631,7 +631,7 @@ final class PaneViewController: NSViewController {
         }
     }
 
-    /// The line between the pane's Note, Zed and Git buttons and the
+    /// The line between the pane's Note, Editor and Git buttons and the
     /// window's. Views of each pane go below or above it, so they stack in
     /// the right order however late they are made.
     private let buttonsLine = NSView()
@@ -706,7 +706,7 @@ final class PaneViewController: NSViewController {
             pickers.append(picker)
             for (name, symbol, label, action) in [
                 ("note", "square.and.pencil", "Add Note", #selector(openNote(_:))),
-                ("zed", "chevron.left.forwardslash.chevron.right", "Open in Zed", #selector(openZed(_:))),
+                ("editor", "chevron.left.forwardslash.chevron.right", EditorSettings.shared.editor.openTitle, #selector(openEditor(_:))),
                 ("git", "arrow.triangle.branch", "Open Git", #selector(openGit(_:))),
             ] {
                 let button = NSButton()
@@ -729,7 +729,7 @@ final class PaneViewController: NSViewController {
                 container.addSubview(button, positioned: .above, relativeTo: buttonsLine)
                 switch name {
                 case "note": noteButtons.append(button)
-                case "zed": zedButtons.append(button)
+                case "editor": editorButtons.append(button)
                 default: gitButtons.append(button)
                 }
             }
@@ -928,7 +928,7 @@ final class PaneViewController: NSViewController {
             // the window's buttons in the top right pane.
             let width = Self.buttonWidth, height = Self.buttonHeight, step = width + Self.buttonGap
             guard i < rects.count else {
-                for control in [gitButtons[i], zedButtons[i], button, pickers[i]] { control.isHidden = true }
+                for control in [gitButtons[i], editorButtons[i], button, pickers[i]] { control.isHidden = true }
                 continue
             }
             let y = contentRects[i].maxY + (Self.headerHeight - height) / 2
@@ -947,7 +947,7 @@ final class PaneViewController: NSViewController {
             }
             // A pane too narrow for its buttons shows none.
             let fits = right - 3 * width - 2 * Self.buttonGap >= rects[i].minX + 8
-            for (offset, control) in [gitButtons[i], zedButtons[i], button].enumerated() {
+            for (offset, control) in [gitButtons[i], editorButtons[i], button].enumerated() {
                 control.isHidden = key == nil || !fits
                 control.frame = NSRect(x: right - width - CGFloat(offset) * step, y: y, width: width, height: height)
             }
@@ -1020,11 +1020,11 @@ final class PaneViewController: NSViewController {
         editNote(key)
     }
 
-    @objc private func openZed(_ sender: NSButton) {
+    @objc private func openEditor(_ sender: NSButton) {
         workspace.focusPane(sender.tag)
         let folder = URL(fileURLWithPath: workspace.shownFolder)
         Task { [weak workspace] in
-            do { try await ZedLauncher().openRepository(at: folder) }
+            do { try await EditorLauncher().openRepository(at: folder) }
             catch { workspace?.setStatus(error.localizedDescription) }
         }
     }
@@ -1065,7 +1065,12 @@ final class PaneViewController: NSViewController {
             for fade in fades { fade.color = fadeColor }
             container.highlight.color = NSColor(look.accent)
             buttonsLine.layer?.backgroundColor = NSColor(look.divider).cgColor
-            for button in noteButtons + zedButtons + gitButtons {
+            let editorTitle = EditorSettings.shared.editor.openTitle
+            for button in editorButtons {
+                button.toolTip = editorTitle
+                button.setAccessibilityLabel(editorTitle)
+            }
+            for button in noteButtons + editorButtons + gitButtons {
                 button.layer?.backgroundColor = nil
                 button.contentTintColor = NSColor(look.secondary)
             }

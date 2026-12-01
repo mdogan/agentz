@@ -1859,9 +1859,9 @@ final class SmokeTest {
         let provisional = tab.key
         let terminalFrame = tab.content.paneView.frame
         check("agent pane offers Add Note without creating a note", buttons().count == 1 && buttons().first?.toolTip == "Add Note" && ws.notes.notes.isEmpty)
-        check("Zed and Git buttons sit next to Note", buttons("zed").count == 1 && buttons("git").count == 1
-              && buttons().first!.frame.maxX < buttons("zed").first!.frame.minX
-              && buttons("zed").first!.frame.maxX < buttons("git").first!.frame.minX)
+        check("Editor and Git buttons sit next to Note", buttons("editor").count == 1 && buttons("git").count == 1
+              && buttons().first!.frame.maxX < buttons("editor").first!.frame.minX
+              && buttons("editor").first!.frame.maxX < buttons("git").first!.frame.minX)
         let paneFrame = tab.content.paneView.frame
         // Then a line, and the window's buttons at the right end.
         let windowButtons = window.windowButtons?.frame ?? .zero
@@ -1909,7 +1909,7 @@ final class SmokeTest {
         ws.newSession(.claude, cwd: otherFolder, inPlaceOfShell: true)
         guard let claude = ws.currentTab, let second = ws.ensureNote(claude.key) else { check("second note session", false); return }
         ws.notes.update(second, text: "# Review\n\nCheck the retry limit.")
-        check("each split pane has Note, Zed and Git buttons", buttons().count == 2 && buttons("zed").count == 2 && buttons("git").count == 2)
+        check("each split pane has Note, Editor and Git buttons", buttons().count == 2 && buttons("editor").count == 2 && buttons("git").count == 2)
         buttons().first { $0.tag == 1 }?.performClick(nil)
         check("second pane opens its own note", await wait(3) { editors(in: popup()?.contentView).first?.string == ws.notes.note(second)?.text })
         buttons().first { $0.tag == 0 }?.performClick(nil)
@@ -1944,7 +1944,7 @@ final class SmokeTest {
         ws.newSession(.shell, cwd: folder)
         guard let shell = ws.currentTab else { check("shell for linked notes", false); return }
         check("shell for linked notes starts", await wait(5) { shell.terminal?.pid != nil })
-        check("bare shell has no agent action buttons", !buttons().contains { $0.tag == ws.panes.focused } && !buttons("zed").contains { $0.tag == ws.panes.focused })
+        check("bare shell has no agent action buttons", !buttons().contains { $0.tag == ws.panes.focused } && !buttons("editor").contains { $0.tag == ws.panes.focused })
         if let pid = shell.terminal?.pid {
             let linked = SessionKey(.claude, "missing-session")
             ws.apply(scan([session], shells: [ShellProcess(pid: pid, agent: linked, foreground: nil)]), dir: ws.projectDir)

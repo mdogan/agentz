@@ -109,6 +109,26 @@ struct GeneralSettingsView: View {
                         }
                     }
                 }
+                SettingsSection("Editor") {
+                    SettingsRow("Default editor", detail: "Used when opening folders and repositories in an editor.") {
+                        Menu {
+                            ForEach(DefaultEditor.allCases) { editor in
+                                Toggle(editor.menuTitle, isOn: Binding(
+                                    get: { EditorSettings.shared.editor == editor },
+                                    set: { _ in EditorSettings.shared.set(editor) }
+                                ))
+                            }
+                        } label: {
+                            Text(EditorSettings.shared.editor.menuTitle).font(.system(size: 12))
+                        }
+                        .menuStyle(.borderlessButton)
+                        .tint(look.text)
+                        .fixedSize()
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    }
+                }
                 SettingsSection("Session List") {
                     SettingsRow("Auto-hide the session list",
                                 detail: "It slides in when the mouse rests at the window's left edge.") {

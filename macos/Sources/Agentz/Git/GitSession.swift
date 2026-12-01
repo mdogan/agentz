@@ -257,7 +257,7 @@ private struct GitSessionBar: View {
                     }.disabled(store.isLoading)
                     Divider()
                     Button("Git Command Log", action: showLog)
-                    Button("Open in Zed", action: store.openZedEditor)
+                    Button(EditorSettings.shared.editor.openTitle, action: store.openInEditor)
                     Button("Show in Finder", action: store.openInFinder)
                 } label: { Image(systemName: "ellipsis.circle") }
                 .menuIndicator(.hidden)
@@ -310,8 +310,9 @@ private struct GitSessionBar: View {
         ToolbarIconButton("Git Command Log", systemImage: "terminal", help: "The git commands run here, and how each went (⇧⌘L)") {
             showLog()
         }
-        ToolbarIconButton("Open in Zed", systemImage: "chevron.left.forwardslash.chevron.right", help: "Open the repository in Zed") {
-            store.openZedEditor()
+        let editor = EditorSettings.shared.editor
+        ToolbarIconButton(editor.openTitle, systemImage: "chevron.left.forwardslash.chevron.right", help: editor.openRepositoryHelp) {
+            store.openInEditor()
         }
         ToolbarIconButton("Show in Finder", systemImage: "folder", help: "Show the repository in Finder") {
             store.openInFinder()
