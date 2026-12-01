@@ -196,6 +196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     private static let recentsKey = "recentFolders"
     private static let recentsLimitKey = "recentFoldersLimit"
+    private static let projectsRootDirKey = "projectsRootDir"
     private static let autoHideKey = "autoHideSessionList"
     private static let continuesKey = "continueAtReset"
 
@@ -230,6 +231,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         UserDefaults.standard.set(max(1, limit), forKey: Self.recentsLimitKey)
         // Drop the oldest entries as soon as the limit is lowered.
         UserDefaults.standard.set(recentFolders, forKey: Self.recentsKey)
+    }
+
+    private var projectsRootDir: String? {
+        normalizeDirectoryPath(UserDefaults.standard.string(forKey: Self.projectsRootDirKey))
+    }
+
+    private func setProjectsRootDir(_ dir: String?) {
+        if let path = normalizeDirectoryPath(dir) {
+            UserDefaults.standard.set(path, forKey: Self.projectsRootDirKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.projectsRootDirKey)
+        }
+    }
+
+    private func chooseProjectsRootDir() -> String? {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.prompt = "Choose"
+        panel.message = "Choose the projects root folder to always show below Home."
+        let initial = projectsRootDir ?? NSHomeDirectory()
+        if isDirectory(initial) {
+            panel.directoryURL = URL(fileURLWithPath: initial)
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return url.path
     }
 
     /// Puts `dir` at the top of the recent folders. Not in the smoke test,
@@ -298,6 +326,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 setAutoHide: { [weak self] on in
                     if self?.windowController?.autoHide != on { self?.toggleAutoHide(nil) }
                 },
+                projectsRootDir: { [weak self] in self?.projectsRootDir },
+                setProjectsRootDir: { [weak self] dir in self?.setProjectsRootDir(dir) },
+                chooseProjectsRootDir: { [weak self] in self?.chooseProjectsRootDir() },
                 recentProjectsLimit: { [weak self] in self?.recentFoldersLimit ?? 10 },
                 setRecentProjectsLimit: { [weak self] limit in self?.setRecentFoldersLimit(limit) },
                 selectTheme: { [weak self] name in self?.pickTheme(name) },
@@ -443,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// place of the shown shell if it is idle.
     private func askWhereToStart(_ agent: Agent) {
         guard let workspace, let windowController else { return }
-        let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders)
+        let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders, projectsRoot: projectsRootDir)
         windowController.showSheet { close in
             StartPicker(agent: agent, places: places, picked: picked, close: close) { [weak self] choice in
                 close()

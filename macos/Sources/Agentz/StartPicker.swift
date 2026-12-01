@@ -28,6 +28,8 @@ struct StartPlace: Identifiable {
     var indented = false
     /// Shown whatever the filter, like Open Folder….
     var always = false
+    /// Stays above the scroll list, like Home and Projects Root.
+    var pinned = false
     /// What the filter looks in, lowercased.
     let words: String
 
@@ -39,16 +41,32 @@ struct StartPlace: Identifiable {
     static let home: StartPlace = {
         let dir = NSHomeDirectory()
         return StartPlace(id: dir, choice: .folder(dir: dir, repo: dir), title: "Home", detail: "~",
-                          icon: "house", always: true, words: "home ~ \(dir)".lowercased())
+                          icon: "house", always: true, pinned: true, words: "home ~ \(dir)".lowercased())
     }()
+
+    static func projectsRoot(_ dir: String) -> StartPlace {
+        let path = tilde(dir)
+        let title = baseName(dir)
+        return StartPlace(
+            id: dir,
+            choice: .folder(dir: dir, repo: dir),
+            title: title,
+            detail: path,
+            icon: "folder",
+            always: true,
+            pinned: true,
+            words: "\(title) \(path) \(dir) projects root".lowercased()
+        )
+    }
 
     static let openFolder = StartPlace(id: "open", choice: .openFolder, title: "Open Folder…",
                                        icon: "ellipsis.circle", always: true, words: "open folder")
 }
 
-/// Home comes first, followed by the current folder, recent repos and their
-/// worktrees. The current folder is selected even when it is a subfolder.
-func startPlaces(here: String, recents: [String]) -> (places: [StartPlace], picked: String?) {
+/// Home comes first (followed by the configured projects root folder, if any),
+/// then the current folder, recent repos and their worktrees. The current
+/// folder is selected even when it is a subfolder.
+func startPlaces(here: String, recents: [String], projectsRoot: String? = nil) -> (places: [StartPlace], picked: String?) {
     // `here` last, so that a recent folder of the same repo stands for it.
     var repos = recentRepos(recents + [here])
     let hereRepo = repoIndex(containing: here, in: repos)
@@ -57,16 +75,28 @@ func startPlaces(here: String, recents: [String]) -> (places: [StartPlace], pick
     }
     let home = StartPlace.home
     var places = [home]
-    var picked: String? = samePath(here, home.id) ? home.id : nil
+    let rootPlace: StartPlace? = normalizeDirectoryPath(projectsRoot).flatMap { dir in
+        guard isDirectory(dir), !samePath(dir, home.id) else { return nil }
+        return .projectsRoot(dir)
+    }
+    if let rootPlace {
+        places.append(rootPlace)
+    }
+    let pinnedCount = places.count
+    var picked: String? = samePath(here, home.id) ? home.id
+        : (rootPlace.flatMap { samePath(here, $0.id) ? $0.id : nil })
+    let isPinned: (String) -> Bool = { dir in
+        samePath(dir, home.id) || (rootPlace.map { samePath(dir, $0.id) } ?? false)
+    }
     for repo in repos {
         guard !repo.worktrees.isEmpty else {
-            if samePath(repo.dir, home.id) { continue }
+            if isPinned(repo.dir) { continue }
             places.append(folderPlace(repo.dir, repo: repo.dir))
             if samePath(repo.dir, here) { picked = repo.dir }
             continue
         }
         for wt in repo.worktrees where !wt.bare && !wt.missing {
-            if samePath(wt.path, home.id) { continue }
+            if isPinned(wt.path) { continue }
             let path = tilde(wt.path)
             places.append(StartPlace(
                 id: wt.path,
@@ -90,7 +120,7 @@ func startPlaces(here: String, recents: [String]) -> (places: [StartPlace], pick
         ))
     }
     if picked == nil, isDirectory(here) {
-        places.insert(folderPlace(here, repo: hereRepo == nil ? here : repos[0].dir), at: 1)
+        places.insert(folderPlace(here, repo: hereRepo == nil ? here : repos[0].dir), at: pinnedCount)
         picked = here
     }
     places.append(.openFolder)
@@ -98,6 +128,14 @@ func startPlaces(here: String, recents: [String]) -> (places: [StartPlace], pick
         id: "create", choice: .createFolder, title: "Create Folder…", icon: "folder.badge.plus", always: true, words: "create folder"
     ))
     return (places, picked)
+}
+
+func normalizeDirectoryPath(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+        return nil
+    }
+    let expanded = (trimmed as NSString).expandingTildeInPath
+    return URL(fileURLWithPath: expanded).standardizedFileURL.path
 }
 
 private func folderPlace(_ dir: String, repo: String) -> StartPlace {
@@ -184,12 +222,16 @@ struct StartPicker: View {
     private var list: some View {
         // As high as all rows, up to a point, and the same while filtering.
         let height = min(CGFloat(places.count) * Self.rowHeight + 17, 360)
+        let pinned = shown.prefix { $0.pinned }
+        let scrollable = shown.drop { $0.pinned }
         return VStack(alignment: .leading, spacing: 0) {
-            row(.home)
+            ForEach(pinned) { place in
+                row(place)
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(shown.dropFirst()) { place in
+                        ForEach(scrollable) { place in
                             if place.id == StartPlace.openFolder.id {
                                 Divider().padding(.vertical, 4)
                             }
@@ -198,7 +240,7 @@ struct StartPicker: View {
                     }
                 }
                 .onChange(of: selection) { _, id in
-                    if let id, id != StartPlace.home.id { proxy.scrollTo(id) }
+                    if let id, !pinned.contains(where: { $0.id == id }) { proxy.scrollTo(id) }
                 }
             }
         }

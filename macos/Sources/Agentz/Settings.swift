@@ -15,6 +15,9 @@ final class GeneralSettings {
     struct Actions {
         var autoHide: () -> Bool
         var setAutoHide: (Bool) -> Void
+        var projectsRootDir: () -> String?
+        var setProjectsRootDir: (String?) -> Void
+        var chooseProjectsRootDir: () -> String?
         var recentProjectsLimit: () -> Int
         var setRecentProjectsLimit: (Int) -> Void
         var selectTheme: (String?) -> Void
@@ -26,6 +29,7 @@ final class GeneralSettings {
     @ObservationIgnored private let look: Look
 
     private(set) var autoHide = false
+    private(set) var projectsRootDir: String?
     private(set) var recentProjectsLimit = 10
     /// Nil while no terminal runs yet and none was set.
     private(set) var fontSize: Float?
@@ -43,6 +47,7 @@ final class GeneralSettings {
 
     func reload() {
         autoHide = actions.autoHide()
+        projectsRootDir = actions.projectsRootDir()
         recentProjectsLimit = actions.recentProjectsLimit()
         fontSize = GhosttyApp.fontSize ?? Terminal.fontSize
         ownFontSize = GhosttyApp.fontSize != nil
@@ -56,6 +61,16 @@ final class GeneralSettings {
     func setAutoHide(_ on: Bool) {
         actions.setAutoHide(on)
         reload()
+    }
+
+    func setProjectsRootDir(_ dir: String?) {
+        actions.setProjectsRootDir(dir)
+        reload()
+    }
+
+    func chooseProjectsRootDir() {
+        guard let dir = actions.chooseProjectsRootDir() else { return }
+        setProjectsRootDir(dir)
     }
 
     func setRecentProjectsLimit(_ limit: Int) {
@@ -91,6 +106,24 @@ struct GeneralSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsSection("Projects") {
+                    SettingsRow("Projects root folder", detail: "Always shown below Home in New Shell and new agent pickers.") {
+                        HStack(spacing: 6) {
+                            Text(model.projectsRootDir.map(tilde) ?? "Not set")
+                                .font(.system(size: 12))
+                                .foregroundStyle(model.projectsRootDir == nil ? look.secondary : look.text)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .frame(maxWidth: 160, alignment: .trailing)
+                                .help(model.projectsRootDir.map(tilde) ?? "")
+                            Button("Choose…") { model.chooseProjectsRootDir() }
+                                .buttonStyle(SettingsButtonStyle())
+                            if model.projectsRootDir != nil {
+                                Button("Clear") { model.setProjectsRootDir(nil) }
+                                    .buttonStyle(SettingsButtonStyle())
+                            }
+                        }
+                    }
+                    SettingsDivider()
                     SettingsRow("Recent projects", detail: "Maximum number of recent projects to keep. Oldest entries are removed first.") {
                         HStack(spacing: 6) {
                             TextField("Recent projects", text: $recentProjectsLimitText)
