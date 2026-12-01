@@ -57,12 +57,21 @@ fn stamp(db: &Path) -> Stamp {
             .ok()
             .and_then(|m| Some((m.len(), m.modified().ok()?)))
     };
-    [of(db), of(&wal(db))]
+    // An empty `-wal` carries no frames (SQLite leaves a 0-byte `-wal` after
+    // a checkpoint or a read-only open), so its mtime is not a conversation
+    // update.
+    [of(db), of(&wal(db)).filter(|(len, _)| *len > 0)]
 }
 
 fn wal(db: &Path) -> PathBuf {
     let mut name = db.as_os_str().to_owned();
     name.push("-wal");
+    PathBuf::from(name)
+}
+
+fn shm(db: &Path) -> PathBuf {
+    let mut name = db.as_os_str().to_owned();
+    name.push("-shm");
     PathBuf::from(name)
 }
 
@@ -189,11 +198,42 @@ impl Reader {
     }
 }
 
+fn immutable_uri(path: &Path) -> Option<String> {
+    let path = path.to_str()?;
+    let mut uri = String::with_capacity(path.len() + 20);
+    uri.push_str("file:");
+    for ch in path.chars() {
+        match ch {
+            '%' => uri.push_str("%25"),
+            '?' => uri.push_str("%3F"),
+            '#' => uri.push_str("%23"),
+            _ => uri.push(ch),
+        }
+    }
+    uri.push_str("?immutable=1");
+    Some(uri)
+}
+
 fn open(path: &Path) -> rusqlite::Result<Connection> {
-    let db = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
+    // Opening a closed WAL database read-only still makes SQLite create empty
+    // `-wal` and `-shm` files unless `immutable=1` is set. Only use it when
+    // neither sidecar exists, so an active `agy` database still reads its WAL.
+    let db = if !wal(path).exists()
+        && !shm(path).exists()
+        && let Some(uri) = immutable_uri(path)
+    {
+        Connection::open_with_flags(
+            uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    } else {
+        Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?
+    };
     db.busy_timeout(Duration::from_millis(200))?;
     Ok(db)
 }
@@ -713,5 +753,64 @@ mod tests {
         );
         assert_eq!(file_path("file://relative"), None);
         assert_eq!(file_path("https://x/y"), None);
+    }
+
+    #[test]
+    fn reading_closed_wal_db_does_not_create_sidecars_or_bump_updated() {
+        let home = temp_home();
+        write_summaries(
+            &home,
+            &[("a", "Title", "hi", r#"["file:///work"]"#, "", vec![])],
+        );
+        let steps_path = home.join("conversations/a.db");
+        {
+            let db = Connection::open(&steps_path).unwrap();
+            db.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0,
+                  metadata blob, step_payload blob, PRIMARY KEY (idx));",
+            )
+            .unwrap();
+            let (kind, metadata, payload) = user("hi", 1_796_115_460);
+            db.execute(
+                "INSERT INTO steps (idx, step_type, metadata, step_payload) VALUES (0, ?1, ?2, ?3)",
+                rusqlite::params![kind, metadata, payload],
+            )
+            .unwrap();
+        }
+        // Cleanly closed WAL DB has no sidecar files.
+        assert!(!wal(&steps_path).exists());
+        assert!(!shm(&steps_path).exists());
+
+        let db_mtime = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options()
+            .write(true)
+            .open(&steps_path)
+            .unwrap()
+            .set_modified(db_mtime)
+            .unwrap();
+        let expected_mtime = fs::metadata(&steps_path).unwrap().modified().unwrap();
+
+        let mut reader = Reader::default();
+        let sessions = reader.sessions_in(&home);
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].updated, expected_mtime);
+        assert_eq!(sessions[0].turn_started, Some(at(1_796_115_460)));
+        assert!(!wal(&steps_path).exists());
+        assert!(!shm(&steps_path).exists());
+
+        // A leftover 0-byte `-wal` with a newer mtime must not bump `updated`.
+        let wal_path = wal(&steps_path);
+        fs::write(&wal_path, b"").unwrap();
+        let sessions = reader.sessions_in(&home);
+        assert_eq!(sessions[0].updated, expected_mtime);
+
+        // A non-empty `-wal` (active writes) must advance `updated`.
+        fs::write(&wal_path, b"wal-data").unwrap();
+        let wal_mtime = fs::metadata(&wal_path).unwrap().modified().unwrap();
+        let sessions = reader.sessions_in(&home);
+        assert_eq!(sessions[0].updated, wal_mtime);
+
+        fs::remove_dir_all(home).unwrap();
     }
 }
