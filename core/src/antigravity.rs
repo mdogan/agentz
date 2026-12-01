@@ -180,6 +180,7 @@ impl Reader {
                 model: None,
                 model_name: None,
                 effort: None,
+                busy: None,
             });
         }
         self.turns

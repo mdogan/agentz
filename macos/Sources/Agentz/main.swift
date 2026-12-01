@@ -33,9 +33,6 @@ case "statusline":
     }
     exit(runStatusLine())
 
-case "title":
-    exit(runTitle())
-
 case "--list":
     for s in SessionScanner().sessions(FileManager.default.currentDirectoryPath) where s.inProject {
         print("\(s.agent.name)\t\(s.id)\t\(s.cwd)\t\(s.title)")

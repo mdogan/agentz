@@ -457,16 +457,6 @@ pub fn run_status_line() -> i32 {
     })
 }
 
-/// `agentz title`: reads Antigravity's status from stdin and prints a window
-/// title prefixed with `◐` while working or `✳` when idle.
-#[uniffi::export]
-pub fn run_title() -> i32 {
-    usage::title().unwrap_or_else(|e| {
-        eprintln!("agentz: {e:#}");
-        1
-    })
-}
-
 /// Quotes `s` for `sh`.
 #[uniffi::export]
 pub fn shell_quote(s: String) -> String {

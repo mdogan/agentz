@@ -177,10 +177,6 @@ fn status_line_command(exe: &Path) -> String {
     format!("{} statusline", shell_quote(&exe.to_string_lossy()))
 }
 
-fn title_command(exe: &Path) -> String {
-    format!("{} title", shell_quote(&exe.to_string_lossy()))
-}
-
 fn command(line: &Value) -> Option<String> {
     line["command"]
         .as_str()
@@ -472,32 +468,6 @@ pub fn status_line() -> anyhow::Result<i32> {
     Ok(child.wait()?.code().unwrap_or(1))
 }
 
-/// `agentz title`: Antigravity runs this on each state change with its
-/// status as JSON on stdin, and sets the terminal title from stdout.
-/// Prefixes with `◐` while working and `✳` otherwise so `TurnTracker`
-/// sees when the agent is busy.
-pub fn title() -> anyhow::Result<i32> {
-    let mut input = Vec::new();
-    std::io::stdin().read_to_end(&mut input)?;
-    let v = serde_json::from_slice::<Value>(&input).unwrap_or_default();
-    println!("{}", antigravity_title(&v));
-    Ok(0)
-}
-
-fn antigravity_title(v: &Value) -> String {
-    let working = matches!(v["agent_state"].as_str(), Some("working" | "tool_use"))
-        && v["tool_confirmation_pending"] != Value::Bool(true);
-    let mark = if working { "◐" } else { "✳" };
-    match v["conversation_title"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(title) => format!("{mark} {title}"),
-        None => format!("{mark} Antigravity"),
-    }
-}
-
 /// Quotes `s` for `sh`.
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -538,6 +508,10 @@ pub struct LiveStatus {
     /// The effort level, e.g. `high`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    /// Whether the agent is actively working. Only for Antigravity, whose
+    /// status line reports `agent_state` and `tool_confirmation_pending`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub busy: Option<bool>,
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -554,13 +528,15 @@ impl LiveStatus {
             model: text(&v["model"]["id"]),
             model_name: text(&v["model"]["display_name"]),
             effort: text(&v["effort"]["level"]),
+            busy: None,
         }
     }
 
     /// From Antigravity's `{"context_window": {"context_window_size",
-    /// "used_percentage"}, "model": {"id", "display_name", "effort"}}`. Its
-    /// name ends in the effort level, `Gemini 4 Neon (Medium)`, which is
-    /// shown next to it anyway. Before it knows the model, the size is 0.
+    /// "used_percentage"}, "model": {"id", "display_name", "effort"},
+    /// "agent_state", "tool_confirmation_pending"}`. Its name ends in the
+    /// effort level, `Gemini 4 Neon (Medium)`, which is shown next to it
+    /// anyway. Before it knows the model, the size is 0.
     fn from_antigravity(v: &Value) -> Self {
         let window = &v["context_window"];
         let size = window["context_window_size"].as_u64().filter(|&s| s > 0);
@@ -577,12 +553,17 @@ impl LiveStatus {
                 _ => name,
             }
         });
+        let busy = v["agent_state"].as_str().map(|state| {
+            matches!(state, "working" | "tool_use")
+                && v["tool_confirmation_pending"] != Value::Bool(true)
+        });
         Self {
             size,
             used,
             model: text(&v["model"]["id"]),
             model_name: name,
             effort,
+            busy,
         }
     }
 
@@ -799,12 +780,7 @@ fn antigravity_settings_for(home: &Path, exe: &Path) -> (String, Option<String>)
     line["type"] = Value::String("command".into());
     line["command"] = Value::String(ours);
     line["enabled"] = Value::Bool(true);
-    let title = serde_json::json!({
-        "type": "command",
-        "command": title_command(exe),
-        "enabled": true,
-    });
-    let settings = serde_json::json!({ "statusLine": line, "title": title });
+    let settings = serde_json::json!({ "statusLine": line });
     (settings.to_string(), user_cmd)
 }
 
@@ -1005,6 +981,7 @@ mod tests {
                 model: Some("claude-sonnet-5-5".into()),
                 model_name: Some("Sonnet 5.5".into()),
                 effort: Some("low".into()),
+                busy: None,
             }
         );
 
@@ -1070,8 +1047,21 @@ mod tests {
                 model: Some("Gemini 4 Neon (Medium)".into()),
                 model_name: Some("Gemini 4 Neon".into()),
                 effort: Some("medium".into()),
+                busy: None,
             }
         );
+        // Working vs idle states from `agent_state` and `tool_confirmation_pending`.
+        v["agent_state"] = "working".into();
+        assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(true));
+        v["agent_state"] = "tool_use".into();
+        assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(true));
+        v["tool_confirmation_pending"] = true.into();
+        assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(false));
+        v["tool_confirmation_pending"] = false.into();
+        v["agent_state"] = "idle".into();
+        assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(false));
+        v["agent_state"] = "reviewing".into();
+        assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(false));
         // Before it knows the model.
         v["context_window"]["context_window_size"] = 0.into();
         v["model"] = serde_json::json!({ "id": "Gemini 4 Neon (Medium)", "display_name": "Gemini 4 Neon (Medium)" });
@@ -1174,43 +1164,7 @@ mod tests {
         let (line, theirs) = settings(&home);
         assert_eq!(line["stack_with_default"], true);
         assert_eq!(theirs, None);
-
-        // Title hook is also set so TurnTracker sees working/idle state.
-        let (text, _) = antigravity_settings_for(&home, exe);
-        let parsed: Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(
-            parsed["title"],
-            serde_json::json!({
-                "type": "command",
-                "command": "'/Applications/Agentz.app/Contents/MacOS/agentz' title",
-                "enabled": true,
-            })
-        );
         fs::remove_dir_all(home).unwrap();
-    }
-
-    #[test]
-    fn antigravity_title_reports_working_and_idle_states() {
-        assert_eq!(
-            antigravity_title(&serde_json::json!({ "agent_state": "working", "conversation_title": "Fix bug" })),
-            "◐ Fix bug"
-        );
-        assert_eq!(
-            antigravity_title(&serde_json::json!({ "agent_state": "tool_use" })),
-            "◐ Antigravity"
-        );
-        assert_eq!(
-            antigravity_title(&serde_json::json!({ "agent_state": "tool_use", "tool_confirmation_pending": true })),
-            "✳ Antigravity"
-        );
-        assert_eq!(
-            antigravity_title(&serde_json::json!({ "agent_state": "idle", "conversation_title": "Fix bug" })),
-            "✳ Fix bug"
-        );
-        assert_eq!(
-            antigravity_title(&serde_json::json!({ "agent_state": "reviewing" })),
-            "✳ Antigravity"
-        );
     }
 
     #[test]

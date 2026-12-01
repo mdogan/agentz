@@ -5,8 +5,8 @@
 //!   `TERM_PROGRAM=ghostty`.
 //! - Codex shows a spinner in the window title while it works, and sends a
 //!   notification (OSC 9 or 777) when it is done and not looked at.
-//! - Antigravity updates the window title via its `title` hook (`agentz
-//!   title`), using `◐` while working and `✳` otherwise.
+//! - Antigravity reports `agent_state` to its status line (`agentz
+//!   statusline`), which the app forwards here as `Progress`.
 //!
 //! A program that signals none of these is never busy.
 

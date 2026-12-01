@@ -1733,6 +1733,7 @@ mod tests {
             model: None,
             model_name: None,
             effort: None,
+            busy: None,
         };
         let sessions = vec![
             session("terminal", "claude-code-bridge"),

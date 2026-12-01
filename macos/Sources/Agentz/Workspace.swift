@@ -739,6 +739,9 @@ final class Workspace {
         if claudeNames != scan.claudeNames { claudeNames = scan.claudeNames; rowsChanged = true }
         let shellsChanged = linkShells(scan.shells)
         let newChanged = bindNewSessions(scan.newSessions)
+        if scan.sessions != nil || shellsChanged || newChanged {
+            syncAntigravityBusy()
+        }
         if let scanned = scan.sessions {
             notes.refreshMetadata(scanned)
             bookmarks.refreshMetadata(scanned)
@@ -755,6 +758,25 @@ final class Workspace {
         if rowsChanged || shellsChanged || newChanged { rebuildRows() }
         else { refreshStates() }
         keepOpenTabs()
+    }
+
+    /// Forwards Antigravity's status-line busy state to each running tab's
+    /// turn tracker, covering both Agentz-launched and manually started `agy`.
+    private func syncAntigravityBusy() {
+        let busyByID = Dictionary(
+            sessions.compactMap { s -> (String, Bool)? in
+                guard s.agent == .antigravity, let busy = s.busy else { return nil }
+                return (s.id, busy)
+            },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        for tab in tabs where tab.isRunning {
+            let agentKey = tab.linked ?? tab.key
+            guard agentKey.agent == .antigravity, let busy = busyByID[agentKey.id] else { continue }
+            if tab.turns.isBusy() != busy {
+                tab.turns.receive(.progress(busy))
+            }
+        }
     }
 
     /// The sessions that stopped at the rate limit this week, and when

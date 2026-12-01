@@ -78,6 +78,10 @@ pub struct Session {
     pub model_name: Option<String>,
     /// Its effort level, e.g. `high`, found the same way.
     pub effort: Option<String>,
+    /// Whether the agent is actively working, when reported via its status
+    /// line (Antigravity).
+    #[uniffi(default)]
+    pub busy: Option<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Record)]
@@ -279,6 +283,7 @@ impl Scanner {
                 session.model.clone_from(&status.model);
                 session.model_name.clone_from(&status.model_name);
                 session.effort.clone_from(&status.effort);
+                session.busy = status.busy;
             }
             session
         }));
@@ -379,6 +384,7 @@ impl Scanner {
             model: p.model.clone(),
             model_name: None,
             effort: p.effort.clone(),
+            busy: None,
         })
     }
 }
