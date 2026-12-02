@@ -4,7 +4,7 @@ import CodeEditSourceEditor
 import SwiftUI
 
 /// A scripted check of the real app with real Ghostty terminals, started by
-/// `make smoke`. It opens shells and a stand-in `codex`, types commands and
+/// `make smoke`. It opens shells and stand-ins for coding agents, types commands and
 /// checks what agentz sees, then writes PASS or FAIL lines to
 /// `AGENTZ_SMOKE_LOG` and quits. It neither restores nor saves tabs.
 @MainActor
@@ -23,6 +23,26 @@ final class SmokeTest {
 
     static var notesOnly: Bool {
         logPath != nil && ProcessInfo.processInfo.environment["AGENTZ_SMOKE_NOTES"] == "1"
+    }
+
+    private static var tempDirectory: String { "/private/tmp/codex-501/agentz-smoke-\(getpid())" }
+
+    static func prepareAntigravity() {
+        guard let logPath, !notesOnly, let exe = Bundle.main.executablePath else { return }
+        let dir = tempDirectory + "/antigravity"
+        let bin = tempDirectory + "/bin"
+        setenv("AGENTZ_SMOKE_AGY_DIR", dir, 1)
+        for folder in [bin, dir + "/conversations", dir + "/presence"] {
+            try? FileManager.default.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        }
+        let script = """
+        #!/bin/sh
+        export AGENTZ_SMOKE_LOG=\(shellQuote(logPath))
+        export AGENTZ_SMOKE_AGY_DIR=\(shellQuote(dir))
+        AGENTZ_SMOKE_EXE=\(shellQuote(exe))
+        \(fakeAntigravity)
+        """
+        FileManager.default.createFile(atPath: bin + "/agy", contents: Data(script.utf8), attributes: [.posixPermissions: 0o755])
     }
 
     init(workspace: Workspace, window: MainWindowController, quick: QuickTerminal, logPath: String) {
@@ -56,6 +76,34 @@ final class SmokeTest {
     exit 0
     """#
 
+    /// Holds the same kind of presence file as `agy` and sends status
+    /// payloads through the app's real status-line command.
+    private static let fakeAntigravity = #"""
+    set -eu
+    fixture=$AGENTZ_SMOKE_AGY_DIR
+    printf '%s\n' "$@" > "$fixture/launch-args"
+    id=smoke-agy-first
+    switch_to() {
+        id=$1
+        exec 3< "$fixture/presence/$id.lock"
+    }
+    report() {
+        printf '{"product":"antigravity","conversation_id":"%s","agent_state":"%s","tool_confirmation_pending":%s,"model":{"id":"smoke-model"},"context_window":{"context_window_size":1000,"used_percentage":20}}\n' "$id" "$1" "$2" |
+            "$AGENTZ_SMOKE_EXE" statusline 3<&-
+    }
+    switch_to "$id"
+    report idle false
+    while IFS= read -r line; do
+        case "$line" in
+            '/resume smoke-agy-second') switch_to smoke-agy-second; report idle false ;;
+            work|approve) report working false ;;
+            confirm) report tool_use true ;;
+            done) report idle false ;;
+            exit) exit 0 ;;
+        esac
+    done
+    """#
+
     func run() async {
         let ws = workspace
         let notify = ws.notify
@@ -75,6 +123,11 @@ final class SmokeTest {
         if Self.notesOnly {
             workspace.requestScan = nil
             await sessionNotes(in: tmp)
+            finish(nil)
+            return
+        }
+        if ProcessInfo.processInfo.environment["AGENTZ_SMOKE_AGY_ONLY"] == "1" {
+            await antigravity(in: tmp)
             finish(nil)
             return
         }
@@ -192,6 +245,8 @@ final class SmokeTest {
         check("closed shell's process ends", await wait(5) {
             placeholderPid.map { kill($0, 0) != 0 } ?? false
         }, "pid \(placeholderPid.map(String.init) ?? "nil")")
+
+        await antigravity(in: tmp)
 
         // Restoring starts saved tabs and hands back the ones it could not.
         let missing = tmp + "/missing"
@@ -2004,6 +2059,89 @@ final class SmokeTest {
             workspace.tick()
         }
         return condition()
+    }
+
+    private func antigravity(in tmp: String) async {
+        let ws = workspace
+        let dir = Self.tempDirectory + "/antigravity"
+        let first = SessionKey(.antigravity, "smoke-agy-first")
+        let second = SessionKey(.antigravity, "smoke-agy-second")
+        let files = FileManager.default
+        defer { try? files.removeItem(atPath: dir) }
+        for key in [first, second] {
+            files.createFile(atPath: dir + "/presence/" + key.id + ".lock", contents: Data())
+        }
+        let sqlite = Process()
+        sqlite.executableURL = URL(fileURLWithPath: "/usr/bin/sqlite3")
+        let cwd = URL(fileURLWithPath: tmp).absoluteString
+        sqlite.arguments = [dir + "/conversation_summaries.db", """
+            CREATE TABLE conversation_summaries (
+                conversation_id TEXT, title TEXT, preview TEXT, workspace_uris TEXT,
+                raw_summary BLOB, parent_conversation_id TEXT, nesting_depth INTEGER
+            );
+            INSERT INTO conversation_summaries VALUES
+                ('\(first.id)', 'First conversation', '', '["\(cwd)"]', NULL, '', 0),
+                ('\(second.id)', 'Second conversation', '', '["\(cwd)"]', NULL, '', 0);
+            """]
+        do {
+            try sqlite.run()
+            sqlite.waitUntilExit()
+        } catch {
+            check("Antigravity fixture database", false, error.localizedDescription)
+            return
+        }
+        guard sqlite.terminationStatus == 0 else {
+            check("Antigravity fixture database", false)
+            return
+        }
+        check("Antigravity discovers a summary-only database update", await wait(6) {
+            ws.sessions.contains { $0.key == first } && ws.sessions.contains { $0.key == second }
+        })
+
+        ws.newSession(.antigravity, cwd: tmp)
+        guard let tab = ws.currentTab, tab.key.agent == .antigravity, let terminal = tab.terminal else {
+            check("Antigravity launches in Ghostty", false)
+            return
+        }
+        defer { if ws.tabs.contains(where: { $0 === tab }) { ws.close(tab.key) } }
+        let linked = await wait(6) {
+            tab.key == first && ws.antigravityContext(for: first)?.used == 200
+        }
+        check("Antigravity links its first conversation and receives status", linked,
+              "key=\(tab.key.id), running=\(tab.isRunning), screen=\(terminal.screenText()?.suffix(400) ?? "")")
+        let arguments = try? String(contentsOfFile: dir + "/launch-args", encoding: .utf8)
+        check("Antigravity launch installs the status line", arguments?.contains("--settings\n") == true
+            && arguments?.contains("statusline") == true)
+        guard linked else { return }
+        terminal.run("/resume " + second.id)
+        check("Antigravity follows /resume in the same terminal", await wait(6) {
+            ws.currentTab === tab && tab.key == second && ws.antigravityContext(for: second)?.used == 200
+        })
+        ws.newSession(.shell, cwd: tmp)
+        let other = ws.currentTab
+        defer { if let other, other !== tab { ws.close(other.key) } }
+        tab.turns.userInput()
+        terminal.run("work")
+        check("Antigravity becomes busy via its status line", await wait(3) { tab.isBusy })
+        terminal.run("confirm")
+        check("Antigravity asks for approval while the tab is hidden", await wait(3) {
+            !tab.isBusy && ws.waitingMessages[second] == "Needs tool approval"
+        })
+        check("Antigravity has not reported completion at approval", !notices.contains {
+            $0.key == second && $0.message == nil
+        })
+        terminal.run("approve")
+        check("Antigravity resumes work after approval", await wait(3) { tab.isBusy })
+        terminal.run("done")
+        check("Antigravity posts one completion after approval", await wait(3) {
+            !tab.isBusy && self.notices.filter { $0.key == second && $0.message == nil }.count == 1
+        })
+        ws.open(second)
+        terminal.run("exit")
+        check("Antigravity exits and leaves a shell", await wait(5) {
+            !ws.tabs.contains { $0 === tab } && ws.currentTab?.placeholder == true
+        })
+        if let current = ws.currentTab, current.placeholder { ws.close(current.key) }
     }
 
     /// The field of the sheet that asks where to start, once it has the

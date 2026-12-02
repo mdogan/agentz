@@ -143,7 +143,7 @@ final class ModelSwitcher {
                 refreshAntigravityModels()
             }.value
             guard let self else { return }
-            if !fresh.isEmpty {
+            if let fresh {
                 antigravityChoices = fresh
                 refreshedAntigravityAt = Date()
             }
@@ -296,7 +296,7 @@ struct ModelPicker: View {
                 .popover(isPresented: $shown, arrowEdge: .bottom) {
                     ModelMenu(target: target, state: state, look: look)
                 }
-                if let context = target.session?.context {
+                if let context = workspace.antigravityContext(for: target.key) ?? target.session?.context {
                     ContextGauge(context: context, agent: target.agent, look: look)
                 }
             }
@@ -324,10 +324,11 @@ struct ModelPicker: View {
     /// its rollout or conversation only with its first prompt.
     private func state(_ target: ModelTarget) -> ModelState {
         var state = ModelState(model: target.session?.model, name: target.session?.modelName, effort: target.session?.effort)
+        if target.agent == .antigravity, let live = workspace.antigravityStatuses[target.key.id] {
+            state = ModelState(model: live.model, name: live.modelName, effort: live.effort)
+        }
         if state.model == nil {
             if target.agent == .claude, let live = claudeLiveModel(target.key.id) {
-                state = ModelState(model: live.model, name: live.modelName, effort: live.effort)
-            } else if target.agent == .antigravity, let live = antigravityLiveModel(target.key.id) {
                 state = ModelState(model: live.model, name: live.modelName, effort: live.effort)
             }
         }

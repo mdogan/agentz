@@ -14,7 +14,7 @@
 //! conversation a process has (see `procs.rs`). `agy` makes an empty
 //! conversation when it starts; it is left out until the user typed in it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -27,12 +27,35 @@ use crate::sessions::{Agent, Session};
 
 /// `~/.gemini/antigravity-cli`. `agy` has no setting that moves it.
 pub fn home() -> Option<PathBuf> {
-    Some(dirs::home_dir()?.join(".gemini").join("antigravity-cli"))
+    smoke_home().or_else(|| Some(dirs::home_dir()?.join(".gemini").join("antigravity-cli")))
+}
+
+pub fn smoke_home() -> Option<PathBuf> {
+    std::env::var_os("AGENTZ_SMOKE_LOG")?;
+    std::env::var_os("AGENTZ_SMOKE_AGY_DIR").map(PathBuf::from)
 }
 
 /// Where each conversation's steps are.
 pub fn conversations_dir() -> Option<PathBuf> {
     Some(home()?.join("conversations"))
+}
+
+pub fn summaries_path() -> Option<PathBuf> {
+    Some(home()?.join("conversation_summaries.db"))
+}
+
+pub fn is_archive_change(path: &Path) -> bool {
+    summaries_path().is_some_and(|db| path == db || path == wal(&db))
+        || conversations_dir().is_some_and(|dir| changed_conversation(path, &dir).is_some())
+}
+
+fn changed_conversation<'a>(path: &'a Path, dir: &Path) -> Option<&'a str> {
+    if path.parent()? != dir {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    name.strip_suffix(".db")
+        .or_else(|| name.strip_suffix(".db-wal"))
 }
 
 /// Where each running `agy` holds a presence lock for its conversation.
@@ -119,7 +142,13 @@ struct Turn {
 pub struct Reader {
     summaries_stamp: Option<Stamp>,
     summaries: Vec<Summary>,
-    turns: HashMap<String, (Stamp, Turn)>,
+    cache: HashMap<String, CachedSession>,
+}
+
+struct CachedSession {
+    summary: Summary,
+    turn: Option<(Stamp, Turn)>,
+    session: Option<Session>,
 }
 
 /// A conversation that last changed longer ago than this is not read for
@@ -130,60 +159,104 @@ impl Reader {
     /// All conversations the user typed in, from `agy`'s home.
     pub fn sessions(&mut self) -> Vec<Session> {
         match home() {
-            Some(home) => self.sessions_in(&home),
+            Some(home) => self.read(&home, None),
             None => Vec::new(),
         }
     }
 
+    pub fn changed(&mut self, paths: &[PathBuf]) -> Vec<Session> {
+        home().map_or_else(Vec::new, |home| self.read(&home, Some(paths)))
+    }
+
+    #[cfg(test)]
     fn sessions_in(&mut self, home: &Path) -> Vec<Session> {
+        self.read(home, None)
+    }
+
+    fn read(&mut self, home: &Path, paths: Option<&[PathBuf]>) -> Vec<Session> {
         let db = home.join("conversation_summaries.db");
         let now = stamp(&db);
+        let mut summaries_changed = false;
         if self.summaries_stamp != Some(now) {
             match summaries(&db) {
                 Ok(found) => {
                     self.summaries = found;
                     self.summaries_stamp = Some(now);
+                    summaries_changed = true;
                 }
                 // Busy or half-written: keep the last ones, try next time.
                 Err(_) if now[0].is_some() => {}
                 Err(_) => {
                     self.summaries.clear();
                     self.summaries_stamp = Some(now);
+                    summaries_changed = true;
                 }
             }
         }
+        if summaries_changed {
+            let ids: HashSet<_> = self.summaries.iter().map(|s| s.id.as_str()).collect();
+            self.cache.retain(|id, _| ids.contains(id.as_str()));
+        }
         let conversations = home.join("conversations");
-        let mut sessions = Vec::new();
+        let changed_ids = paths.map(|paths| {
+            paths
+                .iter()
+                .filter_map(|path| changed_conversation(path, &conversations))
+                .collect::<HashSet<_>>()
+        });
+        let mut sessions = Vec::with_capacity(self.summaries.len());
         for s in &self.summaries {
+            let cached = self
+                .cache
+                .entry(s.id.clone())
+                .or_insert_with(|| CachedSession {
+                    summary: s.clone(),
+                    turn: None,
+                    session: None,
+                });
+            if cached.summary == *s
+                && changed_ids
+                    .as_ref()
+                    .is_some_and(|ids| !ids.contains(s.id.as_str()))
+                && let Some(session) = &cached.session
+            {
+                sessions.push(session.clone());
+                continue;
+            }
+            cached.summary.clone_from(s);
             let steps = conversations.join(format!("{}.db", s.id));
             let stamp = stamp(&steps);
             let updated = changed(&stamp)
                 .or(s.updated)
                 .unwrap_or(SystemTime::UNIX_EPOCH);
-            let cached = self
-                .turns
-                .get(&s.id)
-                .map(|(read, turn)| (*read == stamp, turn.clone()));
-            let turn = match cached {
-                Some((true, turn)) => turn,
-                _ => {
+            let turn = match &cached.turn {
+                Some((read, turn)) if *read == stamp => turn.clone(),
+                previous => {
                     let recent = !SystemTime::now()
                         .duration_since(updated)
                         .is_ok_and(|age| age >= RECENT);
-                    let turn = if cached.is_some() || recent {
-                        last_turn(&steps).unwrap_or_default()
+                    let turn = if (previous.is_some() || recent) && stamp[0].is_some() {
+                        last_turn(&steps)
                     } else {
-                        Turn::default()
+                        Ok(Turn::default())
                     };
-                    self.turns.insert(s.id.clone(), (stamp, turn.clone()));
-                    turn
+                    match turn {
+                        Ok(turn) => {
+                            cached.turn = Some((stamp, turn.clone()));
+                            turn
+                        }
+                        Err(_) => previous
+                            .as_ref()
+                            .map(|(_, turn)| turn.clone())
+                            .unwrap_or_default(),
+                    }
                 }
             };
             let created = s
                 .created
                 .or_else(|| fs::metadata(&steps).ok()?.created().ok())
                 .unwrap_or(updated);
-            sessions.push(Session {
+            let session = Session {
                 agent: Agent::Antigravity,
                 id: s.id.clone(),
                 title: s.title.clone(),
@@ -203,10 +276,10 @@ impl Reader {
                 model_name: None,
                 effort: None,
                 busy: None,
-            });
+            };
+            cached.session = Some(session.clone());
+            sessions.push(session);
         }
-        self.turns
-            .retain(|id, _| self.summaries.iter().any(|s| &s.id == id));
         sessions
     }
 }
@@ -774,6 +847,43 @@ mod tests {
         );
         assert_eq!(file_path("file://relative"), None);
         assert_eq!(file_path("https://x/y"), None);
+    }
+
+    #[test]
+    fn incremental_scan_reads_only_changed_steps_and_refreshes_summary_metadata() {
+        let home = temp_home();
+        write_summaries(
+            &home,
+            &[
+                ("a", "First", "hi", r#"["file:///work"]"#, "", vec![]),
+                ("b", "Second", "hi", r#"["file:///work"]"#, "", vec![]),
+            ],
+        );
+        write_steps(&home, "a", &[user("hi", 1_796_115_460)]);
+        write_steps(&home, "b", &[user("hi", 1_796_115_460)]);
+        let mut reader = Reader::default();
+        assert_eq!(reader.sessions_in(&home).len(), 2);
+
+        let a = home.join("conversations/a.db");
+        let b = home.join("conversations/b.db");
+        for path in [&a, &b] {
+            fs::remove_file(path).unwrap();
+        }
+        let sessions = reader.read(&home, Some(&[wal(&a)]));
+        assert_eq!(sessions[0].turn_started, None);
+        assert_eq!(sessions[1].turn_started, Some(at(1_796_115_460)));
+
+        let summary = home.join("conversation_summaries.db");
+        let db = Connection::open(&summary).unwrap();
+        db.execute(
+            "UPDATE conversation_summaries SET title = 'Renamed' WHERE conversation_id = 'b'",
+            [],
+        )
+        .unwrap();
+        let sessions = reader.read(&home, Some(&[summary]));
+        assert_eq!(sessions[1].title, "Renamed");
+        assert_eq!(sessions[1].turn_started, None);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]

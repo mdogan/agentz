@@ -45,6 +45,7 @@ final class Tab {
     /// Last scanned foreground job: process group and command name.
     var foreground: Foreground?
     let turns = TurnTracker()
+    var antigravitySignal: TerminalSignal?
     /// What `turns` said on the last tick.
     var busy = false
     /// When it last became the tab the user works in, for the session
@@ -491,12 +492,18 @@ final class Workspace {
         tabs.filter { $0.key.agent == .shell && $0.isRunning }.compactMap { $0.terminal?.pid }
     }
 
-    /// Pids of the Codex and Antigravity processes we started whose session
-    /// id we don't know.
+    /// Pids of the Codex processes we started whose session id we don't know.
     var newAgentPids: [Int32] {
-        tabs.filter { $0.key.id.hasPrefix("new-") && ($0.key.agent == .codex || $0.key.agent == .antigravity) && $0.isRunning }
+        tabs.filter { $0.key.id.hasPrefix("new-") && $0.key.agent == .codex && $0.isRunning }
             .compactMap { $0.terminal?.pid }
     }
+
+    var antigravityPids: [Int32] {
+        tabs.filter { $0.key.agent == .antigravity && $0.isRunning }
+            .compactMap { $0.terminal?.pid }
+    }
+
+    private(set) var antigravityStatuses: [String: LiveStatus] = [:]
 
     func setStatus(_ message: String) {
         status = message
@@ -679,24 +686,7 @@ final class Workspace {
             r.terminal?.poll()
         }
         for r in tabs {
-            let looking = present && panes.keys.contains(r.key)
-            let update = r.turns.update(r.isRunning)
-            r.busy = update.busy
-            if let cwd = update.cwd, r.key.agent == .shell, cwd != r.cwd {
-                r.cwd = cwd
-                cwdChanged = true
-            }
-            if looking {
-                waiting[ObjectIdentifier(r)] = nil
-                onSeen?(r.key)
-                if let linked = r.linked { onSeen?(linked) }
-            }
-            guard let notice = update.notice, !looking else { continue }
-            // A plain shell only counts while an agent runs inside it.
-            guard let key = r.key.agent == .shell ? r.linked : r.key else { continue }
-            let title = sessions.first { $0.key == key }?.title ?? r.fallbackTitle
-            waiting[ObjectIdentifier(r)] = notice.message ?? "Finished"
-            notify?("\(key.agent.displayName) is waiting", title, notice.message, key)
+            if updateTurn(r, present: present) { cwdChanged = true }
         }
         let rowChanged = tabs.contains { r in
             (r.key.agent == .shell && r.linked == nil || r.key.agent == .git)
@@ -712,6 +702,27 @@ final class Workspace {
         if status != nil, Date().timeIntervalSince(statusAt) > 6 { status = nil }
         if Date().timeIntervalSince(now) >= 10 { now = Date() }
         onTick?()
+    }
+
+    private func updateTurn(_ tab: Tab, present: Bool) -> Bool {
+        let looking = present && panes.keys.contains(tab.key)
+        let update = tab.turns.update(tab.isRunning)
+        tab.busy = update.busy
+        if looking {
+            waiting[ObjectIdentifier(tab)] = nil
+            onSeen?(tab.key)
+            if let linked = tab.linked { onSeen?(linked) }
+        } else if let notice = update.notice,
+                  let key = tab.key.agent == .shell ? tab.linked : tab.key {
+            let title = sessions.first { $0.key == key }?.title ?? tab.fallbackTitle
+            waiting[ObjectIdentifier(tab)] = notice.message ?? "Finished"
+            notify?("\(key.agent.displayName) is waiting", title, notice.message, key)
+        }
+        if let cwd = update.cwd, tab.key.agent == .shell, cwd != tab.cwd {
+            tab.cwd = cwd
+            return true
+        }
+        return false
     }
 
     /// Results of a background scan of `dir`.
@@ -739,7 +750,7 @@ final class Workspace {
         if claudeNames != scan.claudeNames { claudeNames = scan.claudeNames; rowsChanged = true }
         let shellsChanged = linkShells(scan.shells)
         let newChanged = bindNewSessions(scan.newSessions)
-        if scan.sessions != nil || shellsChanged || newChanged {
+        if shellsChanged || newChanged {
             syncAntigravityBusy()
         }
         if let scanned = scan.sessions {
@@ -762,21 +773,47 @@ final class Workspace {
 
     /// Forwards Antigravity's status-line busy state to each running tab's
     /// turn tracker, covering both Agentz-launched and manually started `agy`.
-    private func syncAntigravityBusy() {
-        let busyByID = Dictionary(
-            sessions.compactMap { s -> (String, Bool)? in
-                guard s.agent == .antigravity, let busy = s.busy else { return nil }
-                return (s.id, busy)
-            },
-            uniquingKeysWith: { _, latest in latest }
-        )
+    func applyAntigravityStatuses(_ statuses: [String: LiveStatus], ids: Set<String>?) {
+        if let ids {
+            for id in ids where antigravityStatuses[id] != statuses[id] {
+                antigravityStatuses[id] = statuses[id]
+            }
+        } else if antigravityStatuses != statuses {
+            antigravityStatuses = statuses
+        }
+        let changes = syncAntigravityBusy(ids: ids)
+        if changes.cwd { rebuildRows() }
+        else if changes.status { refreshStates() }
+    }
+
+    @discardableResult
+    private func syncAntigravityBusy(ids: Set<String>? = nil) -> (status: Bool, cwd: Bool) {
+        var changed = false
+        var cwdChanged = false
+        let present = isUserPresent()
         for tab in tabs where tab.isRunning {
             let agentKey = tab.linked ?? tab.key
-            guard agentKey.agent == .antigravity, let busy = busyByID[agentKey.id] else { continue }
-            if tab.turns.isBusy() != busy {
-                tab.turns.receive(.progress(busy))
+            guard agentKey.agent == .antigravity, ids?.contains(agentKey.id) != false else { continue }
+            let status = antigravityStatuses[agentKey.id]
+            let signal: TerminalSignal? = status?.needsApproval == true
+                ? .needsApproval : status?.busy.map { .progress($0) }
+            guard signal != tab.antigravitySignal else { continue }
+            if tab.antigravitySignal == .needsApproval {
+                waiting[ObjectIdentifier(tab)] = nil
             }
+            tab.antigravitySignal = signal
+            if let signal { tab.turns.receive(signal) }
+            else { tab.turns.forgetReportedBusy() }
+            if updateTurn(tab, present: present) { cwdChanged = true }
+            changed = true
         }
+        return (changed, cwdChanged)
+    }
+
+    func antigravityContext(for key: SessionKey) -> ContextWindow? {
+        guard key.agent == .antigravity, let status = antigravityStatuses[key.id],
+              let used = status.used else { return nil }
+        return ContextWindow(used: used, size: status.size)
     }
 
     /// The sessions that stopped at the rate limit this week, and when
@@ -841,11 +878,12 @@ final class Workspace {
             } else if let old = r.linked, selection == old {
                 selection = r.key
             }
-            if r.linked != nil, linked == nil {
-                // The agent exited; what it said about being busy was about
-                // itself, not the shell.
+            if r.linked != nil, r.linked != linked {
                 r.turns.forgetReportedBusy()
+                r.antigravitySignal = nil
                 r.busy = false
+                waiting[ObjectIdentifier(r)] = nil
+                if selection == r.linked { selection = linked ?? r.key }
             }
             if r.linked != linked { changed = true }
             r.linked = linked
@@ -860,15 +898,23 @@ final class Workspace {
     /// takes that session's id.
     private func bindNewSessions(_ found: [Int32: String]) -> Bool {
         var changed = false
-        for r in tabs where (r.key.agent == .codex || r.key.agent == .antigravity) && r.key.id.hasPrefix("new-") {
+        for r in tabs where r.isRunning && (r.key.agent == .antigravity || (r.key.agent == .codex && r.key.id.hasPrefix("new-"))) {
             guard let id = r.terminal?.pid.flatMap({ found[$0] }) else { continue }
             let key = SessionKey(r.key.agent, id)
+            guard key != r.key else { continue }
             guard !tabs.contains(where: { $0 !== r && $0.shows(key) }) else { continue }
             let old = r.key
             changed = true
             r.key = key
-            notes.rebind(from: old, to: key)
-            bookmarks.rebind(from: old, to: key)
+            if old.id.hasPrefix("new-") {
+                notes.rebind(from: old, to: key)
+                bookmarks.rebind(from: old, to: key)
+            } else {
+                r.turns.forgetReportedBusy()
+                r.antigravitySignal = nil
+                r.busy = false
+                waiting[ObjectIdentifier(r)] = nil
+            }
             if let pane = panes.keys.firstIndex(of: old) { panes.keys[pane] = key }
             for i in hiddenSplits.indices {
                 if let pane = hiddenSplits[i].keys.firstIndex(of: old) { hiddenSplits[i].keys[pane] = key }
@@ -1978,6 +2024,7 @@ final class Workspace {
 @MainActor
 final class Scanner {
     private let queue = DispatchQueue(label: "agentz.scan", qos: .utility)
+    private let statusQueue = DispatchQueue(label: "agentz.antigravity-status", qos: .utility)
     private let scanner = SessionScanner()
     private weak var workspace: Workspace?
     private var watcher: FolderWatcher?
@@ -2002,17 +2049,19 @@ final class Scanner {
         }
         scanning = true
         let dir = workspace.projectDir
-        let pids = workspace.shellPids
-        let newPids = workspace.newAgentPids
-        let quickPid = workspace.quickShellPid()
+        let pids = ScanPids(shells: workspace.shellPids, newCodex: workspace.newAgentPids,
+                            antigravity: workspace.antigravityPids, quickShell: workspace.quickShellPid())
         let since = workspace.range.since(now: Date())
         let full = !workspace.allLoaded || Date().timeIntervalSince(lastFull) >= 60
         let changes = full ? nil : Array(changedPaths)
-        if full { lastFull = Date() }
+        if full {
+            lastFull = Date()
+            readAntigravityStatuses()
+        }
         changedPaths.removeAll()
         let scanner = self.scanner
         queue.async {
-            let scan = scanner.scan(dir, pids, newPids, quickPid, since, changes)
+            let scan = scanner.scan(dir, pids, since, changes)
             DispatchQueue.main.async {
                 self.scanning = false
                 self.workspace?.apply(scan, dir: dir)
@@ -2025,29 +2074,67 @@ final class Scanner {
         }
     }
 
+    private func readAntigravityStatuses(_ ids: Set<String>? = nil) {
+        statusQueue.async { [weak self] in
+            let statuses = antigravityStatuses(ids.map(Array.init))
+            DispatchQueue.main.async { [weak self] in
+                self?.workspace?.applyAntigravityStatuses(statuses, ids: ids)
+            }
+        }
+    }
+
     func start() {
         let roots = archiveWatchPaths().map { path in
             (logical: path, real: URL(fileURLWithPath: path).resolvingSymlinksInPath().path)
         }
-        let directories = Set(roots.map { $0.real.hasSuffix(".jsonl") ? ($0.real as NSString).deletingLastPathComponent : $0.real })
+        let statusDirectory = antigravityStatusPath().map {
+            URL(fileURLWithPath: $0).resolvingSymlinksInPath().path
+        }
+        // Watch the cache parent so the first hook write and a recreated
+        // status directory are both visible.
+        var directories = Set(roots.map { root in
+            root.real.hasSuffix(".jsonl") || root.real.hasSuffix(".db")
+                ? (root.real as NSString).deletingLastPathComponent : root.real
+        })
+        if let statusDirectory {
+            let parent = (statusDirectory as NSString).deletingLastPathComponent
+            try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
+            directories.insert(parent)
+        }
         watcher = FolderWatcher(Array(directories), ignoring: [], fileEvents: true) { [weak self] paths in
             guard let self else { return }
-            guard let paths else { lastFull = .distantPast; return }
-            var statusChanged = false
+            guard let paths else {
+                lastFull = .distantPast
+                readAntigravityStatuses()
+                return
+            }
+            var statusIDs = Set<String>()
+            var reloadStatuses = false
             for path in paths {
-                guard let root = roots.first(where: { pathStarts(path, with: $0.real) }) else { continue }
-                // Antigravity's conversations are SQLite files, `<id>.db`
-                // and its `-wal`.
+                if let statusDirectory, pathStarts(path, with: statusDirectory) {
+                    if path == statusDirectory {
+                        reloadStatuses = reloadStatuses || !isDirectory(statusDirectory)
+                    } else if (path as NSString).deletingLastPathComponent == statusDirectory {
+                        let id = (path as NSString).lastPathComponent
+                        if !id.contains(".") { statusIDs.insert(id) }
+                    }
+                    continue
+                }
+                guard let root = roots.first(where: {
+                    pathStarts(path, with: $0.real) || ($0.real.hasSuffix(".db") && path == $0.real + "-wal")
+                }) else { continue }
                 if path.hasSuffix(".jsonl") || root.logical.hasSuffix("/claude-context")
-                    || root.logical.hasSuffix("/antigravity-context")
-                    || root.logical.hasSuffix("/antigravity-cli/conversations") {
+                    || root.logical.hasSuffix("/conversation_summaries.db")
+                    || (root.logical.hasSuffix("/conversations") && (path.hasSuffix(".db") || path.hasSuffix(".db-wal"))) {
                     changedPaths.insert(root.logical + path.dropFirst(root.real.count))
-                    if root.logical.hasSuffix("/antigravity-context") { statusChanged = true }
+                } else if root.logical.hasSuffix("/conversations"), path != root.real || isDirectory(path) {
+                    continue
                 } else if isDirectory(path) || (path as NSString).pathExtension.isEmpty {
                     lastFull = .distantPast
                 }
             }
-            if statusChanged { scan() }
+            if reloadStatuses { readAntigravityStatuses() }
+            else if !statusIDs.isEmpty { readAntigravityStatuses(statusIDs) }
         }
         scan()
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in

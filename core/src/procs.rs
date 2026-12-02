@@ -137,7 +137,7 @@ pub fn shell_processes(
     )
 }
 
-/// The session each of these `codex` or `agy` processes has open, for the
+/// The session each of these new `codex` processes has open, for the
 /// ones where that is certain. Every `codex` on the machine takes part in
 /// the pairing, so one process can't take another one's thread.
 pub fn new_sessions(
@@ -148,19 +148,23 @@ pub fn new_sessions(
 ) -> HashMap<u32, String> {
     let mut out = HashMap::new();
     for &pid in pids {
-        let id = codex_session(pid)
-            .or_else(|| antigravity_session(pid, sessions))
-            .or_else(|| {
-                procs
-                    .codex_threads(sessions, codex_links)
-                    .get(&pid)
-                    .cloned()
-            });
+        let id = codex_session(pid).or_else(|| {
+            procs
+                .codex_threads(sessions, codex_links)
+                .get(&pid)
+                .cloned()
+        });
         if let Some(id) = id {
             out.insert(pid, id);
         }
     }
     out
+}
+
+pub fn antigravity_sessions(pids: &[u32], sessions: &[Session]) -> HashMap<u32, String> {
+    pids.iter()
+        .filter_map(|&pid| Some((pid, antigravity_session(pid, sessions)?)))
+        .collect()
 }
 
 fn shell_processes_from_table(

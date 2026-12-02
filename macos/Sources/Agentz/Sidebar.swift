@@ -403,6 +403,7 @@ struct SidebarView: View {
             actionWidth: showsActions || actionLayout == .reserved ? actionWidth : 0,
             hovered: hovered == row.key,
             now: workspace.now,
+            workspace: workspace,
             toggleContinue: running ? { workspace.setContinueAtReset(row.key, !workspace.continueAtReset.contains(row.key)) } : nil,
             note: workspace.notes.note(for: row.key),
             editNote: { actions.editNote(row.key) }
@@ -719,10 +720,15 @@ private struct RowView: View {
     let actionWidth: CGFloat
     let hovered: Bool
     let now: Date
+    let workspace: Workspace
     /// Turns `continues` on or off; nil when no agent of ours runs it.
     let toggleContinue: (() -> Void)?
     var note: SessionNote? = nil
     var editNote: () -> Void = {}
+
+    private var context: ContextWindow? {
+        workspace.antigravityContext(for: row.key) ?? row.context
+    }
 
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
@@ -843,7 +849,7 @@ private struct RowView: View {
                 Text(" · ").fixedSize()
                 PullRequestLink(pr: pr, look: look)
             }
-            if let context = row.context {
+            if let context {
                 Text(" · ").fixedSize()
                 ContextGauge(context: context, agent: row.key.agent, look: look)
             }
@@ -885,7 +891,7 @@ private struct RowView: View {
                     .fixedSize()
                     .help("Working since \(clockTime(started, now: now))")
             }
-            if let context = row.context {
+            if let context {
                 Text(" · ").fixedSize()
                 ContextGauge(context: context, agent: row.key.agent, look: look)
             }

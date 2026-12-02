@@ -491,7 +491,7 @@ const CONTEXT_WINDOW_AGE: Duration = Duration::from_secs(30 * 86_400);
 
 /// What the status line last said about a session, which its transcript
 /// does not say, or says only after the next answer.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
 pub struct LiveStatus {
     /// The context window's size in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -512,6 +512,12 @@ pub struct LiveStatus {
     /// status line reports `agent_state` and `tool_confirmation_pending`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub busy: Option<bool>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub needs_approval: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 fn text(v: &Value) -> Option<String> {
@@ -529,6 +535,7 @@ impl LiveStatus {
             model_name: text(&v["model"]["display_name"]),
             effort: text(&v["effort"]["level"]),
             busy: None,
+            needs_approval: false,
         }
     }
 
@@ -564,6 +571,7 @@ impl LiveStatus {
             model_name: name,
             effort,
             busy,
+            needs_approval: v["tool_confirmation_pending"] == true,
         }
     }
 
@@ -644,6 +652,12 @@ pub struct LiveStatuses {
 }
 
 impl LiveStatuses {
+    pub fn read_all(dir: Option<&Path>) -> HashMap<String, LiveStatus> {
+        let mut reader = Self::default();
+        reader.read(dir);
+        reader.statuses
+    }
+
     pub fn read(&mut self, dir: Option<&Path>) -> &HashMap<String, LiveStatus> {
         match dir {
             Some(dir) => self.read_dir(dir),
@@ -678,6 +692,9 @@ impl LiveStatuses {
 
 /// Where `agentz statusline` saves Antigravity's last `quota`.
 fn antigravity_file() -> Option<PathBuf> {
+    if let Some(dir) = antigravity::smoke_home() {
+        return Some(dir.join("antigravity-rate-limits.json"));
+    }
     Some(
         dirs::cache_dir()?
             .join("agentz")
@@ -688,6 +705,9 @@ fn antigravity_file() -> Option<PathBuf> {
 /// Where the status line saves what it knows of each Antigravity
 /// conversation, in a file named after it.
 pub(crate) fn antigravity_status_dir() -> Option<PathBuf> {
+    if let Some(dir) = antigravity::smoke_home() {
+        return Some(dir.join("antigravity-context"));
+    }
     Some(
         dirs::cache_dir()?
             .join("agentz")
@@ -982,6 +1002,7 @@ mod tests {
                 model_name: Some("Sonnet 5.5".into()),
                 effort: Some("low".into()),
                 busy: None,
+                needs_approval: false,
             }
         );
 
@@ -1048,6 +1069,7 @@ mod tests {
                 model_name: Some("Gemini 4 Neon".into()),
                 effort: Some("medium".into()),
                 busy: None,
+                needs_approval: false,
             }
         );
         // Working vs idle states from `agent_state` and `tool_confirmation_pending`.
@@ -1057,6 +1079,7 @@ mod tests {
         assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(true));
         v["tool_confirmation_pending"] = true.into();
         assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(false));
+        assert!(LiveStatus::from_antigravity(&v).needs_approval);
         v["tool_confirmation_pending"] = false.into();
         v["agent_state"] = "idle".into();
         assert_eq!(LiveStatus::from_antigravity(&v).busy, Some(false));
@@ -1244,7 +1267,8 @@ mod tests {
     fn install_overwrites_an_agentz_line_changed_after_install() {
         let dir = std::env::temp_dir().join(format!("agentz-statusline-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
-        let original = serde_json::json!({ "statusLine": { "type": "command", "command": "printf own" } });
+        let original =
+            serde_json::json!({ "statusLine": { "type": "command", "command": "printf own" } });
         fs::write(settings_path(&dir), original.to_string()).unwrap();
         let exe = Path::new("/tmp/agentz's bin");
         install_status_line(&dir, exe, Agent::Claude).unwrap();
@@ -1254,7 +1278,10 @@ mod tests {
         install_status_line(&dir, exe, Agent::Claude).unwrap();
         let installed = read_settings(&settings_path(&dir)).unwrap();
         assert_eq!(installed["statusLine"]["padding"], 3);
-        assert_eq!(saved_status_line_command(&dir).as_deref(), Some("printf own"));
+        assert_eq!(
+            saved_status_line_command(&dir).as_deref(),
+            Some("printf own")
+        );
         assert!(uninstall_status_line(&dir, Agent::Claude).unwrap());
         assert_eq!(read_settings(&settings_path(&dir)).unwrap(), original);
         fs::remove_dir_all(dir).unwrap();
@@ -1286,10 +1313,16 @@ mod tests {
         // Uninstall removes it too.
         fs::write(settings_path(&dir), old.to_string()).unwrap();
         assert!(!uninstall_status_line(&dir, Agent::Claude).unwrap());
-        assert!(read_settings(&settings_path(&dir)).unwrap().get("statusLine").is_none());
+        assert!(
+            read_settings(&settings_path(&dir))
+                .unwrap()
+                .get("statusLine")
+                .is_none()
+        );
 
         // But leaves someone else's line alone.
-        let theirs = serde_json::json!({ "statusLine": { "type": "command", "command": "printf own" } });
+        let theirs =
+            serde_json::json!({ "statusLine": { "type": "command", "command": "printf own" } });
         fs::write(settings_path(&dir), theirs.to_string()).unwrap();
         assert!(uninstall_status_line(&dir, Agent::Claude).is_err());
         assert_eq!(read_settings(&settings_path(&dir)).unwrap(), theirs);

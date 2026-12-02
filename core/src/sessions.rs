@@ -151,7 +151,6 @@ pub struct Scanner {
     codex_files: Vec<PathBuf>,
     thread_names: ThreadNames,
     claude_statuses: LiveStatuses,
-    antigravity_statuses: LiveStatuses,
     antigravity: antigravity::Reader,
     /// Antigravity's sessions from the last time its files were read.
     antigravity_sessions: Vec<Session>,
@@ -206,11 +205,8 @@ impl Scanner {
     pub fn changed(&mut self, paths: &[PathBuf]) -> Vec<Session> {
         let claude = claude_projects_dir();
         let codex = codex_home().map(|h| h.join("sessions"));
-        let antigravity = antigravity::conversations_dir();
-        if let Some(dir) = &antigravity
-            && paths.iter().any(|p| p.starts_with(dir))
-        {
-            self.antigravity_sessions = self.antigravity.sessions();
+        if paths.iter().any(|p| antigravity::is_archive_change(p)) {
+            self.antigravity_sessions = self.antigravity.changed(paths);
         }
         for path in paths {
             if path.extension().is_none_or(|ext| ext != "jsonl") {
@@ -270,23 +266,7 @@ impl Scanner {
                 sessions.push(session);
             }
         }
-        let statuses = self
-            .antigravity_statuses
-            .read(usage::antigravity_status_dir().as_deref());
-        sessions.extend(self.antigravity_sessions.iter().map(|session| {
-            let mut session = session.clone();
-            if let Some(status) = statuses.get(&session.id) {
-                session.context = status.used.map(|used| ContextWindow {
-                    used,
-                    size: status.size,
-                });
-                session.model.clone_from(&status.model);
-                session.model_name.clone_from(&status.model_name);
-                session.effort.clone_from(&status.effort);
-                session.busy = status.busy;
-            }
-            session
-        }));
+        sessions.extend_from_slice(&self.antigravity_sessions);
         files.sort_unstable();
         self.codex_files = files.into_iter().map(|(_, p)| p.clone()).collect();
         sessions.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.id.cmp(&b.id)));

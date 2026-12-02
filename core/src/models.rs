@@ -15,8 +15,12 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, Read};
+use std::os::fd::OwnedFd;
+use std::os::unix::{net::UnixStream, process::CommandExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -284,33 +288,75 @@ fn cached_antigravity_choices() -> Vec<ModelChoice> {
 }
 
 /// Runs `agy models`, updates the cache if it succeeded, and returns the
-/// available models. Falls back to the cached list if `agy` cannot be run.
-pub fn refresh_antigravity_choices() -> Vec<ModelChoice> {
-    let output = Command::new("agy")
-        .arg("models")
-        .output()
+/// available models. On failure the caller can keep showing the last list.
+pub fn refresh_antigravity_choices() -> Option<Vec<ModelChoice>> {
+    let timeout = Duration::from_secs(8);
+    let output = model_command(Command::new("agy").arg("models"), timeout)
         .or_else(|e| {
             if e.kind() == std::io::ErrorKind::NotFound
                 && let Some(bin) = antigravity::home().map(|h| h.join("bin").join("agy"))
             {
-                Command::new(bin).arg("models").output()
+                model_command(Command::new(bin).arg("models"), timeout)
             } else {
                 Err(e)
             }
-        });
-    if let Ok(out) = output
-        && out.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let parsed = parse_antigravity_models(&stdout);
-        if !parsed.is_empty() {
-            if let Some(path) = antigravity_models_cache() {
-                let _ = write_json_atomic(&path, &parsed);
-            }
-            return parsed;
-        }
+        })
+        .ok()?;
+    let parsed = parse_antigravity_models(std::str::from_utf8(&output).ok()?);
+    if parsed.is_empty() {
+        return None;
     }
-    cached_antigravity_choices()
+    if let Some(path) = antigravity_models_cache() {
+        let _ = write_json_atomic(&path, &parsed);
+    }
+    Some(parsed)
+}
+
+fn model_command(command: &mut Command, timeout: Duration) -> io::Result<Vec<u8>> {
+    let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer))
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    // Command retains its stdout handle. Release it so the reader sees EOF.
+    command.stdout(Stdio::null());
+    let deadline = Instant::now() + timeout;
+    let mut output = Vec::new();
+    let mut buffer = [0; 8192];
+    let error = loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(output),
+                Ok(Some(status)) => return Err(io::Error::other(status.to_string())),
+                Ok(None) => {}
+                Err(error) => break error,
+            },
+            Ok(n) => {
+                output.extend_from_slice(&buffer[..n]);
+                if output.len() > 1024 * 1024 {
+                    break io::Error::other("model list exceeded 1 MiB");
+                }
+                if Instant::now() < deadline {
+                    continue;
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            Err(error) => break error,
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break io::Error::new(io::ErrorKind::TimedOut, "agy models timed out");
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    };
+    // `agy models` can launch a language server that inherits stdout.
+    // SAFETY: the child was spawned as the leader of its own process group.
+    unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    let _ = child.wait();
+    Err(error)
 }
 
 /// Parses `agy models` output (`<slug>  <Label>`) into grouped choices.
@@ -472,6 +518,26 @@ fn restore_antigravity_defaults_in(home: &Path, saved: &str) -> anyhow::Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_discovery_drains_stdout_and_bounds_inherited_handles() {
+        let mut complete = Command::new("/bin/sh");
+        complete.args(["-c", "printf 'model\tModel Name\n'"]);
+        assert_eq!(
+            model_command(&mut complete, Duration::from_secs(3)).unwrap(),
+            b"model\tModel Name\n"
+        );
+
+        let mut hangs = Command::new("/bin/sh");
+        // The shell exits, but the child still holds stdout open.
+        hangs.args(["-c", "/bin/sleep 30 &"]);
+        assert_eq!(
+            model_command(&mut hangs, Duration::from_millis(150))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+    }
 
     fn temp_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("agentz-models-{}", uuid::Uuid::new_v4()));
@@ -638,7 +704,8 @@ claude-opus-5-5-high           Claude Opus 5.5 (High)\n";
     fn antigravity_defaults_come_back_and_the_rest_stays() {
         let dir = temp_dir();
         let path = dir.join("settings.json");
-        let before = "{\n  \"colorScheme\": \"dark\",\n  \"model\": \"Gemini 4 Neon (Medium)\"\n}\n";
+        let before =
+            "{\n  \"colorScheme\": \"dark\",\n  \"model\": \"Gemini 4 Neon (Medium)\"\n}\n";
         fs::write(&path, before).unwrap();
         let saved = antigravity_defaults_in(&dir).unwrap();
         assert!(!restore_antigravity_defaults_in(&dir, &saved).unwrap());

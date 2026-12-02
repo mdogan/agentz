@@ -139,6 +139,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 UserDefaults.standard.set(keys.map(\.description).sorted(), forKey: Self.continuesKey)
             }
         }
+        SmokeTest.prepareAntigravity()
         let scanner = Scanner(workspace)
         self.scanner = scanner
         if !SmokeTest.notesOnly { scanner.start() }

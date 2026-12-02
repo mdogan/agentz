@@ -19,6 +19,8 @@ pub enum TerminalSignal {
     Title(String),
     /// OSC 9;4: progress shown (true) or removed (false).
     Progress(bool),
+    /// Antigravity stopped to ask for tool approval.
+    NeedsApproval,
     /// OSC 9 or OSC 777: a desktop notification.
     Notify { title: String, body: String },
     /// OSC 7: the working directory, as a path or a `file://` URL.
@@ -49,6 +51,7 @@ pub struct Turns {
     reported_busy: Option<bool>,
     /// Once a program sent a progress report, we ignore its title.
     has_progress: bool,
+    needs_approval: bool,
     was_busy: bool,
     /// The user typed into the terminal at least once.
     typed: bool,
@@ -74,6 +77,8 @@ impl Turns {
     pub fn forget_reported_busy(&mut self) {
         self.reported_busy = None;
         self.has_progress = false;
+        self.needs_approval = false;
+        self.was_busy = false;
     }
 
     /// True if the program says it is working, with progress reports or a
@@ -87,11 +92,18 @@ impl Turns {
     pub fn update(&mut self, running: bool) -> TurnUpdate {
         let mut update = TurnUpdate::default();
         let mut agent_notice = None;
+        let was_awaiting_approval = self.needs_approval;
         for signal in std::mem::take(&mut self.pending) {
             match signal {
                 TerminalSignal::Progress(busy) => {
                     self.has_progress = true;
                     self.reported_busy = Some(busy);
+                    self.needs_approval = false;
+                }
+                TerminalSignal::NeedsApproval => {
+                    self.has_progress = true;
+                    self.reported_busy = Some(false);
+                    self.needs_approval = true;
                 }
                 TerminalSignal::Title(title) if !self.has_progress => {
                     if let Some(busy) = title_busy(&title, self.reported_busy.is_some()) {
@@ -114,8 +126,9 @@ impl Turns {
         let busy = running && self.is_busy();
         // Work that stopped because the agent in a shell exited
         // (`forget_reported_busy`) is not a finished turn.
-        let finished = self.was_busy && !busy && self.reported_busy.is_some();
-        self.was_busy = busy;
+        let active_turn = running && (busy || self.needs_approval);
+        let finished = self.was_busy && !active_turn && self.reported_busy.is_some();
+        self.was_busy = active_turn;
 
         // One notice per turn, and none before the user asked anything.
         if running && self.typed && !self.notified {
@@ -126,6 +139,11 @@ impl Turns {
                 update.notice = Some(Notice { message: None });
             }
             self.notified = update.notice.is_some();
+        }
+        if running && self.needs_approval && !was_awaiting_approval {
+            update.notice = Some(Notice {
+                message: Some("Needs tool approval".into()),
+            });
         }
         update.busy = self.is_busy();
         update
@@ -211,6 +229,23 @@ mod tests {
         t.user_input();
         t.receive(TerminalSignal::Progress(true));
         t.update(true);
+        t.receive(TerminalSignal::Progress(false));
+        assert_eq!(t.update(true).notice, notice(None));
+    }
+
+    #[test]
+    fn approval_has_its_own_notice_and_leaves_the_turn_open() {
+        let mut t = Turns::default();
+        t.user_input();
+        t.receive(TerminalSignal::Progress(true));
+        t.update(true);
+        t.receive(TerminalSignal::NeedsApproval);
+        let awaiting = t.update(true);
+        assert!(!awaiting.busy);
+        assert_eq!(awaiting.notice, notice(Some("Needs tool approval")));
+        assert_eq!(t.update(true).notice, None);
+        t.receive(TerminalSignal::Progress(true));
+        assert!(t.update(true).busy);
         t.receive(TerminalSignal::Progress(false));
         assert_eq!(t.update(true).notice, notice(None));
     }

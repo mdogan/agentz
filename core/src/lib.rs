@@ -194,7 +194,7 @@ pub struct Scan {
     /// Then scan again right away for the rest.
     pub complete: bool,
     pub shells: Vec<ShellProcess>,
-    /// The session each new Codex or Antigravity has open, by pid.
+    /// The session each new Codex or running Antigravity has open, by pid.
     pub new_sessions: HashMap<i32, String>,
     pub limits: Limits,
     /// The worktrees of the scanned folder's repo, main first. Empty
@@ -207,6 +207,14 @@ pub struct Scan {
     pub claude_names: HashMap<String, String>,
     /// Programs left running in the background, biggest first.
     pub leftovers: Vec<Leftover>,
+}
+
+#[derive(uniffi::Record)]
+pub struct ScanPids {
+    pub shells: Vec<i32>,
+    pub new_codex: Vec<i32>,
+    pub antigravity: Vec<i32>,
+    pub quick_shell: Option<i32>,
 }
 
 /// Reads transcripts, processes and rate limits. It keeps caches between
@@ -241,9 +249,14 @@ pub fn archive_watch_paths() -> Vec<PathBuf> {
         paths.push(dir.join("session_index.jsonl"));
     }
     paths.extend(antigravity::conversations_dir());
+    paths.extend(antigravity::summaries_path());
     paths.extend(usage::context_windows_dir());
-    paths.extend(usage::antigravity_status_dir());
     paths
+}
+
+#[uniffi::export]
+pub fn antigravity_status_path() -> Option<PathBuf> {
+    usage::antigravity_status_dir()
 }
 
 #[uniffi::export]
@@ -258,25 +271,33 @@ impl SessionScanner {
         let mut state = lock(&self.0);
         let project = project::Project::detect(&dir);
         let mut sessions = state.sessions.scan(None);
+        let statuses = antigravity_statuses(None);
         for session in &mut sessions {
             session.in_project = project.contains(&session.cwd);
+            if session.agent == Agent::Antigravity
+                && let Some(status) = statuses.get(&session.id)
+            {
+                session.context = status.used.map(|used| sessions::ContextWindow {
+                    used,
+                    size: status.size,
+                });
+                session.model.clone_from(&status.model);
+                session.model_name.clone_from(&status.model_name);
+                session.effort.clone_from(&status.effort);
+                session.busy = status.busy;
+            }
         }
         sessions
     }
 
     /// Everything the app shows. `dir` is the folder whose project the
-    /// window shows; `shell_pids` are our shells; `new_agent_pids` are
-    /// Codex and Antigravity sessions we started that don't know their id
-    /// yet;
-    /// `quick_shell` is the quick terminal's shell, if it runs. The list
+    /// window shows. The list
     /// shows sessions changed `since` then: the first scan reads only
     /// those, so they show sooner, and is not `complete`.
     pub fn scan(
         &self,
         dir: PathBuf,
-        shell_pids: Vec<i32>,
-        new_agent_pids: Vec<i32>,
-        quick_shell: Option<i32>,
+        process_ids: ScanPids,
         since: Option<SystemTime>,
         changed_paths: Option<Vec<PathBuf>>,
     ) -> Scan {
@@ -326,10 +347,15 @@ impl SessionScanner {
         } = &mut *s;
         let sessions = &returned.as_ref().unwrap().1;
         let procs = procs::Snapshot::default();
-        let shells = procs::shell_processes(&pids(&shell_pids), &procs, sessions, codex_links);
-        let new_sessions =
-            procs::new_sessions(&pids(&new_agent_pids), &procs, sessions, codex_links);
-        let quick = quick_shell.and_then(|p| u32::try_from(p).ok());
+        let shells =
+            procs::shell_processes(&pids(&process_ids.shells), &procs, sessions, codex_links);
+        let mut new_sessions =
+            procs::new_sessions(&pids(&process_ids.new_codex), &procs, sessions, codex_links);
+        new_sessions.extend(procs::antigravity_sessions(
+            &pids(&process_ids.antigravity),
+            sessions,
+        ));
+        let quick = process_ids.quick_shell.and_then(|p| u32::try_from(p).ok());
         let claude = procs::claude_processes(&procs, std::process::id(), quick, None);
         let leftovers = procs::leftovers(&procs, leftover_args);
         let limits = Limits {
@@ -475,11 +501,11 @@ pub fn model_choices(agent: Agent) -> Vec<ModelChoice> {
 /// Runs `agy models` to refresh Antigravity's cached models list and returns
 /// them.
 #[uniffi::export]
-pub fn refresh_antigravity_models() -> Vec<ModelChoice> {
+pub fn refresh_antigravity_models() -> Option<Vec<ModelChoice>> {
     models::refresh_antigravity_choices()
 }
 
-/// A Claude or Antigravity session's model and effort level as its status
+/// A Claude session's model and effort level as its status
 /// line last said, for a session with no transcript yet.
 #[derive(uniffi::Record)]
 pub struct LiveModel {
@@ -500,14 +526,14 @@ pub fn claude_live_model(id: String) -> Option<LiveModel> {
 }
 
 #[uniffi::export]
-pub fn antigravity_live_model(id: String) -> Option<LiveModel> {
-    let status = usage::antigravity_status(&id)?;
-    status.model.as_ref()?;
-    Some(LiveModel {
-        model: status.model,
-        model_name: status.model_name,
-        effort: status.effort,
-    })
+pub fn antigravity_statuses(ids: Option<Vec<String>>) -> HashMap<String, usage::LiveStatus> {
+    match ids {
+        Some(ids) => ids
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), usage::antigravity_status(&id)?)))
+            .collect(),
+        None => usage::LiveStatuses::read_all(usage::antigravity_status_dir().as_deref()),
+    }
 }
 
 /// Codex's default model and effort level, for a session whose rollout
