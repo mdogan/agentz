@@ -106,7 +106,7 @@ struct GeneralSettingsView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 SettingsSection("Projects") {
-                    SettingsRow("Projects root folder", detail: "Always shown below Home in New Shell and new agent pickers.") {
+                    SettingsRow("Projects root folder", detail: "Always shown below Home in New Shell and new agent pickers. Git repos inside it can be found by typing in the picker.") {
                         HStack(spacing: 6) {
                             Text(model.projectsRootDir.map(tilde) ?? "Not set")
                                 .font(.system(size: 12))
@@ -629,6 +629,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     let tabs = SettingsTabs()
     private let general: GeneralSettings
     private let recorder = KeyRecorder()
+    private var escMonitor: Any?
 
     init(bindings: KeyBindings, general: GeneralSettings) {
         self.general = general
@@ -646,6 +647,24 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.center()
         super.init(window: window)
         window.delegate = self
+        escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            let closed = MainActor.assumeIsolated { self?.closeOnEscape(event) ?? false }
+            return closed ? nil : event
+        }
+    }
+
+    deinit {
+        if let escMonitor { NSEvent.removeMonitor(escMonitor) }
+    }
+
+    /// ⎋ closes Settings, even from a text field, unless a shortcut is
+    /// waiting for keys: then it cancels that.
+    private func closeOnEscape(_ event: NSEvent) -> Bool {
+        guard let window, event.window === window, recorder.id == nil,
+              event.keyCode == UInt16(kVK_Escape),
+              event.modifierFlags.intersection(KeyCombo.usedModifiers).isEmpty else { return false }
+        window.performClose(nil)
+        return true
     }
 
     @available(*, unavailable)

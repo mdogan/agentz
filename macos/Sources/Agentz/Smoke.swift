@@ -1773,6 +1773,13 @@ final class SmokeTest {
         }())
         app.closeCurrent(nil)
         check("⌘W closes Settings, not a session", await wait(2) { !settings.isVisible } && workspace.tabs.count == tabs)
+
+        controller.show(.general)
+        _ = await wait(2) { settings.isKeyWindow }
+        controller.show(.shortcuts)
+        try? await Task.sleep(for: .milliseconds(200))
+        type("\u{1b}", 53, [])
+        check("⎋ closes Settings, not a session", await wait(2) { !settings.isVisible } && workspace.tabs.count == tabs)
     }
 
     private func commandPalette(_ app: AppDelegate) async {

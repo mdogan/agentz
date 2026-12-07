@@ -30,6 +30,9 @@ struct StartPlace: Identifiable {
     var always = false
     /// Stays above the scroll list, like Home and Projects Root.
     var pinned = false
+    /// Shown only when the filter matches it, like the repos found under
+    /// the projects root.
+    var searchOnly = false
     /// What the filter looks in, lowercased.
     let words: String
 
@@ -138,6 +141,52 @@ func normalizeDirectoryPath(_ raw: String?) -> String? {
     return URL(fileURLWithPath: expanded).standardizedFileURL.path
 }
 
+/// The git repos under `root`, at most `maxDepth` folders down, sorted by
+/// path. Does not look inside a repo, hidden folders, symlinks or
+/// `node_modules`. `root` itself is left out.
+func libraryRepos(under root: String, maxDepth: Int = 4) -> [String] {
+    let fm = FileManager.default
+    let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
+    var repos: [String] = []
+    var level = [URL(fileURLWithPath: root)]
+    for _ in 0 ..< maxDepth where !level.isEmpty {
+        var next: [URL] = []
+        for dir in level {
+            guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { continue }
+            for found in items {
+                guard let values = try? found.resourceValues(forKeys: Set(keys)),
+                      values.isDirectory == true, values.isSymbolicLink != true,
+                      found.lastPathComponent != "node_modules" else { continue }
+                // Under `root` as given: the listing may resolve /var to /private/var.
+                let item = dir.appendingPathComponent(found.lastPathComponent)
+                if fm.fileExists(atPath: item.appendingPathComponent(".git").path) {
+                    repos.append(item.path)
+                } else {
+                    next.append(item)
+                }
+            }
+        }
+        level = next
+    }
+    return repos.sorted()
+}
+
+/// Rows for `repos` that `places` does not have yet. They show only when
+/// the filter matches them.
+func libraryPlaces(_ repos: [String], besides places: [StartPlace]) -> [StartPlace] {
+    let listed = Set(places.compactMap { place -> String? in
+        guard case let .folder(dir, _) = place.choice else { return nil }
+        return realPath(dir) ?? dir
+    })
+    return repos
+        .filter { !listed.contains(realPath($0) ?? $0) }
+        .map { dir in
+            var place = folderPlace(dir, repo: dir)
+            place.searchOnly = true
+            return place
+        }
+}
+
 private func folderPlace(_ dir: String, repo: String) -> StartPlace {
     let parent = tilde((dir as NSString).deletingLastPathComponent)
     return StartPlace(
@@ -174,12 +223,16 @@ struct StartPicker: View {
     let places: [StartPlace]
     /// The row picked at first.
     let picked: String?
+    /// Where to look for more repos to search, off the main thread.
+    var projectsRoot: String?
     let close: () -> Void
     let choose: (StartChoice) -> Void
     @State private var query = ""
     @State private var selection: String?
     /// ↩ may reach both the field and the Start button.
     @State private var done = false
+    /// The repos found under `projectsRoot`, once the scan is done.
+    @State private var library: [StartPlace] = []
 
     private static let rowHeight: CGFloat = 24
 
@@ -187,9 +240,16 @@ struct StartPicker: View {
         query.lowercased().split(whereSeparator: \.isWhitespace)
     }
 
+    /// The places, with the library rows before Open Folder….
+    private var all: [StartPlace] {
+        guard !library.isEmpty else { return places }
+        let at = places.firstIndex { $0.id == StartPlace.openFolder.id } ?? places.endIndex
+        return Array(places[..<at]) + library + Array(places[at...])
+    }
+
     private var shown: [StartPlace] {
         let words = words
-        return words.isEmpty ? places : places.filter { $0.always || $0.matches(words) }
+        return words.isEmpty ? places.filter { !$0.searchOnly } : all.filter { $0.always || $0.matches(words) }
     }
 
     var body: some View {
@@ -211,17 +271,30 @@ struct StartPicker: View {
         .padding(20)
         .frame(width: 520)
         .onAppear { selection = picked ?? places.first?.id }
-        .onChange(of: query) {
-            let words = words
-            selection = words.isEmpty
-                ? picked ?? places.first?.id
-                : (shown.first { $0.matches(words) } ?? .openFolder).id
-        }
+        .task { await loadLibrary() }
+        .onChange(of: query) { pickFirstMatch() }
+    }
+
+    private func pickFirstMatch() {
+        let words = words
+        selection = words.isEmpty
+            ? picked ?? places.first?.id
+            : (shown.first { $0.matches(words) } ?? .openFolder).id
+    }
+
+    private func loadLibrary() async {
+        guard let root = projectsRoot else { return }
+        let repos = await Task.detached(priority: .userInitiated) { libraryRepos(under: root) }.value
+        library = libraryPlaces(repos, besides: places)
+        // A match may have come in for what is typed already.
+        if !words.isEmpty, selection == StartPlace.openFolder.id { pickFirstMatch() }
     }
 
     private var list: some View {
         // As high as all rows, up to a point, and the same while filtering.
-        let height = min(CGFloat(places.count) * Self.rowHeight + 17, 360)
+        // With a projects root to search, high enough to show some matches.
+        let rows = places.filter { !$0.searchOnly }.count
+        let height = min(CGFloat(projectsRoot == nil ? rows : max(rows, 12)) * Self.rowHeight + 17, 360)
         let pinned = shown.prefix { $0.pinned }
         let scrollable = shown.drop { $0.pinned }
         return VStack(alignment: .leading, spacing: 0) {

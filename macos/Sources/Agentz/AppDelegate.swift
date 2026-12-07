@@ -475,9 +475,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// place of the shown shell if it is idle.
     private func askWhereToStart(_ agent: Agent) {
         guard let workspace, let windowController else { return }
-        let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders, projectsRoot: projectsRootDir)
+        let root = projectsRootDir
+        let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders, projectsRoot: root)
         windowController.showSheet { close in
-            StartPicker(agent: agent, places: places, picked: picked, close: close) { [weak self] choice in
+            StartPicker(agent: agent, places: places, picked: picked, projectsRoot: root, close: close) { [weak self] choice in
                 close()
                 // Once the sheet is gone: what comes next may ask more.
                 DispatchQueue.main.async { self?.start(agent, at: choice) }

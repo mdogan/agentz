@@ -100,4 +100,51 @@ struct StartPickerTests {
         #expect(normalizeDirectoryPath("~") == NSHomeDirectory())
         #expect(normalizeDirectoryPath("  ~/Projects/  ") == NSHomeDirectory() + "/Projects")
     }
+
+    @Test func libraryReposFindsNestedReposButNotInsideThem() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let dirs = [
+            "a/.git",                // a repo
+            "a/sub/.git",            // inside a repo: not looked at
+            "org/b/.git",            // nested one level
+            "org/c",                 // not a repo
+            ".hidden/d/.git",        // hidden: skipped
+            "x/node_modules/e/.git", // node_modules: skipped
+            "1/2/3/4/5/.git",        // too deep
+        ]
+        for dir in dirs {
+            try fm.createDirectory(at: root.appendingPathComponent(dir), withIntermediateDirectories: true)
+        }
+        // A linked worktree has a .git file.
+        try fm.createDirectory(at: root.appendingPathComponent("wt"), withIntermediateDirectories: true)
+        try "gitdir: /nowhere".write(to: root.appendingPathComponent("wt/.git"), atomically: true, encoding: .utf8)
+
+        let repos = libraryRepos(under: root.path).map { String($0.dropFirst(root.path.count + 1)) }
+        #expect(repos == ["a", "org/b", "wt"])
+    }
+
+    @Test func libraryRowsShowOnlyWhenSearchedAndSkipListedFolders() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let listed = base.appendingPathComponent("listed")
+        let other = base.appendingPathComponent("other")
+        try fm.createDirectory(at: listed, withIntermediateDirectories: true)
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+
+        let (places, _) = startPlaces(here: listed.path, recents: [listed.path])
+        let rows = libraryPlaces([listed.path, other.path], besides: places)
+        #expect(rows.map(\.id) == [other.path])
+        #expect(rows[0].searchOnly)
+        #expect(!rows[0].always)
+        #expect(rows[0].matches(["oth"]))
+        if case let .folder(dir, repo) = rows[0].choice {
+            #expect(dir == other.path)
+            #expect(repo == other.path)
+        } else {
+            Issue.record("A library row starts a session in its folder")
+        }
+    }
 }
