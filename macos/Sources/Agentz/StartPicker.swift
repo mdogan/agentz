@@ -35,6 +35,8 @@ struct StartPlace: Identifiable {
     var searchOnly = false
     /// What the filter looks in, lowercased.
     let words: String
+    /// The recent repo or folder it is listed for, which ⌘⌫ removes.
+    var recent: RecentRepo?
 
     /// True if each of `query`'s lowercased words is in it.
     func matches(_ query: [Substring]) -> Bool {
@@ -94,7 +96,9 @@ func startPlaces(here: String, recents: [String], projectsRoot: String? = nil) -
     for repo in repos {
         guard !repo.worktrees.isEmpty else {
             if isPinned(repo.dir) { continue }
-            places.append(folderPlace(repo.dir, repo: repo.dir))
+            var place = folderPlace(repo.dir, repo: repo.dir)
+            place.recent = repo
+            places.append(place)
             if samePath(repo.dir, here) { picked = repo.dir }
             continue
         }
@@ -109,7 +113,8 @@ func startPlaces(here: String, recents: [String], projectsRoot: String? = nil) -
                 detail: wt.isMain ? repo.parent : path,
                 icon: wt.isMain ? "folder" : "arrow.triangle.branch",
                 indented: !wt.isMain,
-                words: "\(repo.name) \(wt.label) \(path)".lowercased()
+                words: "\(repo.name) \(wt.label) \(path)".lowercased(),
+                recent: repo
             ))
             if samePath(wt.path, here) { picked = wt.path }
         }
@@ -119,7 +124,8 @@ func startPlaces(here: String, recents: [String], projectsRoot: String? = nil) -
             title: "New Worktree…",
             icon: "plus",
             indented: true,
-            words: "\(repo.name) new worktree".lowercased()
+            words: "\(repo.name) new worktree".lowercased(),
+            recent: repo
         ))
     }
     if picked == nil, isDirectory(here) {
@@ -131,6 +137,15 @@ func startPlaces(here: String, recents: [String], projectsRoot: String? = nil) -
         id: "create", choice: .createFolder, title: "Create Folder…", icon: "folder.badge.plus", always: true, words: "create folder"
     ))
     return (places, picked)
+}
+
+/// `recents` without the folders `repo` stands for: the folder itself and,
+/// for a git repo, any folder in one of its worktrees. Those would bring
+/// the repo back.
+func removingRecents(of repo: RecentRepo, from recents: [String]) -> [String] {
+    recents.filter { dir in
+        !samePath(dir, repo.dir) && worktree(containing: dir, in: repo.worktrees) == nil
+    }
 }
 
 func normalizeDirectoryPath(_ raw: String?) -> String? {
@@ -225,6 +240,8 @@ struct StartPicker: View {
     let picked: String?
     /// Where to look for more repos to search, off the main thread.
     var projectsRoot: String?
+    /// Removes a recent repo or folder for good.
+    var forget: (RecentRepo) -> Void = { _ in }
     let close: () -> Void
     let choose: (StartChoice) -> Void
     @State private var query = ""
@@ -233,6 +250,9 @@ struct StartPicker: View {
     @State private var done = false
     /// The repos found under `projectsRoot`, once the scan is done.
     @State private var library: [StartPlace] = []
+    /// Roots of the recent repos removed while the picker shows.
+    @State private var forgotten: Set<String> = []
+    @State private var hovered: String?
 
     private static let rowHeight: CGFloat = 24
 
@@ -241,22 +261,34 @@ struct StartPicker: View {
     }
 
     /// The places, with the library rows before Open Folder….
+    /// The places, less the recents removed.
+    private var current: [StartPlace] {
+        forgotten.isEmpty ? places : places.filter { $0.recent.map { !forgotten.contains($0.root) } ?? true }
+    }
+
     private var all: [StartPlace] {
-        guard !library.isEmpty else { return places }
-        let at = places.firstIndex { $0.id == StartPlace.openFolder.id } ?? places.endIndex
-        return Array(places[..<at]) + library + Array(places[at...])
+        let current = current
+        guard !library.isEmpty else { return current }
+        let at = current.firstIndex { $0.id == StartPlace.openFolder.id } ?? current.endIndex
+        return Array(current[..<at]) + library + Array(current[at...])
     }
 
     private var shown: [StartPlace] {
         let words = words
-        return words.isEmpty ? places.filter { !$0.searchOnly } : all.filter { $0.always || $0.matches(words) }
+        return words.isEmpty ? current.filter { !$0.searchOnly } : all.filter { $0.always || $0.matches(words) }
+    }
+
+    /// The row picked at first, while it is still there.
+    private var firstPick: String? {
+        let current = current
+        return picked.flatMap { id in current.contains { $0.id == id } ? id : nil } ?? current.first?.id
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(agent == .shell ? "New Shell" : "New \(agent.displayName) Session").font(.headline)
             // The field keeps the keyboard while the sheet shows.
-            PickerField(text: $query, prompt: "Folder, repo or branch", move: move, submit: submit, cancel: cancel)
+            PickerField(text: $query, prompt: "Folder, repo or branch", move: move, submit: submit, cancel: cancel, remove: removeSelected)
                 .lookField(isFocused: true, systemImage: "magnifyingglass")
             list
             HStack {
@@ -270,7 +302,7 @@ struct StartPicker: View {
         }
         .padding(20)
         .frame(width: 520)
-        .onAppear { selection = picked ?? places.first?.id }
+        .onAppear { selection = firstPick }
         .task { await loadLibrary() }
         .onChange(of: query) { pickFirstMatch() }
     }
@@ -278,8 +310,30 @@ struct StartPicker: View {
     private func pickFirstMatch() {
         let words = words
         selection = words.isEmpty
-            ? picked ?? places.first?.id
+            ? firstPick
             : (shown.first { $0.matches(words) } ?? .openFolder).id
+    }
+
+    /// ⌘⌫: removes the selected row's recent repo or folder, with its
+    /// worktrees, and picks the row that takes its place. False when the
+    /// row is not a recent one.
+    private func removeSelected() -> Bool {
+        guard let place = shown.first(where: { $0.id == selection }), place.recent != nil else { return false }
+        remove(place)
+        return true
+    }
+
+    private func remove(_ place: StartPlace) {
+        guard let repo = place.recent else { return }
+        let before = shown
+        let at = before.firstIndex { $0.id == place.id } ?? 0
+        forgotten.insert(repo.root)
+        forget(repo)
+        let after = shown
+        let left = Set(after.map(\.id))
+        // The next row that is still there, else the one before.
+        let next = before[at...].first { left.contains($0.id) } ?? before[..<at].last { left.contains($0.id) }
+        selection = next?.id ?? firstPick
     }
 
     private func loadLibrary() async {
@@ -341,6 +395,17 @@ struct StartPicker: View {
                 .foregroundStyle(look.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            if let repo = place.recent, !place.indented, hovered == place.id {
+                Button { remove(place) } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(look.secondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Remove \(repo.name) from recent projects (⌘⌫)")
+            }
         }
         .foregroundStyle(look.text)
         .padding(.leading, place.indented ? 26 : 6)
@@ -348,6 +413,9 @@ struct StartPicker: View {
         .frame(height: Self.rowHeight)
         .background(selected ? look.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
         .contentShape(Rectangle())
+        .onHover { inside in
+            if inside { hovered = place.id } else if hovered == place.id { hovered = nil }
+        }
         .onTapGesture {
             selection = place.id
             submit()
@@ -383,6 +451,8 @@ struct PickerField: NSViewRepresentable {
     let move: (Int) -> Void
     let submit: () -> Void
     let cancel: () -> Void
+    /// ⌘⌫. False leaves it to the field.
+    var remove: () -> Bool = { false }
 
     func makeNSView(context: Context) -> NSTextField {
         let field = FirstField(string: text)
@@ -427,6 +497,8 @@ struct PickerField: NSViewRepresentable {
                 field.submit()
             case #selector(NSResponder.cancelOperation(_:)):
                 field.cancel()
+            case #selector(NSResponder.deleteToBeginningOfLine(_:)):
+                return field.remove()
             default:
                 return false
             }

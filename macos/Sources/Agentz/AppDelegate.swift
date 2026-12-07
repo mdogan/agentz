@@ -268,6 +268,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         UserDefaults.standard.set(addingRecent(dir, to: recentFolders, limit: recentFoldersLimit), forKey: Self.recentsKey)
     }
 
+    /// Takes `repo` out of the recent folders, with any folder in its worktrees.
+    private func forgetRecent(_ repo: RecentRepo) {
+        UserDefaults.standard.set(removingRecents(of: repo, from: recentFolders), forKey: Self.recentsKey)
+    }
+
     /// `--project <dir>` or a folder argument, for when the binary runs
     /// itself instead of handing the folder to the app, e.g. `agentz /repo`
     /// with stdin redirected, or outside the app bundle.
@@ -478,7 +483,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let root = projectsRootDir
         let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders, projectsRoot: root)
         windowController.showSheet { close in
-            StartPicker(agent: agent, places: places, picked: picked, projectsRoot: root, close: close) { [weak self] choice in
+            StartPicker(
+                agent: agent, places: places, picked: picked, projectsRoot: root,
+                forget: { [weak self] repo in self?.forgetRecent(repo) },
+                close: close
+            ) { [weak self] choice in
                 close()
                 // Once the sheet is gone: what comes next may ask more.
                 DispatchQueue.main.async { self?.start(agent, at: choice) }

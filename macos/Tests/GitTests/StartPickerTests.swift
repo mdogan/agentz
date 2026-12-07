@@ -1,4 +1,5 @@
 import Foundation
+import AgentzCore
 import Testing
 @testable import agentz
 
@@ -146,5 +147,45 @@ struct StartPickerTests {
         } else {
             Issue.record("A library row starts a session in its folder")
         }
+    }
+
+    @Test func removingARecentRepoDropsEveryFolderOfItsWorktrees() throws {
+        let fm = FileManager.default
+        let base = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+        let root = base.appendingPathComponent("repo")
+        let linked = base.appendingPathComponent("repo-linked")
+        let other = base.appendingPathComponent("other")
+        try fm.createDirectory(at: root.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: other, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: base) }
+        try git(["init", "-q", "-b", "main"], at: root)
+        try git(["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "one"], at: root)
+        try git(["worktree", "add", "-q", "-b", "side", linked.path], at: root)
+
+        let recents = [root.path, other.path, linked.path, root.appendingPathComponent("sub").path]
+        let (places, _) = startPlaces(here: other.path, recents: recents)
+        let repoRows = places.filter { $0.recent.map { realPath($0.root) } == realPath(root.path) }
+        // The main checkout, the linked worktree and New Worktree….
+        #expect(repoRows.count == 3)
+        let otherRow = try #require(places.first { $0.id == other.path })
+        #expect(otherRow.recent?.dir == other.path)
+        #expect(places.first { $0.id == NSHomeDirectory() }?.recent == nil)
+        #expect(places.first { $0.id == StartPlace.openFolder.id }?.recent == nil)
+
+        let repo = try #require(repoRows.first?.recent)
+        #expect(removingRecents(of: repo, from: recents) == [other.path])
+        #expect(removingRecents(of: otherRow.recent!, from: recents) == [root.path, linked.path, root.appendingPathComponent("sub").path])
+    }
+
+    private func git(_ args: [String], at dir: URL) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        process.arguments = args
+        process.currentDirectoryURL = dir
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationStatus == 0, "git \(args.joined(separator: " "))")
     }
 }
