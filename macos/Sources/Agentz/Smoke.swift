@@ -1867,6 +1867,13 @@ final class SmokeTest {
         check("switching notes removes a whitespace-only draft", await wait(3) { ws.notes.note(empty) == nil })
         app.closeCurrent(nil)
         check("closing All Notes keeps both agent tabs", ws.tabs.contains { $0 === tab } && ws.tabs.contains { $0 === claude })
+        app.showMailbox(nil)
+        check("Agent Mailbox opens separately", await wait(3) { NSApp.keyWindow?.title == "Agent Mailbox" })
+        check("Agent Mailbox close command is enabled", app.validateMenuItem(NSMenuItem(title: "Close", action: #selector(AppDelegate.closeCurrent(_:)), keyEquivalent: "w")))
+        try? await Task.sleep(for: .milliseconds(1500))
+        snapshot("mailbox", of: NSApp.keyWindow)
+        app.closeCurrent(nil)
+        check("closing Agent Mailbox keeps both agent tabs", await wait(3) { NSApp.keyWindow?.title != "Agent Mailbox" } && ws.tabs.contains { $0 === tab } && ws.tabs.contains { $0 === claude })
         ws.newSession(.shell, cwd: folder)
         guard let shell = ws.currentTab else { check("shell for linked notes", false); return }
         check("shell for linked notes starts", await wait(5) { shell.terminal?.pid != nil })

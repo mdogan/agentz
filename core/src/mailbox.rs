@@ -996,6 +996,26 @@ pub fn read_board(
     Ok(out)
 }
 
+/// Reads the newest `limit` messages of every kind (direct and board), newest
+/// first. For the app's mailbox viewer, which shows the whole database.
+pub fn list_messages(db_path: Option<&Path>, limit: u32) -> Result<Vec<MailboxMessage>> {
+    let conn = open_db(db_path)?;
+    let limit = i64::from(limit.clamp(1, 5000));
+    let mut stmt = conn.prepare(
+        "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
+                deliver, status, hop_count, created_at, delivered_at, read_at
+         FROM messages
+         ORDER BY id DESC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map([limit], message_from_row)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
 /// Queued wake messages targeting tabs owned by `app_pid`, oldest first.
 pub fn pending_wakes(db_path: Option<&Path>, app_pid: u32) -> Result<Vec<MailboxMessage>> {
     let resolved = db_path
@@ -1525,6 +1545,23 @@ mod tests {
         assert_eq!(latest_two[0].id, m2.id);
         assert_eq!(latest_two[1].id, m3.id);
         assert_ne!(m1.id, m2.id);
+    }
+
+    #[test]
+    fn list_messages_returns_newest_first_across_kinds() {
+        let db = temp_db();
+        let m1 = post_board(Some(&db), "repo:/repo/a", None, Some("user"), "first").unwrap();
+        let m2 = post_board(Some(&db), "repo:/repo/b", None, Some("user"), "second").unwrap();
+        let m3 = post_board(Some(&db), "repo:/repo/a", None, Some("user"), "third").unwrap();
+
+        let all = list_messages(Some(&db), 10).unwrap();
+        assert_eq!(
+            all.iter().map(|m| m.id).collect::<Vec<_>>(),
+            vec![m3.id, m2.id, m1.id]
+        );
+        let newest = list_messages(Some(&db), 1).unwrap();
+        assert_eq!(newest.len(), 1);
+        assert_eq!(newest[0].id, m3.id);
     }
 
     #[test]

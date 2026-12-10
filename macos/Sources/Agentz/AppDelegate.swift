@@ -17,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// The menus' shortcuts, as set in Settings.
     private(set) var keyBindings: KeyBindings?
     private var notesWindow: NotesWindowController?
+    private var mailboxWindow: MailboxWindowController?
     private var noteWindow: NoteWindowController?
     /// All Actions and Go to Session.
     private let palette = PaletteSheet()
@@ -355,7 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Settings or Help › Keyboard Shortcuts, when in front: ⌘W closes it.
     private var keyPanelWindow: NSWindow? {
-        [settingsWindow?.window, shortcutsWindow?.window].compactMap { $0 }.first { $0.isKeyWindow }
+        [settingsWindow?.window, shortcutsWindow?.window, mailboxWindow?.window].compactMap { $0 }.first { $0.isKeyWindow }
     }
 
     @objc func notificationSettings(_: Any?) {
@@ -456,6 +457,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func toggleMessagingPaused(_: Any?) {
         workspace?.toggleMessagingPaused()
+    }
+
+    /// The inter-agent mailbox: its peers and messages, in their own window.
+    @objc func showMailbox(_: Any?) {
+        if mailboxWindow == nil { mailboxWindow = MailboxWindowController() }
+        mailboxWindow?.show()
     }
 
     @objc func showAllNotes(_: Any?) {
@@ -1059,6 +1066,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         sessions.addItem(.separator())
         add(sessions, "Pause Agent Messaging", #selector(toggleMessagingPaused(_:)))
+        add(sessions, "Agent Mailbox", #selector(showMailbox(_:)))
 
         // For the git tab in the focused pane. GitFork's keys, where agentz
         // has no other use for them.

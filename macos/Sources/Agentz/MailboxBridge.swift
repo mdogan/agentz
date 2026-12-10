@@ -48,7 +48,9 @@ final class MailboxBridge {
 
     /// Avoid writing to the user's shared mailbox during smoke tests unless
     /// `AGENTZ_MAILBOX_DB` is explicitly overridden.
-    private var enabled: Bool {
+    private var enabled: Bool { Self.isEnabled }
+
+    static var isEnabled: Bool {
         if SmokeTest.logPath == nil { return true }
         let override = ProcessInfo.processInfo.environment[mailboxDbEnv()] ?? ""
         return !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

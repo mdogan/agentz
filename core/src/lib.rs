@@ -799,6 +799,12 @@ pub fn mailbox_read_board(channel: String, limit: u32) -> Result<Vec<MailboxMess
     Ok(mailbox::read_board(None, &channel, limit)?)
 }
 
+/// The newest `limit` messages in the mailbox, newest first.
+#[uniffi::export]
+pub fn mailbox_list_messages(limit: u32) -> Result<Vec<MailboxMessage>, CoreError> {
+    Ok(mailbox::list_messages(None, limit)?)
+}
+
 #[uniffi::export]
 pub fn mailbox_pending_wakes(app_pid: u32) -> Result<Vec<MailboxMessage>, CoreError> {
     Ok(mailbox::pending_wakes(None, app_pid)?)
