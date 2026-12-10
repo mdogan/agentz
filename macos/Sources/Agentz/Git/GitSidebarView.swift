@@ -206,16 +206,20 @@ private struct WorktreeSidebarRow: View {
         !worktree.isCurrent && !worktree.isPrunable && !worktree.isBare
     }
 
+    private var canDelete: Bool {
+        canSwitch && !worktree.isLocked && !store.isLoading
+    }
+
     var body: some View {
         SidebarRow(
             title: worktree.displayName,
             icon: "rectangle.stack",
             isSelected: false,
             isDimmed: worktree.isPrunable,
-            isProminent: worktree.isCurrent
+            isProminent: worktree.isCurrent,
+            requestDelete: canDelete ? { confirm(.delete) } : nil
         ) {
-            // A single click does nothing; a double click asks to switch, or
-            // to prune when the folder is gone.
+            // A single click focuses the row. A double click asks to switch or prune.
         } badge: {
             Text(badgeText)
                 .lineLimit(1)
@@ -251,11 +255,7 @@ private struct WorktreeSidebarRow: View {
                 } label: {
                     Label("Delete Worktree", systemImage: "trash")
                 }
-                .disabled(
-                    worktree.isBare
-                        || worktree.isLocked
-                        || store.isLoading
-                )
+                .disabled(!canDelete)
             }
         }
         .confirmationDialog(
@@ -690,6 +690,14 @@ private struct ReferenceSidebarRow: View {
     let icon: String
     var indent: CGFloat = 0
 
+    private var hasDeleteAction: Bool {
+        reference.kind != .remoteBranch || remoteBranchTarget != nil
+    }
+
+    private var canDelete: Bool {
+        hasDeleteAction && !reference.isCurrent && !store.isLoading
+    }
+
     var body: some View {
         SidebarRow(
             title: title,
@@ -698,7 +706,8 @@ private struct ReferenceSidebarRow: View {
                 || reference.isCurrent && store.showsCurrentBranch,
             isProminent: reference.isCurrent,
             indent: indent,
-            dragPayload: reference.kind == .localBranch ? reference.name : nil
+            dragPayload: reference.kind == .localBranch ? reference.name : nil,
+            requestDelete: reference.kind != .tag && canDelete ? { isConfirmingDelete = true } : nil
         ) {
             store.selectReference(reference)
         } badge: {
@@ -765,14 +774,14 @@ private struct ReferenceSidebarRow: View {
 
             BranchActionItems(reference: reference)
 
-            if reference.kind != .remoteBranch || remoteBranchTarget != nil {
+            if hasDeleteAction {
                 Divider()
                 Button(role: .destructive) {
                     isConfirmingDelete = true
                 } label: {
                     Label(deleteActionTitle, systemImage: "trash")
                 }
-                .disabled(reference.isCurrent || store.isLoading)
+                .disabled(!canDelete)
             }
         }
         .confirmationDialog(
@@ -943,6 +952,7 @@ private struct EmptySidebarRow: View {
 }
 
 private struct SidebarRow<Badge: View>: View {
+    @FocusState private var isFocused: Bool
     let title: String
     let icon: String
     let isSelected: Bool
@@ -955,6 +965,7 @@ private struct SidebarRow<Badge: View>: View {
     /// Makes the row draggable, carrying this string, such as a local branch
     /// name dropped on a `BranchDropTarget`.
     let dragPayload: String?
+    let requestDelete: (() -> Void)?
     let action: () -> Void
     @ViewBuilder let badge: () -> Badge
 
@@ -966,6 +977,7 @@ private struct SidebarRow<Badge: View>: View {
         isProminent: Bool = false,
         indent: CGFloat = 0,
         dragPayload: String? = nil,
+        requestDelete: (() -> Void)? = nil,
         action: @escaping () -> Void,
         @ViewBuilder badge: @escaping () -> Badge
     ) {
@@ -976,12 +988,23 @@ private struct SidebarRow<Badge: View>: View {
         self.isProminent = isProminent
         self.indent = indent
         self.dragPayload = dragPayload
+        self.requestDelete = requestDelete
         self.action = action
         self.badge = badge
     }
 
     var body: some View {
         clickableRow
+            .focusable()
+            .focused($isFocused)
+            // macOS can also send backward Delete as the ASCII DEL character.
+            .onKeyPress(keys: [.delete, .deleteForward, "\u{7F}"], phases: .down) { press in
+                guard let requestDelete,
+                      press.modifiers.intersection([.command, .control, .option, .shift]).isEmpty
+                else { return .ignored }
+                requestDelete()
+                return .handled
+            }
             .opacity(isDimmed ? 0.5 : 1)
             .help("Show \(title)")
     }
@@ -994,7 +1017,7 @@ private struct SidebarRow<Badge: View>: View {
     private var clickableRow: some View {
         if let dragPayload {
             GitForkHoverButtonBody(label: label, isPressed: false, variant: variant)
-                .onTapGesture(perform: action)
+                .onTapGesture(perform: select)
                 .draggable(dragPayload) {
                     Label(dragPayload, systemImage: icon)
                         .padding(.horizontal, 8)
@@ -1003,17 +1026,22 @@ private struct SidebarRow<Badge: View>: View {
                 }
                 .accessibilityElement(children: .combine)
                 .accessibilityAddTraits(.isButton)
-                .accessibilityAction { action() }
+                .accessibilityAction { select() }
         } else {
-            Button(action: action) {
+            Button(action: select) {
                 label
             }
             .buttonStyle(GitForkHoverButtonStyle(variant))
         }
     }
 
+    private func select() {
+        isFocused = true
+        action()
+    }
+
     private var variant: GitForkHoverButtonVariant {
-        .compactRow(isSelected: isSelected)
+        .compactRow(isSelected: isSelected || (isFocused && requestDelete != nil))
     }
 
     private var label: some View {
