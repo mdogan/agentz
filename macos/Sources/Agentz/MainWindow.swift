@@ -915,11 +915,12 @@ final class PaneViewController: NSViewController {
         layoutPanes()
     }
 
-    /// The dividers and the fades follow the theme and the Ghostty config.
+    /// The dividers and the fades follow the theme and the terminal config.
     private func restyle() {
         withObservationTracking { [weak self] in
             guard let self else { return }
             let colors = look.colors
+            _ = look.configVersion
             let splitLook = GhosttyApp.splitLook
             dividerColor = NSColor(splitLook.divider ?? colors.background.mixed(with: colors.foreground, 0.15))
             dividerThickColor = NSColor(splitLook.divider ?? colors.background.mixed(with: colors.foreground, 0.35))

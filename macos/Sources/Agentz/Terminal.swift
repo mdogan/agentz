@@ -64,7 +64,7 @@ final class Terminal: NSObject {
         all.allObjects.lazy.compactMap(\.view.fontSize).first
     }
 
-    /// Puts every terminal at `points`, or at the Ghostty config's size
+    /// Puts every terminal at `points`, or at the config's size
     /// when nil.
     static func setFontSize(_ points: Float?) {
         let action = points.map { "set_font_size:" + String(format: "%g", $0) } ?? "reset_font_size"
@@ -505,24 +505,43 @@ final class SurfaceView: TerminalView {
     }
 }
 
-/// The one Ghostty app all terminals share, and its config. A theme picked
-/// in the Theme menu replaces the config's colors, across launches, until
-/// "Follow Ghostty" is picked again.
+/// The one Ghostty app all terminals share, and its config: Agentz's own
+/// terminal config file, in Ghostty's format, plus the theme, font and font
+/// size picked in Settings, which win over the file. On first launch the
+/// file is copied from Ghostty's config, if there is one; after that,
+/// Ghostty's config is not read.
 @MainActor
 enum GhosttyApp {
-    /// The `UserDefaults` key of the picked theme's name; absent to follow
-    /// the Ghostty config.
+    /// The `UserDefaults` key of the picked theme's name.
     static let selectedThemeKey = "selectedGhosttyTheme"
-    /// Why the user's Ghostty config could not be used, if it could not.
+    /// Why the config file could not be used, if it could not.
     private(set) static var configIssue: String?
     /// The config the terminals use, for reading their colors.
     private static var configText = ""
-    /// True when the wrapper's own theme gives the colors.
+    /// True when the wrapper's own theme gives the colors: only when the
+    /// picked theme is gone or the config could not be used.
     private static var usesDefaultTheme = true
-    /// The user's Ghostty config, read once at launch.
+    /// The config file as the terminals take it.
     private static var userText: String?
-    /// The user's Ghostty config file as it is, with its global keybinds.
+    /// The config file as it is, with its global keybinds.
     private static var userFile = ""
+
+    /// Where Agentz keeps its terminal config and themes.
+    static let supportDirectory = NSHomeDirectory() + "/Library/Application Support/Agentz"
+    /// Themes of the user's own, found by name before the others.
+    static let ownThemesDirectory = supportDirectory + "/themes"
+    /// Ghostty's themes as of the last sync, found after the user's own.
+    static let syncedThemesDirectory = supportDirectory + "/ghostty-themes"
+
+    /// The terminal config file. `AGENTZ_GHOSTTY_CONFIG` names another file,
+    /// which is then never written; empty means none.
+    static var configPath: String {
+        ProcessInfo.processInfo.environment["AGENTZ_GHOSTTY_CONFIG"] ?? supportDirectory + "/terminal.conf"
+    }
+
+    private static var usesOwnConfigFile: Bool {
+        ProcessInfo.processInfo.environment["AGENTZ_GHOSTTY_CONFIG"] == nil
+    }
 
     /// What to do when a command in a shell ends, from the config the
     /// terminals use.
@@ -536,7 +555,7 @@ enum GhosttyApp {
     }
 
     /// Where the quick terminal shows and the key that toggles it, from
-    /// the user's config.
+    /// the config file.
     static var quickTerminal: QuickTerminalSettings {
         _ = controller
         return QuickTerminalSettings(config: userFile)
@@ -552,123 +571,148 @@ enum GhosttyApp {
         return TerminalColors.from(config: text, dark: dark) { try? String(contentsOfFile: $0, encoding: .utf8) }
     }
 
-    /// Where themes are found by name: Ghostty's own places, and without
-    /// Ghostty.app, the themes that come with the library, written out
-    /// once per launch.
+    /// Where themes are found by name: the user's own, then Ghostty's as
+    /// last synced, then the ones that come with the terminal library,
+    /// written out once per launch.
     static let themeDirectories: [String] = {
-        var dirs = GhosttyThemes.directories()
-        guard !dirs.contains(where: { $0.hasSuffix("/Ghostty.app/Contents/Resources/ghostty/themes") && isDirectory($0) })
-        else { return dirs }
         let bundled = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent(Bundle.main.bundleIdentifier ?? "agentz")
             .appendingPathComponent("ghostty-themes")
         // Written fresh, so themes dropped from the library go away too.
         try? FileManager.default.removeItem(at: bundled)
         guard (try? FileManager.default.createDirectory(at: bundled, withIntermediateDirectories: true)) != nil
-        else { return dirs }
+        else { return [ownThemesDirectory, syncedThemesDirectory] }
         for theme in GhosttyThemeCatalog.allThemes where !theme.name.contains("/") {
             let text = theme.toTerminalConfiguration().rendered
             try? text.write(to: bundled.appendingPathComponent(theme.name), atomically: false, encoding: .utf8)
         }
-        dirs.append(bundled.path)
-        return dirs
+        return [ownThemesDirectory, syncedThemesDirectory, bundled.path]
     }()
+
+    /// Where Ghostty keeps its themes: the user's own folders, then
+    /// Ghostty.app's, the installed one first.
+    static var ghosttyThemeDirectories: [String] {
+        let installed = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.mitchellh.ghostty")
+            .map { $0.path + "/Contents/Resources/ghostty/themes" }
+        var dirs = GhosttyThemes.directories()
+        if let installed, !dirs.contains(installed) { dirs.insert(installed, at: GhosttyThemes.ownDirectories().count) }
+        return dirs.filter(isDirectory)
+    }
+
+    /// The number of themes from the last sync with Ghostty.
+    static var syncedThemeCount: Int {
+        ((try? FileManager.default.contentsOfDirectory(atPath: syncedThemesDirectory)) ?? []).filter { !$0.hasPrefix(".") }.count
+    }
+
+    /// Copies Ghostty's themes, Ghostty.app's and the user's own, in place
+    /// of the ones synced before. Returns how many there are, or nil when
+    /// Ghostty has none here and nothing changed.
+    @discardableResult
+    static func syncGhosttyThemes() -> Int? {
+        let fm = FileManager.default
+        let dirs = ghosttyThemeDirectories
+        guard !dirs.isEmpty else { return nil }
+        let temporary = supportDirectory + "/.ghostty-themes-\(UUID().uuidString)"
+        guard (try? fm.createDirectory(atPath: temporary, withIntermediateDirectories: true)) != nil else { return nil }
+        // The first folder has a name wins, as when Ghostty looks it up.
+        for dir in dirs {
+            for name in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] where !name.hasPrefix(".") {
+                let target = temporary + "/" + name
+                guard !fm.fileExists(atPath: target), !isDirectory(dir + "/" + name) else { continue }
+                try? fm.copyItem(atPath: dir + "/" + name, toPath: target)
+            }
+        }
+        try? fm.removeItem(atPath: syncedThemesDirectory)
+        guard (try? fm.moveItem(atPath: temporary, toPath: syncedThemesDirectory)) != nil else {
+            try? fm.removeItem(atPath: temporary)
+            return nil
+        }
+        return syncedThemeCount
+    }
 
     /// The name of the picked theme, even if it is no longer on disk.
     static var pickedTheme: String? {
         UserDefaults.standard.string(forKey: selectedThemeKey)
     }
 
-    /// The user's config with theme `name`, if any, in place of its colors.
-    /// Nil without either. A theme that is no longer on disk is left out,
-    /// so the config's colors show.
+    /// The config file with theme `name` in place of its colors. Nil
+    /// without either. A theme that is no longer on disk is left out, so
+    /// the wrapper's default colors show.
     private static func themedUserText(_ name: String?) -> String? {
         guard let path = name.flatMap({ GhosttyThemes.path(of: $0, in: themeDirectories) }) else { return userText }
         return GhosttyThemes.config(userText ?? "", using: path)
     }
 
-    /// The `UserDefaults` key of the terminals' font size in points;
-    /// absent for the Ghostty config's size.
+    /// The `UserDefaults` key of the terminals' font size in points.
     private static let fontSizeKey = "terminalFontSize"
+    /// Ghostty's own on macOS.
+    static let defaultFontSize: Float = 13
 
-    /// The font size every terminal uses, across launches. Nil for the
-    /// Ghostty config's size.
-    static var fontSize: Float? {
+    /// The font size every terminal uses, across launches.
+    static var fontSize: Float {
         let points = UserDefaults.standard.float(forKey: fontSizeKey)
-        return points > 0 ? points : nil
+        return points > 0 ? points : defaultFontSize
     }
 
     /// Makes every terminal's font `step` points bigger, or smaller when
     /// negative, within Ghostty's bounds (1 to 255).
     static func changeFontSize(by step: Float) {
-        guard let current = fontSize ?? Terminal.fontSize else { return }
-        let points = min(max(current + step, 1), 255)
+        setFontSize(fontSize + step)
+    }
+
+    /// Puts every terminal at `points`, within Ghostty's bounds.
+    static func setFontSize(_ points: Float) {
+        let points = min(max(points, 1), 255)
         UserDefaults.standard.set(points, forKey: fontSizeKey)
         Terminal.setFontSize(points)
     }
 
-    /// Puts every terminal back at the Ghostty config's font size.
+    /// Puts every terminal back at the default font size.
     static func resetFontSize() {
-        UserDefaults.standard.removeObject(forKey: fontSizeKey)
-        Terminal.setFontSize(nil)
+        setFontSize(defaultFontSize)
     }
 
-    /// The `UserDefaults` key of the terminals' font family; absent for the
-    /// Ghostty config's.
+    /// The `UserDefaults` key of the terminals' font family.
     private static let fontFamilyKey = "terminalFontFamily"
+    /// Ghostty's own, built into the terminal library.
+    static let defaultFontFamily = "JetBrains Mono"
 
-    /// The font family every terminal uses, across launches. Nil for the
-    /// Ghostty config's.
-    static var fontFamily: String? {
-        UserDefaults.standard.string(forKey: fontFamilyKey)
+    /// The font family every terminal uses, across launches.
+    static var fontFamily: String {
+        UserDefaults.standard.string(forKey: fontFamilyKey) ?? defaultFontFamily
     }
 
-    /// Uses `family` in every terminal from now on, or the Ghostty config's
-    /// when nil.
-    static func setFontFamily(_ family: String?) {
+    /// Uses `family` in every terminal from now on.
+    static func setFontFamily(_ family: String) {
         UserDefaults.standard.set(family, forKey: fontFamilyKey)
         showTheme(pickedTheme)
     }
 
-    /// The font family the Ghostty config sets, if any: its first
-    /// `font-family` line after the last reset.
-    static var configFontFamily: String? {
-        _ = controller
-        var family: String?
-        for line in (userText ?? "").split(separator: "\n") {
-            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
-            guard parts.count == 2, parts[0] == "font-family" else { continue }
-            let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
-            if value.isEmpty { family = nil } else if family == nil { family = value }
-        }
-        return family
-    }
-
-    /// The fixed-pitch font families on this Mac, for picking the
-    /// terminals' font.
+    /// The fixed-pitch font families on this Mac, and the one built into
+    /// the terminal library, for picking the terminals' font.
     static let monospacedFamilies: [String] = {
         let manager = NSFontManager.shared
-        return manager.availableFontFamilies.filter { family in
+        var families = manager.availableFontFamilies.filter { family in
             guard family.first != ".", let member = manager.availableMembers(ofFontFamily: family)?.first,
                   let name = member.first as? String else { return false }
             return NSFont(name: name, size: 12)?.isFixedPitch == true
-        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        }
+        if !families.contains(defaultFontFamily) { families.append(defaultFontFamily) }
+        return families.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }()
 
-    /// The config the terminals use: ours, then the user's, if any, then
-    /// the picked font family, which replaces the user's.
+    /// The config the terminals use: ours, then the config file, if any,
+    /// then the font picked in Settings, which replaces the file's.
     private static func composed(_ user: String?) -> String {
         var text = defaults
         if let user { text += "\n" + user }
-        if let family = fontFamily {
-            text += "\nfont-family = \"\"\nfont-family = \"\(family)\""
-        }
+        text += "\nfont-family = \"\"\nfont-family = \"\(fontFamily)\""
+        text += "\nfont-size = " + String(format: "%g", fontSize)
         return text
     }
 
-    /// Uses `name`'s colors in every terminal from now on, or the Ghostty
-    /// config's when `nil`.
-    static func selectTheme(_ name: String?) {
+    /// Uses `name`'s colors in every terminal from now on.
+    static func selectTheme(_ name: String) {
         UserDefaults.standard.set(name, forKey: selectedThemeKey)
         showTheme(name)
     }
@@ -693,6 +737,93 @@ enum GhosttyApp {
         usesDefaultTheme = true
     }
 
+    /// Reads the config file again and applies it to every terminal.
+    static func reloadConfig() {
+        readConfigFile()
+        showTheme(pickedTheme)
+    }
+
+    private static func readConfigFile() {
+        let path = configPath
+        let file = path.isEmpty ? nil : try? String(contentsOfFile: path, encoding: .utf8)
+        userFile = file ?? ""
+        userText = file.map(forTerminals)
+    }
+
+    /// Ghostty's config file, where Ghostty looks for it, if there is one.
+    static var ghosttyConfigPath: String? {
+        let home = NSHomeDirectory()
+        let xdg = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].flatMap { $0.isEmpty ? nil : $0 } ?? home + "/.config"
+        return [xdg + "/ghostty/config", home + "/Library/Application Support/com.mitchellh.ghostty/config"]
+            .first { FileManager.default.fileExists(atPath: $0) }
+    }
+
+    /// Writes the config file from Ghostty's config, or a starting one
+    /// without it, and syncs Ghostty's themes. The theme, font
+    /// and size in Ghostty's config go to Settings: always when
+    /// `replaceSettings`, else only those not set yet. Returns false when
+    /// the file could not be written.
+    @discardableResult
+    static func importGhosttyConfig(replaceSettings: Bool) -> Bool {
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: ownThemesDirectory, withIntermediateDirectories: true)
+        let source = ghosttyConfigPath
+        let imported = GhosttyImport(
+            config: source.flatMap { try? String(contentsOfFile: $0, encoding: .utf8) } ?? "",
+            directory: source.map { ($0 as NSString).deletingLastPathComponent } ?? NSHomeDirectory()
+        )
+        var header = """
+        # Agentz's terminal config, in Ghostty's format:
+        # https://ghostty.org/docs/config/reference
+        # The theme, font and font size are set in Agentz › Settings › Appearance,
+        # and win over this file. Edits here take effect with Settings › Reload.
+
+        """
+        if let source {
+            header += "# Copied from \(source) on \(Date().formatted(date: .abbreviated, time: .omitted)).\n"
+        }
+        let text = header + "\n" + imported.text.trimmingCharacters(in: .newlines) + "\n"
+        guard (try? text.write(toFile: configPath, atomically: true, encoding: .utf8)) != nil else { return false }
+
+        syncGhosttyThemes()
+        let defaults = UserDefaults.standard
+        let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+        if let theme = imported.theme(dark: dark), replaceSettings || pickedTheme == nil {
+            defaults.set(theme, forKey: selectedThemeKey)
+        }
+        if let family = imported.fontFamily, replaceSettings || defaults.string(forKey: fontFamilyKey) == nil {
+            defaults.set(family, forKey: fontFamilyKey)
+        }
+        if let size = imported.fontSize, replaceSettings || defaults.float(forKey: fontSizeKey) <= 0 {
+            defaults.set(size, forKey: fontSizeKey)
+        }
+        keepPickedTheme()
+        return true
+    }
+
+    /// Makes sure the picked theme can be found without Ghostty: one given
+    /// by its path, or still missing, is copied to the user's themes.
+    private static func keepPickedTheme() {
+        guard let name = pickedTheme, GhosttyThemes.path(of: name, in: themeDirectories) == nil || name.hasPrefix("/"),
+              let path = GhosttyThemes.path(of: name, in: ghosttyThemeDirectories)
+        else { return }
+        let target = ownThemesDirectory + "/" + (path as NSString).lastPathComponent
+        if !FileManager.default.fileExists(atPath: target) { try? FileManager.default.copyItem(atPath: path, toPath: target) }
+        UserDefaults.standard.set((path as NSString).lastPathComponent, forKey: selectedThemeKey)
+    }
+
+    /// The config file, made on first launch, and a theme picked when none
+    /// is: Apple's system colors, light or dark like the system.
+    private static func prepare() {
+        if usesOwnConfigFile, !FileManager.default.fileExists(atPath: configPath) {
+            importGhosttyConfig(replaceSettings: false)
+        }
+        if pickedTheme == nil {
+            let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+            UserDefaults.standard.set(dark ? "Apple System Colors" : "Apple System Colors Light", forKey: selectedThemeKey)
+        }
+    }
+
     /// Created on first use, after the login shell's environment is loaded,
     /// since Ghostty reads it then.
     static let controller: TerminalController = {
@@ -705,14 +836,13 @@ enum GhosttyApp {
         }
         // The wrapper writes a config file per load and leaves them behind.
         try? FileManager.default.removeItem(at: TerminalController.managedConfigDirectory)
+        prepare()
         configText = composed(nil)
-        let file = userConfigFile()
-        userFile = file ?? ""
-        userText = file.map(forTerminals)
+        readConfigFile()
         guard let user = themedUserText(pickedTheme) else {
             return TerminalController(configSource: .generated(composed(nil)), theme: .default)
         }
-        // Ours first, so their own settings and keybinds win.
+        // Ours first, so the file's settings and keybinds win.
         let controller = TerminalController(configSource: .generated(composed(user)), theme: TerminalTheme())
         if let issue = controller.lastConfigurationIssue {
             configIssue = issue
@@ -771,21 +901,7 @@ enum GhosttyApp {
     confirm-close-surface = false
     """
 
-    /// The user's Ghostty config, so terminals get their fonts and colors.
-    /// `AGENTZ_GHOSTTY_CONFIG` names another file; empty means none.
-    private static func userConfigFile() -> String? {
-        let env = ProcessInfo.processInfo.environment
-        let home = NSHomeDirectory()
-        let xdg = env["XDG_CONFIG_HOME"] ?? home + "/.config"
-        let candidates = env["AGENTZ_GHOSTTY_CONFIG"].map { [$0] } ?? [
-            xdg + "/ghostty/config",
-            home + "/Library/Application Support/com.mitchellh.ghostty/config",
-        ]
-        guard let path = candidates.first(where: { !$0.isEmpty && FileManager.default.fileExists(atPath: $0) }) else { return nil }
-        return try? String(contentsOfFile: path, encoding: .utf8)
-    }
-
-    /// The user's config as the terminal library takes it.
+    /// The config file as the terminal library takes it.
     private static func forTerminals(_ text: String) -> String {
         let themeDirs = themeDirectories
         return text.split(separator: "\n", omittingEmptySubsequences: false).compactMap { line in
@@ -793,7 +909,7 @@ enum GhosttyApp {
             guard parts.count == 2 else { return String(line) }
             switch parts[0] {
             case "theme":
-                // Themes ship with Ghostty.app, not with the library.
+                // Names become files, which the library needs.
                 return "theme = " + resolveThemes(parts[1], in: themeDirs)
             case "keybind" where parts[1].hasPrefix("global:"):
                 // The library has no global keys. The quick terminal's

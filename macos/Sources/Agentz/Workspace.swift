@@ -2032,7 +2032,7 @@ final class Workspace {
     }
 
     /// A command the user ran in a shell ended. Tells the user as the
-    /// Ghostty config's `notify-on-command-finish` settings say.
+    /// terminal config's `notify-on-command-finish` settings say.
     private func commandFinished(_ tab: Tab, exitCode: Int?, seconds: TimeInterval) {
         let settings = GhosttyApp.commandFinish
         let looking = isUserPresent() && panes.keys.contains(tab.key)

@@ -619,3 +619,57 @@ final class TextTests: XCTestCase {
         XCTAssertTrue(atTime(now.addingTimeInterval(3 * 86400), now: now).hasPrefix("on "))
     }
 }
+
+final class GhosttyImportTests: XCTestCase {
+    func testMovesThemeAndFontsToSettings() {
+        let imported = GhosttyImport(config: """
+        # font-size = 20
+        font-family = Old
+        font-family = ""
+        font-family = "Fira Code SemiBold"
+        font-family = Symbols Nerd Font
+        font-size = 14.5
+        theme = light:Day,dark:Night
+        cursor-style = bar
+        """, directory: "/cfg")
+        XCTAssertEqual(imported.fontFamily, "Fira Code SemiBold")
+        XCTAssertEqual(imported.fontSize, 14.5)
+        XCTAssertEqual(imported.theme(dark: false), "Day")
+        XCTAssertEqual(imported.theme(dark: true), "Night")
+        XCTAssertEqual(imported.text, """
+        # font-size = 20
+        # Set in Agentz Settings: font-family = Old
+        # Set in Agentz Settings: font-family = ""
+        # Set in Agentz Settings: font-family = "Fira Code SemiBold"
+        # Set in Agentz Settings: font-family = Symbols Nerd Font
+        # Set in Agentz Settings: font-size = 14.5
+        # Set in Agentz Settings: theme = light:Day,dark:Night
+        cursor-style = bar
+        """)
+    }
+
+    func testOneThemeForBothAndIncludesMadeAbsolute() {
+        let imported = GhosttyImport(config: """
+        theme = Violet Light
+        config-file = extra
+        config-file = ?more/keys
+        config-file = /abs/file
+        config-file = ~/home-file
+        """, directory: "/cfg")
+        XCTAssertEqual(imported.lightTheme, "Violet Light")
+        XCTAssertEqual(imported.darkTheme, "Violet Light")
+        XCTAssertNil(imported.fontFamily)
+        XCTAssertNil(imported.fontSize)
+        XCTAssertEqual(imported.text.split(separator: "\n").dropFirst().map(String.init), [
+            "config-file = /cfg/extra",
+            "config-file = ?/cfg/more/keys",
+            "config-file = /abs/file",
+            "config-file = ~/home-file",
+        ])
+    }
+
+    func testOnlyDarkGivenServesLightToo() {
+        let imported = GhosttyImport(config: "theme = dark:Night", directory: "/")
+        XCTAssertEqual(imported.theme(dark: false), "Night")
+    }
+}

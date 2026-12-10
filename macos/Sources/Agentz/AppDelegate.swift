@@ -22,7 +22,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// All Actions and Go to Session.
     private let palette = PaletteSheet()
     private var quickTerminal: QuickTerminal?
-    /// The quick terminal's global key, from the Ghostty config.
+    /// The quick terminal's global key, from the terminal config.
     private var hotKey: HotKey?
     /// Notices that come at the same moment become one notification.
     private var notices = NoticeBatcher()
@@ -179,7 +179,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
         if let issue = setUpHotKey() { problem = issue }
         if let issue = GhosttyApp.configIssue {
-            problem = "Your Ghostty config was not used: \(issue)"
+            problem = "Your terminal config was not used: \(issue)"
             NSLog("agentz: %@", problem!)
         }
         if let problem { workspace.setStatus(problem) }
@@ -308,7 +308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     /// Sets up the quick terminal's global key: the one picked in Settings,
-    /// or else the Ghostty config's. Says why it could not, if it could not.
+    /// or else the terminal config's. Says why it could not, if it could not.
     @discardableResult
     private func setUpHotKey() -> String? {
         hotKey?.stop()
@@ -348,6 +348,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 recentProjectsLimit: { [weak self] in self?.recentFoldersLimit ?? 10 },
                 setRecentProjectsLimit: { [weak self] limit in self?.setRecentFoldersLimit(limit) },
                 showThemeMenu: { [weak self] view in self?.showThemeMenu(under: view) },
+                editConfig: { [weak self] in self?.editTerminalConfig() },
+                reloadConfig: { [weak self] in self?.reloadTerminalConfig() },
+                importConfig: { [weak self] in self?.importGhosttyConfig() },
+                syncThemes: { [weak self] in self?.syncGhosttyThemes() },
                 notificationSettings: { [weak self] in self?.notificationSettings(nil) },
                 statusLine: { [weak self] agent, install in self?.configureStatusLine(agent, install ? "install" : "uninstall") }
             ))
@@ -793,15 +797,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func selectTheme(_ sender: NSMenuItem) {
-        pickTheme(sender.representedObject as? String)
-    }
-
-    private func pickTheme(_ name: String?) {
+        guard let name = sender.representedObject as? String else { return }
         themePreview?.cancel()
         look?.selectTheme(name)
+        reportConfigIssue()
+    }
+
+    /// Says on the status line when the terminal config could not be used.
+    private func reportConfigIssue() {
         if let issue = GhosttyApp.configIssue {
-            workspace?.setStatus("Your Ghostty config was not used: \(issue)")
+            workspace?.setStatus("Your terminal config was not used: \(issue)")
         }
+    }
+
+    /// Settings › Appearance › Terminal config: opens the file in the app
+    /// that opens such files, or else TextEdit.
+    private func editTerminalConfig() {
+        let url = URL(fileURLWithPath: GhosttyApp.configPath)
+        if !FileManager.default.fileExists(atPath: url.path) { GhosttyApp.importGhosttyConfig(replaceSettings: false) }
+        let app = NSWorkspace.shared.urlForApplication(toOpen: url)
+            ?? NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.TextEdit")
+        guard let app else { return }
+        NSWorkspace.shared.open([url], withApplicationAt: app, configuration: NSWorkspace.OpenConfiguration())
+    }
+
+    /// Reads the terminal config file again, for the terminals, the colors,
+    /// split panes and the quick terminal.
+    private func reloadTerminalConfig() {
+        look?.reloadConfig()
+        quickTerminal?.settings = GhosttyApp.quickTerminal
+        setUpHotKey()
+        reportConfigIssue()
+    }
+
+    /// Replaces the terminal config file and the theme, font and size with
+    /// Ghostty's, after asking.
+    private func importGhosttyConfig() {
+        let alert = NSAlert()
+        alert.messageText = "Import Ghostty's config?"
+        alert.informativeText = GhosttyApp.ghosttyConfigPath.map {
+            "This replaces your terminal config file with a copy of \(tilde($0)), takes the theme, font and font size from it, and syncs Ghostty's themes."
+        } ?? "Ghostty has no config file here. This replaces your terminal config file with an empty one."
+        alert.addButton(withTitle: "Import")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        guard GhosttyApp.importGhosttyConfig(replaceSettings: true) else {
+            workspace?.setStatus("Could not write \(tilde(GhosttyApp.configPath)).")
+            return
+        }
+        Terminal.setFontSize(GhosttyApp.fontSize)
+        reloadTerminalConfig()
+    }
+
+    /// Copies Ghostty's themes again, and says how it went.
+    private func syncGhosttyThemes() {
+        guard let count = GhosttyApp.syncGhosttyThemes() else {
+            workspace?.setStatus("No Ghostty themes found: Ghostty.app is not installed.")
+            return
+        }
+        look?.refreshThemes()
+        workspace?.setStatus("Synced \(count) Ghostty themes.")
     }
 
     /// Pops up the View > Theme menu under `view`, for Settings.
@@ -818,16 +873,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         menu === themeMenu || (settingsThemeMenu != nil && menu === settingsThemeMenu)
     }
 
-    /// View > Theme: follow the Ghostty config, or pick a Ghostty theme from
-    /// the Light and Dark submenus, without the ones that look like another.
+    /// View > Theme: a theme from the Light and Dark submenus, without the
+    /// ones that look like another.
     /// Filled each time it opens, so new themes show up.
     func menuNeedsUpdate(_ menu: NSMenu) {
         guard isThemeMenu(menu), let look else { return }
         look.refreshThemes()
         let selected = look.selectedTheme
         menu.removeAllItems()
-        add(menu, "Follow Ghostty", #selector(selectTheme(_:))).state = selected == nil ? .on : .off
-        menu.addItem(.separator())
         // The picked theme stays, so the menu can show its check mark.
         let shown = look.themes.filter { !$0.isLookalike || $0.name == selected }
         let light = shown.filter { !$0.isDark }
@@ -959,10 +1012,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return gitTab.map { !$0.store.isLoading } ?? false
         case #selector(toggleQuickTerminal(_:)):
             item.state = quickTerminal?.isShown == true ? .on : .off
-        case #selector(increaseFontSize(_:)), #selector(decreaseFontSize(_:)):
-            return GhosttyApp.fontSize != nil || Terminal.fontSize != nil
         case #selector(resetFontSize(_:)):
-            return GhosttyApp.fontSize != nil
+            return GhosttyApp.fontSize != GhosttyApp.defaultFontSize
         default:
             break
         }

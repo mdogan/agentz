@@ -22,6 +22,13 @@ final class GeneralSettings {
         var setRecentProjectsLimit: (Int) -> Void
         /// Pops up the View › Theme menu under `view`.
         var showThemeMenu: (NSView) -> Void
+        /// The terminal config file: open it, read it again, replace it
+        /// with Ghostty's.
+        var editConfig: () -> Void
+        var reloadConfig: () -> Void
+        var importConfig: () -> Void
+        /// Copies Ghostty.app's themes again.
+        var syncThemes: () -> Void
         var notificationSettings: () -> Void
         var statusLine: (_ agent: Agent, _ install: Bool) -> Void
     }
@@ -32,15 +39,12 @@ final class GeneralSettings {
     private(set) var autoHide = false
     private(set) var projectsRootDir: String?
     private(set) var recentProjectsLimit = 10
-    /// Nil while no terminal runs yet and none was set.
-    private(set) var fontSize: Float?
-    /// Set here or with ⌘+ / ⌘-, not the Ghostty config's.
-    private(set) var ownFontSize = false
-    /// Nil to follow the Ghostty config.
-    private(set) var theme: String?
-    /// Nil to follow the Ghostty config.
-    private(set) var fontFamily: String?
-    private(set) var configFontFamily: String?
+    private(set) var fontSize = GhosttyApp.defaultFontSize
+    /// The picked theme's name.
+    private(set) var theme = ""
+    private(set) var fontFamily = GhosttyApp.defaultFontFamily
+    /// The themes the last sync copied from Ghostty.
+    private(set) var syncedThemes = 0
 
     init(look: Look, actions: Actions) {
         self.look = look
@@ -51,12 +55,11 @@ final class GeneralSettings {
         autoHide = actions.autoHide()
         projectsRootDir = actions.projectsRootDir()
         recentProjectsLimit = actions.recentProjectsLimit()
-        fontSize = GhosttyApp.fontSize ?? Terminal.fontSize
-        ownFontSize = GhosttyApp.fontSize != nil
+        fontSize = GhosttyApp.fontSize
         look.refreshThemes()
-        theme = look.selectedTheme
+        theme = GhosttyApp.pickedTheme ?? ""
         fontFamily = GhosttyApp.fontFamily
-        configFontFamily = GhosttyApp.configFontFamily
+        syncedThemes = GhosttyApp.syncedThemeCount
     }
 
     func setAutoHide(_ on: Bool) {
@@ -87,8 +90,12 @@ final class GeneralSettings {
     func resetFontSize() {
         GhosttyApp.resetFontSize()
         reload()
-        // The terminals take the config's size a moment later.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.reload() }
+    }
+
+    /// Runs one of the terminal config actions, then shows what changed.
+    func run(_ action: () -> Void) {
+        action()
+        reload()
     }
 
     func showThemeMenu(from view: NSView?) {
@@ -97,7 +104,7 @@ final class GeneralSettings {
         reload()
     }
 
-    func setFontFamily(_ family: String?) {
+    func setFontFamily(_ family: String) {
         GhosttyApp.setFontFamily(family)
         reload()
     }
@@ -204,38 +211,52 @@ struct AppearanceSettingsView: View {
         let look = Look.shared
         SettingsPage {
             SettingsSection("Terminal") {
-                SettingsRow("Font", detail: model.fontFamily == nil ? "From your Ghostty config." : nil) {
-                    FontMenu(selected: model.fontFamily,
-                             followTitle: "Ghostty's" + (model.configFontFamily.map { " (\($0))" } ?? ""),
+                SettingsRow("Font") {
+                    FontMenu(selected: model.fontFamily, followTitle: nil,
                              families: GhosttyApp.monospacedFamilies,
-                             select: model.setFontFamily)
+                             select: { model.setFontFamily($0 ?? GhosttyApp.defaultFontFamily) })
                 }
                 SettingsDivider()
-                SettingsRow("Font size", detail: model.ownFontSize ? "Set here or with ⌘+ and ⌘-." : "From your Ghostty config.") {
+                SettingsRow("Font size", detail: "Also with ⌘+, ⌘- and ⌘0.") {
                     HStack(spacing: 6) {
-                        Text(model.fontSize.map { String(format: "%g pt", $0) } ?? "—")
+                        Text(String(format: "%g pt", model.fontSize))
                             .font(.system(size: 12))
                             .monospacedDigit()
                         Stepper("Font size", onIncrement: { model.changeFontSize(by: 1) },
                                 onDecrement: { model.changeFontSize(by: -1) })
                             .labelsHidden()
                             .controlSize(.small)
-                            .disabled(model.fontSize == nil)
-                        Button("Use Ghostty's") { model.resetFontSize() }
+                        Button("Default") { model.resetFontSize() }
                             .buttonStyle(SettingsButtonStyle())
-                            .disabled(!model.ownFontSize)
+                            .disabled(model.fontSize == GhosttyApp.defaultFontSize)
                     }
                 }
                 SettingsDivider()
                 SettingsRow("Theme", detail: "The terminals' colors, and the app's. Hover a theme to try it.") {
                     Button { model.showThemeMenu(from: themeAnchor.view) } label: {
                         HStack(spacing: 4) {
-                            Text(model.theme ?? "Follow Ghostty")
+                            Text(model.theme)
                             Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
                         }
                     }
                     .buttonStyle(SettingsButtonStyle())
                     .background(ViewAnchor(holder: themeAnchor))
+                }
+                SettingsDivider()
+                SettingsRow("Ghostty themes", detail: model.syncedThemes > 0
+                    ? "\(model.syncedThemes) themes copied from Ghostty.app and your Ghostty themes folder."
+                    : "Copies the themes of Ghostty.app and your Ghostty themes folder.") {
+                    Button("Sync") { model.run(model.actions.syncThemes) }
+                        .buttonStyle(SettingsButtonStyle())
+                }
+                SettingsDivider()
+                SettingsRow("Config file", detail: "Everything else, in Ghostty's format: \(tilde(GhosttyApp.configPath)). The settings above win over it.") {
+                    HStack(spacing: 6) {
+                        Button("Edit…") { model.actions.editConfig() }
+                        Button("Reload") { model.run(model.actions.reloadConfig) }
+                        Button("Import from Ghostty…") { model.run(model.actions.importConfig) }
+                    }
+                    .buttonStyle(SettingsButtonStyle())
                 }
             }
             SettingsSection("Session List") {
@@ -319,21 +340,24 @@ private struct ViewAnchor: NSViewRepresentable {
     }
 }
 
-/// Picks a font family, or nil to use `followTitle`'s font.
+/// Picks a font family, or nil to use `followTitle`'s font when there is
+/// one.
 private struct FontMenu: View {
     let selected: String?
-    let followTitle: String
+    let followTitle: String?
     let families: [String]
     let select: (String?) -> Void
 
     var body: some View {
         let look = Look.shared
         Menu {
-            item(nil)
-            Divider()
+            if followTitle != nil {
+                item(nil)
+                Divider()
+            }
             ForEach(families, id: \.self) { item($0) }
         } label: {
-            Text(selected ?? followTitle).font(.system(size: 12))
+            Text(selected ?? followTitle ?? "").font(.system(size: 12))
         }
         .menuStyle(.borderlessButton)
         .tint(look.text)
@@ -345,7 +369,7 @@ private struct FontMenu: View {
 
     /// A family, checked when picked; nil for `followTitle`.
     private func item(_ family: String?) -> some View {
-        Toggle(family ?? followTitle, isOn: Binding(get: { selected == family }, set: { _ in select(family) }))
+        Toggle(family ?? followTitle ?? "", isOn: Binding(get: { selected == family }, set: { _ in select(family) }))
     }
 }
 
@@ -616,7 +640,7 @@ private struct ShortcutRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(entry.title).font(.system(size: 12.5))
                 if entry.isGlobal {
-                    Text("Works in every app. The default comes from your Ghostty config.")
+                    Text("Works in every app. The default comes from the terminal config.")
                         .font(.system(size: 11))
                         .foregroundStyle(look.secondary)
                 }

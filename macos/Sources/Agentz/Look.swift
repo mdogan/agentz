@@ -2,10 +2,8 @@ import AgentzCore
 import AppKit
 import SwiftUI
 
-/// The window's colors, taken from the terminals' Ghostty theme so the
-/// sidebar and title bar match them. Follows the system appearance for
-/// themes with a light and a dark side, unless a theme is picked in the
-/// Theme menu.
+/// The window's colors, taken from the terminals' theme so the sidebar and
+/// title bar match them.
 @MainActor
 @Observable
 final class Look {
@@ -13,6 +11,9 @@ final class Look {
     static let shared = Look()
 
     private(set) var colors: TerminalColors
+    /// Goes up each time the terminal config file is read again, for
+    /// views that show what it sets.
+    private(set) var configVersion = 0
     /// Every Ghostty theme on disk, for the Theme menu.
     @ObservationIgnored private(set) var themes: [GhosttyTheme] = []
     /// The theme whose colors show: the picked one, or another one the
@@ -49,22 +50,21 @@ final class Look {
         if new != colors { colors = new }
     }
 
-    /// The name of the picked theme, or nil when following the config or
-    /// when the picked one is no longer on disk.
+    /// The name of the picked theme, or nil when it is no longer on disk.
     var selectedTheme: String? {
         let name = GhosttyApp.pickedTheme
         return themes.contains { $0.name == name } ? name : nil
     }
 
-    /// Uses `name`'s colors from now on, or the Ghostty config's when `nil`.
-    func selectTheme(_ name: String?) {
+    /// Uses `name`'s colors from now on.
+    func selectTheme(_ name: String) {
         GhosttyApp.selectTheme(name)
         shownTheme = name
         update()
     }
 
-    /// Shows `name`'s colors, or the Ghostty config's when `nil`, without
-    /// picking the theme.
+    /// Shows `name`'s colors without picking the theme. Nil shows the
+    /// wrapper's default ones.
     func previewTheme(_ name: String?) {
         guard name != shownTheme else { return }
         GhosttyApp.showTheme(name)
@@ -78,7 +78,15 @@ final class Look {
     func refreshThemes() {
         let dirs = GhosttyApp.themeDirectories
         let names = GhosttyThemes.names(in: dirs)
-        if names != themes.map(\.name) { themes = GhosttyThemes.themes(named: names, in: dirs, own: GhosttyThemes.ownDirectories()) }
+        if names != themes.map(\.name) { themes = GhosttyThemes.themes(named: names, in: dirs, own: [GhosttyApp.ownThemesDirectory]) }
+    }
+
+    /// Reads the terminal config file again and shows what it sets.
+    func reloadConfig() {
+        GhosttyApp.reloadConfig()
+        shownTheme = GhosttyApp.pickedTheme
+        update()
+        configVersion += 1
     }
 
     /// Uses `family` in the session list from now on, or the system font

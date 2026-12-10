@@ -131,7 +131,7 @@ final class SmokeTest {
             return
         }
 
-        lines.append("info ghostty config: \(GhosttyApp.configIssue.map { "not used: \($0)" } ?? "used")")
+        lines.append("info terminal config: \(GhosttyApp.configIssue.map { "not used: \($0)" } ?? "used")")
 
         // `make smoke` opens this repo.
         check("worktrees of the repo are listed", await wait(10) { ws.currentWorktree != nil }, "\(ws.worktrees.count) worktrees")
@@ -1152,6 +1152,7 @@ final class SmokeTest {
         guard let first = ws.currentTab, let a = first.terminal else { return check("start a shell for the font size", false) }
         _ = await wait(5) { a.view.fontSize != nil }
         guard let base = a.view.fontSize else { return check("the terminal has a font size", false) }
+        check("it starts at the default size", base == GhosttyApp.defaultFontSize, "\(base)")
         a.focus()
         _ = await wait(1) { a.isFocused }
         func key(_ chars: String, _ code: UInt16, shift: Bool = false) {
@@ -1174,7 +1175,9 @@ final class SmokeTest {
               "\(String(describing: a.view.fontSize)) \(String(describing: b.view.fontSize))")
         check("the size is kept", GhosttyApp.fontSize == base + 1)
         key("0", 29)
-        check("⌘0 puts every terminal back at the config's size", await wait(2) { a.view.fontSize == base && b.view.fontSize == base && GhosttyApp.fontSize == nil })
+        check("⌘0 puts every terminal back at the default size", await wait(2) {
+            a.view.fontSize == base && b.view.fontSize == base && GhosttyApp.fontSize == GhosttyApp.defaultFontSize
+        }, "\(base) \(String(describing: a.view.fontSize))")
         let shortcuts = shortcutGroups(NSApp.mainMenu!).flatMap(\.rows).filter { $0.action == "Increase Font Size" }
         check("the shortcuts list ⌘+ once", shortcuts.map(\.keys) == ["⌘+"], "\(shortcuts.map(\.keys))")
         ws.close(second.key)
@@ -1579,11 +1582,13 @@ final class SmokeTest {
     /// their own font, kept across launches. Put back as they were after.
     private func fonts(_ settings: NSWindow, _ controller: SettingsWindowController) async {
         let look = Look.shared
-        let (listFamily, listSize, termFamily) = (look.listFontFamily, look.listFontSize, GhosttyApp.fontFamily)
+        let (listFamily, listSize) = (look.listFontFamily, look.listFontSize)
+        let termFamily = UserDefaults.standard.string(forKey: "terminalFontFamily")
         defer {
             look.setListFontFamily(listFamily)
             look.setListFontSize(listSize == Look.defaultListFontSize ? nil : listSize)
-            GhosttyApp.setFontFamily(termFamily)
+            UserDefaults.standard.set(termFamily, forKey: "terminalFontFamily")
+            GhosttyApp.reloadConfig()
         }
         look.setListFontFamily("Menlo")
         look.setListFontSize(15)
@@ -1594,15 +1599,31 @@ final class SmokeTest {
         look.setListFontSize(15)
 
         let mono = GhosttyApp.monospacedFamilies
-        check("monospaced font families are found", mono.contains("Menlo") && !mono.contains("Helvetica"), "\(mono.prefix(8))")
+        check("monospaced font families are found, and the built-in one",
+              mono.contains("Menlo") && mono.contains(GhosttyApp.defaultFontFamily) && !mono.contains("Helvetica"), "\(mono.prefix(8))")
         let size = Terminal.fontSize
-        let pick = mono.first { $0 != termFamily && $0 != GhosttyApp.configFontFamily } ?? "Menlo"
+        let pick = mono.first { $0 != GhosttyApp.fontFamily } ?? "Menlo"
         GhosttyApp.setFontFamily(pick)
         check("the terminals take their own font", GhosttyApp.fontFamily == pick && GhosttyApp.configIssue == nil,
               GhosttyApp.configIssue ?? "")
         check("the session list keeps its font", look.listFontFamily == "Menlo")
         check("a terminal keeps its font size", await wait(2) { Terminal.fontSize == size },
               "\(String(describing: size)) → \(String(describing: Terminal.fontSize))")
+        let colors = look.colors
+        look.reloadConfig()
+        check("reloading the terminal config keeps the theme and fonts", GhosttyApp.configIssue == nil && look.colors == colors
+            && GhosttyApp.fontFamily == pick, GhosttyApp.configIssue ?? "")
+        check("the terminal config is Agentz's own", GhosttyApp.configPath.hasSuffix("/Agentz/terminal.conf")
+            && FileManager.default.fileExists(atPath: GhosttyApp.configPath))
+        if GhosttyApp.ghosttyThemeDirectories.isEmpty {
+            check("without Ghostty.app, sync finds nothing", GhosttyApp.syncGhosttyThemes() == nil)
+        } else {
+            let synced = GhosttyApp.syncGhosttyThemes()
+            look.refreshThemes()
+            check("Ghostty's themes sync, and show in the menu", (synced ?? 0) > 0
+                && look.themes.count >= synced!, "\(String(describing: synced)) \(look.themes.count)")
+        }
+        check("the picked theme is found without Ghostty's folders", look.selectedTheme != nil, GhosttyApp.pickedTheme ?? "none")
         controller.show(.appearance)
         try? await Task.sleep(for: .milliseconds(400))
         snapshot("settings-fonts", of: settings)

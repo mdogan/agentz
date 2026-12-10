@@ -2,12 +2,14 @@ import AgentzCore
 import AppKit
 
 /// Ghostty's quick terminal: a shell of its own that slides in from an edge
-/// of the screen, over any app, and away again. The Ghostty config's
+/// of the screen, over any app, and away again. The terminal config's
 /// `quick-terminal-*` settings say where and how. It is not a session: the
 /// list does not show it, and it does not come back after quitting.
 @MainActor
 final class QuickTerminal: NSObject, NSWindowDelegate {
-    let settings: QuickTerminalSettings
+    var settings: QuickTerminalSettings {
+        didSet { panel.collectionBehavior = Self.collectionBehavior(settings) }
+    }
     private let look: Look
     private let panel: QuickTerminalPanel
     /// Its shell, started when it first shows, and again after one ended.
@@ -34,14 +36,15 @@ final class QuickTerminal: NSObject, NSWindowDelegate {
         panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.hasShadow = true
-        panel.collectionBehavior = [
-            .ignoresCycle, .fullScreenAuxiliary,
-            settings.spaceBehavior == .move ? .canJoinAllSpaces : .moveToActiveSpace,
-        ]
+        panel.collectionBehavior = Self.collectionBehavior(settings)
         // For window managers, as Ghostty does.
         panel.identifier = NSUserInterfaceItemIdentifier("io.dogan.agentz.quickTerminal")
         panel.setAccessibilitySubrole(.floatingWindow)
         restyle()
+    }
+
+    private static func collectionBehavior(_ settings: QuickTerminalSettings) -> NSWindow.CollectionBehavior {
+        [.ignoresCycle, .fullScreenAuxiliary, settings.spaceBehavior == .move ? .canJoinAllSpaces : .moveToActiveSpace]
     }
 
     /// The user works in it.
