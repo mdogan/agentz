@@ -211,18 +211,23 @@ private struct WorktreeSidebarRow: View {
             title: worktree.displayName,
             icon: "rectangle.stack",
             isSelected: false,
-            isEnabled: !worktree.isPrunable,
+            isDimmed: worktree.isPrunable,
             isProminent: worktree.isCurrent
         ) {
-            // A single click does nothing; a double click asks to switch.
+            // A single click does nothing; a double click asks to switch, or
+            // to prune when the folder is gone.
         } badge: {
-            Text(worktree.branchName ?? (worktree.isDetached ? "Detached" : ""))
+            Text(badgeText)
                 .lineLimit(1)
         }
         .simultaneousGesture(TapGesture(count: 2).onEnded {
-            if canSwitch { confirm(.switchTo) }
+            if canSwitch {
+                confirm(.switchTo)
+            } else if worktree.isPrunable && !store.isLoading {
+                confirm(.prune)
+            }
         })
-        .help(worktree.path)
+        .help(worktree.isPrunable ? "\(worktree.path) (folder is missing)" : worktree.path)
         .contextMenu {
             ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
                 Button(agent.newHere) {
@@ -282,6 +287,11 @@ private struct WorktreeSidebarRow: View {
         } message: {
             Text(confirmationMessage)
         }
+    }
+
+    private var badgeText: String {
+        if worktree.isPrunable { return "Missing" }
+        return worktree.branchName ?? (worktree.isDetached ? "Detached" : "")
     }
 
     private var isConfirmingForceDelete: Bool {
@@ -936,7 +946,10 @@ private struct SidebarRow<Badge: View>: View {
     let title: String
     let icon: String
     let isSelected: Bool
-    let isEnabled: Bool
+    /// Draws the row faded, such as a worktree whose folder is gone. The row
+    /// stays interactive: disabling it would also block its context menu,
+    /// which is where the cleanup action lives.
+    let isDimmed: Bool
     let isProminent: Bool
     let indent: CGFloat
     /// Makes the row draggable, carrying this string, such as a local branch
@@ -949,7 +962,7 @@ private struct SidebarRow<Badge: View>: View {
         title: String,
         icon: String,
         isSelected: Bool,
-        isEnabled: Bool = true,
+        isDimmed: Bool = false,
         isProminent: Bool = false,
         indent: CGFloat = 0,
         dragPayload: String? = nil,
@@ -959,7 +972,7 @@ private struct SidebarRow<Badge: View>: View {
         self.title = title
         self.icon = icon
         self.isSelected = isSelected
-        self.isEnabled = isEnabled
+        self.isDimmed = isDimmed
         self.isProminent = isProminent
         self.indent = indent
         self.dragPayload = dragPayload
@@ -969,7 +982,7 @@ private struct SidebarRow<Badge: View>: View {
 
     var body: some View {
         clickableRow
-            .disabled(!isEnabled)
+            .opacity(isDimmed ? 0.5 : 1)
             .help("Show \(title)")
     }
 
