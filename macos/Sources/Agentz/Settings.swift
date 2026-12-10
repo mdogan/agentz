@@ -43,6 +43,7 @@ final class GeneralSettings {
     /// The picked theme's name.
     private(set) var theme = ""
     private(set) var fontFamily = GhosttyApp.defaultFontFamily
+    private(set) var fontOptions = TerminalFontOptions()
     /// The themes the last sync copied from Ghostty.
     private(set) var syncedThemes = 0
 
@@ -59,6 +60,7 @@ final class GeneralSettings {
         look.refreshThemes()
         theme = GhosttyApp.pickedTheme ?? ""
         fontFamily = GhosttyApp.fontFamily
+        fontOptions = GhosttyApp.fontOptions
         syncedThemes = GhosttyApp.syncedThemeCount
     }
 
@@ -101,6 +103,14 @@ final class GeneralSettings {
     func showThemeMenu(from view: NSView?) {
         guard let view else { return }
         actions.showThemeMenu(view)
+        reload()
+    }
+
+    /// Changes the regular style, or how text is drawn.
+    func changeFontOptions(_ change: (inout TerminalFontOptions) -> Void) {
+        var options = GhosttyApp.fontOptions
+        change(&options)
+        GhosttyApp.setFontOptions(options)
         reload()
     }
 
@@ -210,11 +220,16 @@ struct AppearanceSettingsView: View {
     var body: some View {
         let look = Look.shared
         SettingsPage {
-            SettingsSection("Terminal") {
+            SettingsSection("Terminal Font") {
                 SettingsRow("Font") {
-                    FontMenu(selected: model.fontFamily, followTitle: nil,
-                             families: GhosttyApp.monospacedFamilies,
-                             select: { model.setFontFamily($0 ?? GhosttyApp.defaultFontFamily) })
+                    HStack(spacing: 6) {
+                        FontMenu(selected: model.fontFamily, followTitle: nil,
+                                 families: GhosttyApp.monospacedFamilies,
+                                 select: { model.setFontFamily($0 ?? GhosttyApp.defaultFontFamily) })
+                        StyleMenu(style: model.fontOptions.regularStyle, automatic: "Regular",
+                                  styles: GhosttyApp.styles(of: model.fontFamily).filter { !$0.localizedCaseInsensitiveContains("italic") },
+                                  select: { style in model.changeFontOptions { $0.regularStyle = style } })
+                    }
                 }
                 SettingsDivider()
                 SettingsRow("Font size", detail: "Also with ⌘+, ⌘- and ⌘0.") {
@@ -232,6 +247,28 @@ struct AppearanceSettingsView: View {
                     }
                 }
                 SettingsDivider()
+                SettingsRow("Line height", detail: "Of the font's own; the text stays in the middle.") {
+                    HStack(spacing: 6) {
+                        Text("\(100 + model.fontOptions.cellHeight)%")
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                        Stepper("Line height", onIncrement: { model.changeFontOptions { $0.cellHeight = min($0.cellHeight + 5, 100) } },
+                                onDecrement: { model.changeFontOptions { $0.cellHeight = max($0.cellHeight - 5, -50) } })
+                            .labelsHidden()
+                            .controlSize(.small)
+                        Button("Default") { model.changeFontOptions { $0.cellHeight = 0 } }
+                            .buttonStyle(SettingsButtonStyle())
+                            .disabled(model.fontOptions.cellHeight == 0)
+                    }
+                }
+                SettingsDivider()
+                optionRow("Ligatures", detail: "Draws pairs like => and != as one sign, in fonts that have them.", \.ligatures)
+                SettingsDivider()
+                optionRow("Thicker strokes", detail: "Draws the text a little bolder.", \.thicken)
+                SettingsDivider()
+                optionRow("Make up missing styles", detail: "Slants or thickens the regular face when the font has no italic or bold one.", \.synthesize)
+            }
+            SettingsSection("Terminal") {
                 SettingsRow("Theme", detail: "The terminals' colors, and the app's. Hover a theme to try it.") {
                     Button { model.showThemeMenu(from: themeAnchor.view) } label: {
                         HStack(spacing: 4) {
@@ -313,6 +350,17 @@ struct AppearanceSettingsView: View {
         }
     }
 
+    /// A font option that is on or off.
+    private func optionRow(_ title: String, detail: String, _ path: WritableKeyPath<TerminalFontOptions, Bool>) -> some View {
+        SettingsRow(title, detail: detail) {
+            Toggle("", isOn: Binding(get: { model.fontOptions[keyPath: path] },
+                                     set: { on in model.changeFontOptions { $0[keyPath: path] = on } }))
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+        }
+    }
+
     /// Every font family on this Mac, for the session list.
     private static let fontFamilies: [String] = NSFontManager.shared.availableFontFamilies
         .filter { $0.first != "." }
@@ -337,6 +385,45 @@ private struct ViewAnchor: NSViewRepresentable {
 
     func updateNSView(_ view: NSView, context _: Context) {
         holder.view = view
+    }
+}
+
+/// Picks a face of a font family: the automatic one, or one by its style
+/// name.
+private struct StyleMenu: View {
+    let style: TerminalFontOptions.Style
+    let automatic: String
+    let styles: [String]
+    let select: (TerminalFontOptions.Style) -> Void
+
+    var body: some View {
+        let look = Look.shared
+        Menu {
+            item(.automatic, automatic)
+            if !styles.isEmpty {
+                Divider()
+                ForEach(styles, id: \.self) { item(.named($0), $0) }
+            }
+        } label: {
+            Text(title).font(.system(size: 12))
+        }
+        .menuStyle(.borderlessButton)
+        .tint(look.text)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
+
+    private var title: String {
+        switch style {
+        case .automatic: automatic
+        case let .named(name): name
+        }
+    }
+
+    private func item(_ value: TerminalFontOptions.Style, _ title: String) -> some View {
+        Toggle(title, isOn: Binding(get: { style == value }, set: { _ in select(value) }))
     }
 }
 

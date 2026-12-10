@@ -683,9 +683,56 @@ enum GhosttyApp {
     }
 
     /// Uses `family` in every terminal from now on.
+    /// The style goes back to automatic, since the new family may not
+    /// have the old one's.
     static func setFontFamily(_ family: String) {
+        var options = fontOptions
+        options.regularStyle = .automatic
+        saveFontOptions(options)
         UserDefaults.standard.set(family, forKey: fontFamilyKey)
         showTheme(pickedTheme)
+    }
+
+    /// The `UserDefaults` key of the other font options, as JSON.
+    private static let fontOptionsKey = "terminalFontOptions"
+
+    /// The regular style, and how text is drawn, across launches.
+    static var fontOptions: TerminalFontOptions {
+        UserDefaults.standard.data(forKey: fontOptionsKey)
+            .flatMap { try? JSONDecoder().decode(TerminalFontOptions.self, from: $0) } ?? TerminalFontOptions()
+    }
+
+    /// Uses `options` in every terminal from now on.
+    static func setFontOptions(_ options: TerminalFontOptions) {
+        saveFontOptions(options)
+        showTheme(pickedTheme)
+    }
+
+    private static func saveFontOptions(_ options: TerminalFontOptions) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(options), forKey: fontOptionsKey)
+    }
+
+    /// The styles of `family` on this Mac, like Regular, SemiBold and Bold
+    /// Italic, in the font's order. Empty for the built-in font when it is
+    /// not installed.
+    static func styles(of family: String) -> [String] {
+        (NSFontManager.shared.availableMembers(ofFontFamily: family) ?? []).compactMap { $0[1] as? String }
+    }
+
+    /// A family saved as "Family Style", like "Fira Code SemiBold", split
+    /// into the family and its regular style, which Ghostty finds surely.
+    private static func splitFamilyStyle() {
+        let family = fontFamily
+        let families = NSFontManager.shared.availableFontFamilies
+        guard !families.contains(family),
+              let base = families.filter({ family.hasPrefix($0 + " ") }).max(by: { $0.count < $1.count })
+        else { return }
+        let style = String(family.dropFirst(base.count + 1))
+        guard styles(of: base).contains(style) else { return }
+        var options = fontOptions
+        if options.regularStyle == .automatic { options.regularStyle = .named(style) }
+        saveFontOptions(options)
+        UserDefaults.standard.set(base, forKey: fontFamilyKey)
     }
 
     /// The fixed-pitch font families on this Mac, and the one built into
@@ -706,7 +753,7 @@ enum GhosttyApp {
     private static func composed(_ user: String?) -> String {
         var text = defaults
         if let user { text += "\n" + user }
-        text += "\nfont-family = \"\"\nfont-family = \"\(fontFamily)\""
+        text += "\n" + fontOptions.config(family: fontFamily)
         text += "\nfont-size = " + String(format: "%g", fontSize)
         return text
     }
@@ -759,8 +806,8 @@ enum GhosttyApp {
     }
 
     /// Writes the config file from Ghostty's config, or a starting one
-    /// without it, and syncs Ghostty's themes. The theme, font
-    /// and size in Ghostty's config go to Settings: always when
+    /// without it, and syncs Ghostty's themes. The theme and font options
+    /// in Ghostty's config go to Settings: always when
     /// `replaceSettings`, else only those not set yet. Returns false when
     /// the file could not be written.
     @discardableResult
@@ -775,7 +822,7 @@ enum GhosttyApp {
         var header = """
         # Agentz's terminal config, in Ghostty's format:
         # https://ghostty.org/docs/config/reference
-        # The theme, font and font size are set in Agentz › Settings › Appearance,
+        # The theme and fonts are set in Agentz › Settings › Appearance,
         # and win over this file. Edits here take effect with Settings › Reload.
 
         """
@@ -797,6 +844,10 @@ enum GhosttyApp {
         if let size = imported.fontSize, replaceSettings || defaults.float(forKey: fontSizeKey) <= 0 {
             defaults.set(size, forKey: fontSizeKey)
         }
+        if replaceSettings || defaults.data(forKey: fontOptionsKey) == nil {
+            saveFontOptions(imported.fontOptions)
+        }
+        splitFamilyStyle()
         keepPickedTheme()
         return true
     }
@@ -818,6 +869,7 @@ enum GhosttyApp {
         if usesOwnConfigFile, !FileManager.default.fileExists(atPath: configPath) {
             importGhosttyConfig(replaceSettings: false)
         }
+        splitFamilyStyle()
         if pickedTheme == nil {
             let dark = NSApp.effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
             UserDefaults.standard.set(dark ? "Apple System Colors" : "Apple System Colors Light", forKey: selectedThemeKey)

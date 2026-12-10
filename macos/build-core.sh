@@ -7,6 +7,10 @@
 set -eu
 
 dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# The oldest macOS the app runs on, as in Package.swift. Without it, C code
+# in the core (the bundled SQLite) is built for this Mac's version, and the
+# linker warns.
+export MACOSX_DEPLOYMENT_TARGET=14.0
 # The bindgen tool finds uniffi.toml through `cargo metadata`, which looks
 # in the current folder.
 cd "$dir/../core"

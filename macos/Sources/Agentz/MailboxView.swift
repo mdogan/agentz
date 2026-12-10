@@ -18,7 +18,7 @@ final class MailboxViewerStore {
     private(set) var loadedAt: Date?
 
     /// The newest messages read each time; older ones are not shown.
-    static let messageLimit: UInt32 = 1000
+    nonisolated static let messageLimit: UInt32 = 1000
     private static let interval: TimeInterval = 1
 
     @ObservationIgnored private var timer: Timer?

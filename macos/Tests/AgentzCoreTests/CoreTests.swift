@@ -673,3 +673,63 @@ final class GhosttyImportTests: XCTestCase {
         XCTAssertEqual(imported.theme(dark: false), "Night")
     }
 }
+
+final class TerminalFontOptionsTests: XCTestCase {
+    func testDefaultsResetEveryKey() {
+        XCTAssertEqual(TerminalFontOptions().config(family: "Menlo"), """
+        font-family = ""
+        font-family = "Menlo"
+        font-style = 
+        font-synthetic-style = true
+        font-thicken = false
+        adjust-cell-height = 
+        """)
+    }
+
+    func testStyleAndDrawing() {
+        var options = TerminalFontOptions()
+        options.regularStyle = .named("SemiBold")
+        options.synthesize = false
+        options.ligatures = false
+        options.thicken = true
+        options.cellHeight = 10
+        XCTAssertEqual(options.config(family: "JetBrains Mono"), """
+        font-family = ""
+        font-family = "JetBrains Mono"
+        font-style = "SemiBold"
+        font-synthetic-style = false
+        font-thicken = true
+        adjust-cell-height = 10%
+        font-feature = -calt, -liga, -dlig
+        """)
+    }
+
+    func testDecodesOldSavesWithDefaults() throws {
+        // Saved before bold and italic faces were dropped.
+        let options = try JSONDecoder().decode(TerminalFontOptions.self, from: Data(#"{"thicken":true,"bold":{"style":{"off":{}}}}"#.utf8))
+        var expected = TerminalFontOptions()
+        expected.thicken = true
+        XCTAssertEqual(options, expected)
+    }
+
+    func testImportTakesFontOptionsAndLeavesFacesInTheFile() {
+        let imported = GhosttyImport(config: """
+        font-style = Medium
+        font-family-bold = Iosevka
+        font-style-italic = false
+        font-thicken = true
+        font-synthetic-style = no-bold
+        adjust-cell-height = 15%
+        font-feature = -calt, -liga
+        font-feature = +ss01
+        """, directory: "/")
+        var expected = TerminalFontOptions()
+        expected.regularStyle = .named("Medium")
+        expected.thicken = true
+        expected.cellHeight = 15
+        expected.ligatures = false
+        XCTAssertEqual(imported.fontOptions, expected)
+        XCTAssertEqual(imported.text.split(separator: "\n").filter { !$0.hasPrefix("#") },
+                       ["font-family-bold = Iosevka", "font-style-italic = false", "font-feature = +ss01"])
+    }
+}

@@ -1,5 +1,5 @@
-// A Ghostty config made into Agentz's own terminal config. The theme, font
-// and font size move to Settings, so their lines are commented out; the
+// A Ghostty config made into Agentz's own terminal config. The theme and
+// the font options move to Settings, so their lines are commented out; the
 // rest stays as it is.
 
 import Foundation
@@ -12,9 +12,8 @@ public struct GhosttyImport: Equatable, Sendable {
     /// The first family after the last reset (`font-family = ""`).
     public var fontFamily: String?
     public var fontSize: Float?
-
-    /// The keys Settings takes over.
-    public static let settingsKeys: Set<String> = ["theme", "font-family", "font-size"]
+    /// Bold and italic faces, and how text is drawn.
+    public var fontOptions = TerminalFontOptions()
 
     /// `config` is the text of a Ghostty config file in `directory`, which
     /// relative `config-file` paths are resolved against.
@@ -39,8 +38,10 @@ public struct GhosttyImport: Equatable, Sendable {
                 lines.append("config-file = " + Self.absolute(value, in: directory))
                 continue
             default:
-                lines.append(line)
-                continue
+                if !fontOptions.take(parts[0], value) {
+                    lines.append(line)
+                    continue
+                }
             }
             lines.append("# Set in Agentz Settings: " + line.trimmingCharacters(in: .whitespaces))
         }

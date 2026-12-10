@@ -1584,11 +1584,12 @@ final class SmokeTest {
         let look = Look.shared
         let (listFamily, listSize) = (look.listFontFamily, look.listFontSize)
         let termFamily = UserDefaults.standard.string(forKey: "terminalFontFamily")
+        let savedTermOptions = GhosttyApp.fontOptions
         defer {
             look.setListFontFamily(listFamily)
             look.setListFontSize(listSize == Look.defaultListFontSize ? nil : listSize)
             UserDefaults.standard.set(termFamily, forKey: "terminalFontFamily")
-            GhosttyApp.reloadConfig()
+            GhosttyApp.setFontOptions(savedTermOptions)
         }
         look.setListFontFamily("Menlo")
         look.setListFontSize(15)
@@ -1609,6 +1610,24 @@ final class SmokeTest {
         check("the session list keeps its font", look.listFontFamily == "Menlo")
         check("a terminal keeps its font size", await wait(2) { Terminal.fontSize == size },
               "\(String(describing: size)) → \(String(describing: Terminal.fontSize))")
+        // Every font option, and back: Ghostty takes them all.
+        let savedOptions = GhosttyApp.fontOptions
+        var options = TerminalFontOptions()
+        options.regularStyle = .named("Bold")
+        options.synthesize = false
+        options.ligatures = false
+        options.thicken = true
+        options.cellHeight = 20
+        GhosttyApp.setFontOptions(options)
+        check("every font option is taken", GhosttyApp.configIssue == nil && GhosttyApp.fontOptions == options, GhosttyApp.configIssue ?? "")
+        GhosttyApp.setFontOptions(TerminalFontOptions())
+        check("the default font options are taken", GhosttyApp.configIssue == nil, GhosttyApp.configIssue ?? "")
+        GhosttyApp.setFontOptions(savedOptions)
+        GhosttyApp.setFontFamily("Menlo")
+        check("a new family puts its styles back to automatic", GhosttyApp.fontOptions.regularStyle == .automatic)
+        GhosttyApp.setFontOptions(savedOptions)
+        GhosttyApp.setFontFamily(pick)
+
         let colors = look.colors
         look.reloadConfig()
         check("reloading the terminal config keeps the theme and fonts", GhosttyApp.configIssue == nil && look.colors == colors
