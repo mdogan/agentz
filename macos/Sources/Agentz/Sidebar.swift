@@ -112,7 +112,7 @@ struct SidebarView: View {
                     .foregroundStyle(look.secondary)
                 }
             }
-            .font(.system(size: 12))
+            .font(look.listFont(12))
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
             .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 6))
@@ -156,7 +156,7 @@ struct SidebarView: View {
                 .fixedSize()
                 .help("All Notes (⇧⌘M)")
             }
-            .font(.system(size: 11))
+            .font(look.listFont(11))
             .foregroundStyle(look.secondary)
         }
         .padding(.horizontal, 12)
@@ -186,11 +186,11 @@ struct SidebarView: View {
                             horizontalPadding: chevrons ? 5 : 1, menu: { startMenu(agent) }) {
                     layout {
                         agent.icon
-                            .font(.system(size: 12, weight: .medium))
+                            .font(look.listFont(12, weight: .medium))
                             .foregroundStyle(look.color(for: agent))
                             .accessibilityHidden(true)
                         Text(agent == .antigravity ? "Agy" : agent.displayName)
-                            .font(.system(size: fontSize, weight: .medium))
+                            .font(look.listFont(fontSize, weight: .medium))
                             .lineLimit(1)
                     }
                     .fixedSize()
@@ -333,7 +333,7 @@ struct SidebarView: View {
             .overlay {
                 if workspace.rows.isEmpty {
                     Text(emptyMessage)
-                        .font(.system(size: 12))
+                        .font(look.listFont(12))
                         .multilineTextAlignment(.center)
                         .foregroundStyle(look.secondary)
                         .padding()
@@ -577,7 +577,7 @@ struct SidebarView: View {
         return VStack(alignment: .leading, spacing: 10) {
             if let status = workspace.status {
                 Label(status, systemImage: "info.circle")
-                    .font(.system(size: 11))
+                    .font(look.listFont(11))
                     .foregroundStyle(look.yellow)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -590,7 +590,7 @@ struct SidebarView: View {
                             .buttonStyle(.link)
                     }
                 }
-                .font(.system(size: 11))
+                .font(look.listFont(11))
                 .foregroundStyle(look.secondary)
             }
             if workspace.messagingPaused {
@@ -600,7 +600,7 @@ struct SidebarView: View {
                     Button("Resume") { workspace.toggleMessagingPaused() }
                         .buttonStyle(.link)
                 }
-                .font(.system(size: 11))
+                .font(look.listFont(11))
                 .foregroundStyle(look.yellow)
             }
             if !workspace.leftovers.isEmpty {
@@ -636,7 +636,7 @@ struct SidebarView: View {
             Text("\(all.count == 1 ? "1 program" : "\(all.count) programs") left running · \(memorySize(memory))")
                 .lineLimit(1)
         }
-        .font(.system(size: 11))
+        .font(look.listFont(11))
         .foregroundStyle(look.secondary)
         .padding(.leading, -5)
     }
@@ -754,19 +754,19 @@ private struct RowView: View {
     var body: some View {
         HStack(alignment: .center, spacing: 8) {
             row.key.agent.icon
-                .font(.system(size: 13))
+                .font(look.listFont(13))
                 .foregroundStyle(look.color(for: row.key.agent))
                 .frame(width: 16)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 4) {
                     Text(row.title)
-                        .font(.system(size: 12.5, weight: isCurrent || inOtherPane || attention != nil ? .semibold : .regular))
+                        .font(look.listFont(12.5, weight: isCurrent || inOtherPane || attention != nil ? .semibold : .regular))
                         .foregroundStyle(running || selected || attention != nil ? look.text : look.text.opacity(0.75))
                         .lineLimit(1)
                     if let note {
                         Button(action: editNote) { Image(systemName: "note.text") }
                             .buttonStyle(.plain)
-                            .font(.system(size: 10))
+                            .font(look.listFont(10))
                             .foregroundStyle(look.accent)
                             .help(note.preview.isEmpty ? "Edit note" : note.preview)
                             .accessibilityLabel("Edit note")
@@ -777,7 +777,7 @@ private struct RowView: View {
                     }
                     if row.bookmarked {
                         Image(systemName: "bookmark.fill")
-                            .font(.system(size: 9))
+                            .font(look.listFont(9))
                             .foregroundStyle(look.secondary)
                             .help("Bookmarked")
                     }
@@ -787,7 +787,7 @@ private struct RowView: View {
                                 Image(systemName: "envelope.badge")
                                 Text("\(messages.paused)")
                             }
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(look.listFont(9.5, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(look.yellow)
                         }
@@ -802,7 +802,7 @@ private struct RowView: View {
                             Image(systemName: "envelope.fill")
                             Text("\(messages.unread)")
                         }
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(look.listFont(9.5, weight: .semibold))
                         .monospacedDigit()
                         .foregroundStyle(look.accent)
                         .help(messages.unread == 1
@@ -823,10 +823,10 @@ private struct RowView: View {
                         }
                         continueLink
                     }
-                    .font(.system(size: 11, weight: .medium))
+                    .font(look.listFont(11, weight: .medium))
                 } else if let snoozed {
                     Text("Reminds you \(atTime(snoozed, now: now))")
-                        .font(.system(size: 11))
+                        .font(look.listFont(11))
                         .foregroundStyle(look.secondary)
                         .lineLimit(1)
                 } else if let limitText {
@@ -836,12 +836,12 @@ private struct RowView: View {
                             .lineLimit(1)
                         continueLink
                     }
-                    .font(.system(size: 11))
+                    .font(look.listFont(11))
                 } else if working {
                     activity
                 } else if row.missing {
                     Text("Session unavailable · \(tilde(row.cwd))")
-                        .font(.system(size: 11))
+                        .font(look.listFont(11))
                         .foregroundStyle(look.secondary)
                         .lineLimit(1)
                 } else {
@@ -912,7 +912,7 @@ private struct RowView: View {
                     }.joined(separator: "\n"))
             }
         }
-        .font(.system(size: 11))
+        .font(look.listFont(11))
         .foregroundStyle(look.secondary)
     }
 
@@ -945,7 +945,7 @@ private struct RowView: View {
                 ContextGauge(context: context, agent: row.key.agent, look: look)
             }
         }
-        .font(.system(size: 11))
+        .font(look.listFont(11))
         .foregroundStyle(look.secondary)
     }
 
@@ -997,7 +997,7 @@ private struct RowView: View {
     private var state: some View {
         if let snoozed {
             Image(systemName: "moon.zzz")
-                .font(.system(size: 11))
+                .font(look.listFont(11))
                 .foregroundStyle(look.secondary)
                 .help("Put off until \(clockTime(snoozed, now: now))")
         } else if quit {
@@ -1024,7 +1024,7 @@ private struct RowView: View {
                     .help("Working in \(elsewhere.appName)")
             } else {
                 Image(systemName: "macwindow")
-                    .font(.system(size: 10))
+                    .font(look.listFont(10))
                     .foregroundStyle(look.secondary)
                     .help("Running in \(elsewhere.appName)")
             }
@@ -1062,7 +1062,7 @@ extension RowView {
     /// A symbol in a filled circle.
     fileprivate func badge(_ symbol: String, _ color: Color) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: 8.5, weight: .bold))
+            .font(look.listFont(8.5, weight: .bold))
             .foregroundStyle(look.background)
             .frame(width: 16, height: 16)
             .background(color, in: Circle())
@@ -1111,7 +1111,7 @@ struct ContextGauge: View {
                 Text("\(percent)%")
             } else {
                 Image(systemName: "circle.dashed")
-                    .font(.system(size: 8))
+                    .font(look.listFont(8))
                 Text(tokenCount(context.used))
             }
         }
@@ -1272,14 +1272,14 @@ private struct RowButtons: View {
             ForEach(agents, id: \.self) { agent in
                 RowButton(look: look, help: agent.newHere, action: { start(agent) }) { _ in
                     agent.icon
-                        .font(.system(size: 13))
+                        .font(look.listFont(13))
                         .foregroundStyle(look.color(for: agent))
                 }
             }
             if closable {
                 RowButton(look: look, help: "Close Session", action: close) { hovered in
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(look.listFont(11, weight: .bold))
                         .foregroundStyle(hovered ? look.text : look.secondary)
                 }
             }
@@ -1360,7 +1360,7 @@ private struct UsageView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Rate limits · left · resets in")
-                .font(.system(size: 10, weight: .medium))
+                .font(look.listFont(10, weight: .medium))
                 .foregroundStyle(look.faint)
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(usage, id: \.0) { agent, u in
@@ -1373,7 +1373,7 @@ private struct UsageView: View {
                     if let w = u.week { line("week", w) }
                 }
             }
-            .font(.system(size: 11))
+            .font(look.listFont(11))
         }
     }
 

@@ -28,6 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private var notices = NoticeBatcher()
     /// View > Theme.
     private var themeMenu: NSMenu?
+    /// The same menu, popped up from Settings while it shows.
+    private var settingsThemeMenu: NSMenu?
     /// The wait before a theme highlighted in that menu shows.
     private var themePreview: Task<Void, Never>?
 
@@ -345,7 +347,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 chooseProjectsRootDir: { [weak self] in self?.chooseProjectsRootDir() },
                 recentProjectsLimit: { [weak self] in self?.recentFoldersLimit ?? 10 },
                 setRecentProjectsLimit: { [weak self] limit in self?.setRecentFoldersLimit(limit) },
-                selectTheme: { [weak self] name in self?.pickTheme(name) },
+                showThemeMenu: { [weak self] view in self?.showThemeMenu(under: view) },
                 notificationSettings: { [weak self] in self?.notificationSettings(nil) },
                 statusLine: { [weak self] agent, install in self?.configureStatusLine(agent, install ? "install" : "uninstall") }
             ))
@@ -802,11 +804,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         }
     }
 
+    /// Pops up the View > Theme menu under `view`, for Settings.
+    private func showThemeMenu(under view: NSView) {
+        let menu = NSMenu(title: "Theme")
+        menu.delegate = self
+        settingsThemeMenu = menu
+        defer { settingsThemeMenu = nil }
+        let below = view.isFlipped ? view.bounds.maxY + 4 : view.bounds.minY - 4
+        menu.popUp(positioning: nil, at: NSPoint(x: view.bounds.minX, y: below), in: view)
+    }
+
+    private func isThemeMenu(_ menu: NSMenu) -> Bool {
+        menu === themeMenu || (settingsThemeMenu != nil && menu === settingsThemeMenu)
+    }
+
     /// View > Theme: follow the Ghostty config, or pick a Ghostty theme from
     /// the Light and Dark submenus, without the ones that look like another.
     /// Filled each time it opens, so new themes show up.
     func menuNeedsUpdate(_ menu: NSMenu) {
-        guard menu === themeMenu, let look else { return }
+        guard isThemeMenu(menu), let look else { return }
         look.refreshThemes()
         let selected = look.selectedTheme
         menu.removeAllItems()
@@ -845,7 +861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Closing goes back to the picked theme. A click on a theme sends its
     /// action after this, and that cancels going back.
     func menuDidClose(_ menu: NSMenu) {
-        if menu === themeMenu { previewTheme(GhosttyApp.pickedTheme) }
+        if isThemeMenu(menu) { previewTheme(GhosttyApp.pickedTheme) }
     }
 
     /// Previews `name` after a short wait, so moving across the menu only

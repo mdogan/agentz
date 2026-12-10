@@ -20,7 +20,8 @@ final class GeneralSettings {
         var chooseProjectsRootDir: () -> String?
         var recentProjectsLimit: () -> Int
         var setRecentProjectsLimit: (Int) -> Void
-        var selectTheme: (String?) -> Void
+        /// Pops up the View › Theme menu under `view`.
+        var showThemeMenu: (NSView) -> Void
         var notificationSettings: () -> Void
         var statusLine: (_ agent: Agent, _ install: Bool) -> Void
     }
@@ -37,8 +38,9 @@ final class GeneralSettings {
     private(set) var ownFontSize = false
     /// Nil to follow the Ghostty config.
     private(set) var theme: String?
-    private(set) var lightThemes: [String] = []
-    private(set) var darkThemes: [String] = []
+    /// Nil to follow the Ghostty config.
+    private(set) var fontFamily: String?
+    private(set) var configFontFamily: String?
 
     init(look: Look, actions: Actions) {
         self.look = look
@@ -53,9 +55,8 @@ final class GeneralSettings {
         ownFontSize = GhosttyApp.fontSize != nil
         look.refreshThemes()
         theme = look.selectedTheme
-        let shown = look.themes.filter { !$0.isLookalike || $0.name == theme }
-        lightThemes = shown.filter { !$0.isDark }.map(\.name)
-        darkThemes = shown.filter(\.isDark).map(\.name)
+        fontFamily = GhosttyApp.fontFamily
+        configFontFamily = GhosttyApp.configFontFamily
     }
 
     func setAutoHide(_ on: Bool) {
@@ -90,8 +91,14 @@ final class GeneralSettings {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in self?.reload() }
     }
 
-    func selectTheme(_ name: String?) {
-        actions.selectTheme(name)
+    func showThemeMenu(from view: NSView?) {
+        guard let view else { return }
+        actions.showThemeMenu(view)
+        reload()
+    }
+
+    func setFontFamily(_ family: String?) {
+        GhosttyApp.setFontFamily(family)
         reload()
     }
 }
@@ -191,11 +198,19 @@ struct GeneralSettingsView: View {
 /// The Appearance tab: the terminals' look, and what the session list shows.
 struct AppearanceSettingsView: View {
     let model: GeneralSettings
+    @State private var themeAnchor = ViewHolder()
 
     var body: some View {
         let look = Look.shared
         SettingsPage {
             SettingsSection("Terminal") {
+                SettingsRow("Font", detail: model.fontFamily == nil ? "From your Ghostty config." : nil) {
+                    FontMenu(selected: model.fontFamily,
+                             followTitle: "Ghostty's" + (model.configFontFamily.map { " (\($0))" } ?? ""),
+                             families: GhosttyApp.monospacedFamilies,
+                             select: model.setFontFamily)
+                }
+                SettingsDivider()
                 SettingsRow("Font size", detail: model.ownFontSize ? "Set here or with ⌘+ and ⌘-." : "From your Ghostty config.") {
                     HStack(spacing: 6) {
                         Text(model.fontSize.map { String(format: "%g pt", $0) } ?? "—")
@@ -212,27 +227,38 @@ struct AppearanceSettingsView: View {
                     }
                 }
                 SettingsDivider()
-                SettingsRow("Theme", detail: "The terminals' colors, and the app's.") {
-                    Menu {
-                        themeItem(nil)
-                        if !model.lightThemes.isEmpty {
-                            Section("Light") { ForEach(model.lightThemes, id: \.self) { themeItem($0) } }
+                SettingsRow("Theme", detail: "The terminals' colors, and the app's. Hover a theme to try it.") {
+                    Button { model.showThemeMenu(from: themeAnchor.view) } label: {
+                        HStack(spacing: 4) {
+                            Text(model.theme ?? "Follow Ghostty")
+                            Image(systemName: "chevron.up.chevron.down").font(.system(size: 8, weight: .semibold))
                         }
-                        if !model.darkThemes.isEmpty {
-                            Section("Dark") { ForEach(model.darkThemes, id: \.self) { themeItem($0) } }
-                        }
-                    } label: {
-                        Text(model.theme ?? "Follow Ghostty").font(.system(size: 12))
                     }
-                    .menuStyle(.borderlessButton)
-                    .tint(look.text)
-                    .fixedSize()
-                    .padding(.horizontal, 8)
-                    .frame(height: 22)
-                    .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .buttonStyle(SettingsButtonStyle())
+                    .background(ViewAnchor(holder: themeAnchor))
                 }
             }
             SettingsSection("Session List") {
+                SettingsRow("Font", detail: look.listFontFamily == nil ? "The system font." : nil) {
+                    FontMenu(selected: look.listFontFamily, followTitle: "System",
+                             families: Self.fontFamilies, select: look.setListFontFamily)
+                }
+                SettingsDivider()
+                SettingsRow("Font size", detail: "The size of a session's name; the rest follows.") {
+                    HStack(spacing: 6) {
+                        Text(String(format: "%g pt", look.listFontSize))
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                        Stepper("Font size", onIncrement: { look.setListFontSize(look.listFontSize + 0.5) },
+                                onDecrement: { look.setListFontSize(look.listFontSize - 0.5) })
+                            .labelsHidden()
+                            .controlSize(.small)
+                        Button("Default") { look.setListFontSize(nil) }
+                            .buttonStyle(SettingsButtonStyle())
+                            .disabled(look.listFontSize == Look.defaultListFontSize)
+                    }
+                }
+                SettingsDivider()
                 SettingsRow("Auto-hide the session list",
                             detail: "It slides in when the mouse rests at the window's left edge.") {
                     Toggle("", isOn: Binding(get: { model.autoHide }, set: { model.setAutoHide($0) }))
@@ -266,9 +292,60 @@ struct AppearanceSettingsView: View {
         }
     }
 
-    /// A theme in the menu, checked when picked; nil to follow Ghostty.
-    private func themeItem(_ name: String?) -> some View {
-        Toggle(name ?? "Follow Ghostty", isOn: Binding(get: { model.theme == name }, set: { _ in model.selectTheme(name) }))
+    /// Every font family on this Mac, for the session list.
+    private static let fontFamilies: [String] = NSFontManager.shared.availableFontFamilies
+        .filter { $0.first != "." }
+        .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+}
+
+/// Holds the view the theme menu pops up under.
+@MainActor
+private final class ViewHolder {
+    weak var view: NSView?
+}
+
+/// Puts an AppKit view behind a SwiftUI one, for AppKit menus to pop up at.
+private struct ViewAnchor: NSViewRepresentable {
+    let holder: ViewHolder
+
+    func makeNSView(context _: Context) -> NSView {
+        let view = NSView()
+        holder.view = view
+        return view
+    }
+
+    func updateNSView(_ view: NSView, context _: Context) {
+        holder.view = view
+    }
+}
+
+/// Picks a font family, or nil to use `followTitle`'s font.
+private struct FontMenu: View {
+    let selected: String?
+    let followTitle: String
+    let families: [String]
+    let select: (String?) -> Void
+
+    var body: some View {
+        let look = Look.shared
+        Menu {
+            item(nil)
+            Divider()
+            ForEach(families, id: \.self) { item($0) }
+        } label: {
+            Text(selected ?? followTitle).font(.system(size: 12))
+        }
+        .menuStyle(.borderlessButton)
+        .tint(look.text)
+        .fixedSize()
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+    }
+
+    /// A family, checked when picked; nil for `followTitle`.
+    private func item(_ family: String?) -> some View {
+        Toggle(family ?? followTitle, isOn: Binding(get: { selected == family }, set: { _ in select(family) }))
     }
 }
 

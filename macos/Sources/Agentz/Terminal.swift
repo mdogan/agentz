@@ -613,6 +613,59 @@ enum GhosttyApp {
         Terminal.setFontSize(nil)
     }
 
+    /// The `UserDefaults` key of the terminals' font family; absent for the
+    /// Ghostty config's.
+    private static let fontFamilyKey = "terminalFontFamily"
+
+    /// The font family every terminal uses, across launches. Nil for the
+    /// Ghostty config's.
+    static var fontFamily: String? {
+        UserDefaults.standard.string(forKey: fontFamilyKey)
+    }
+
+    /// Uses `family` in every terminal from now on, or the Ghostty config's
+    /// when nil.
+    static func setFontFamily(_ family: String?) {
+        UserDefaults.standard.set(family, forKey: fontFamilyKey)
+        showTheme(pickedTheme)
+    }
+
+    /// The font family the Ghostty config sets, if any: its first
+    /// `font-family` line after the last reset.
+    static var configFontFamily: String? {
+        _ = controller
+        var family: String?
+        for line in (userText ?? "").split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1).map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count == 2, parts[0] == "font-family" else { continue }
+            let value = parts[1].trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+            if value.isEmpty { family = nil } else if family == nil { family = value }
+        }
+        return family
+    }
+
+    /// The fixed-pitch font families on this Mac, for picking the
+    /// terminals' font.
+    static let monospacedFamilies: [String] = {
+        let manager = NSFontManager.shared
+        return manager.availableFontFamilies.filter { family in
+            guard family.first != ".", let member = manager.availableMembers(ofFontFamily: family)?.first,
+                  let name = member.first as? String else { return false }
+            return NSFont(name: name, size: 12)?.isFixedPitch == true
+        }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }()
+
+    /// The config the terminals use: ours, then the user's, if any, then
+    /// the picked font family, which replaces the user's.
+    private static func composed(_ user: String?) -> String {
+        var text = defaults
+        if let user { text += "\n" + user }
+        if let family = fontFamily {
+            text += "\nfont-family = \"\"\nfont-family = \"\(family)\""
+        }
+        return text
+    }
+
     /// Uses `name`'s colors in every terminal from now on, or the Ghostty
     /// config's when `nil`.
     static func selectTheme(_ name: String?) {
@@ -625,7 +678,7 @@ enum GhosttyApp {
     static func showTheme(_ name: String?) {
         configIssue = nil
         if let user = themedUserText(name) {
-            let text = defaults + "\n" + user
+            let text = composed(user)
             _ = controller.setTheme(TerminalTheme())
             if controller.updateConfigSource(.generated(text)) {
                 configText = text
@@ -634,9 +687,9 @@ enum GhosttyApp {
             }
             configIssue = controller.lastConfigurationIssue
         }
-        controller.updateConfigSource(.generated(defaults))
+        controller.updateConfigSource(.generated(composed(nil)))
         _ = controller.setTheme(.default)
-        configText = defaults
+        configText = composed(nil)
         usesDefaultTheme = true
     }
 
@@ -652,21 +705,21 @@ enum GhosttyApp {
         }
         // The wrapper writes a config file per load and leaves them behind.
         try? FileManager.default.removeItem(at: TerminalController.managedConfigDirectory)
-        configText = defaults
+        configText = composed(nil)
         let file = userConfigFile()
         userFile = file ?? ""
         userText = file.map(forTerminals)
         guard let user = themedUserText(pickedTheme) else {
-            return TerminalController(configSource: .generated(defaults), theme: .default)
+            return TerminalController(configSource: .generated(composed(nil)), theme: .default)
         }
         // Ours first, so their own settings and keybinds win.
-        let controller = TerminalController(configSource: .generated(defaults + "\n" + user), theme: TerminalTheme())
+        let controller = TerminalController(configSource: .generated(composed(user)), theme: TerminalTheme())
         if let issue = controller.lastConfigurationIssue {
             configIssue = issue
-            controller.updateConfigSource(.generated(defaults))
+            controller.updateConfigSource(.generated(composed(nil)))
             _ = controller.setTheme(.default)
         } else {
-            configText = defaults + "\n" + user
+            configText = composed(user)
             usesDefaultTheme = false
         }
         return controller

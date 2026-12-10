@@ -20,8 +20,20 @@ final class Look {
     @ObservationIgnored private var shownTheme: String?
     @ObservationIgnored private var observation: NSKeyValueObservation?
 
+    /// The session list's font family; nil for the system font.
+    private(set) var listFontFamily: String?
+    /// The session list's text size, as the size of a session's title.
+    /// The rest of its text keeps its size relative to that.
+    private(set) var listFontSize: CGFloat
+    static let defaultListFontSize: CGFloat = 12.5
+    private static let listFontFamilyKey = "sessionListFontFamily"
+    private static let listFontSizeKey = "sessionListFontSize"
+
     init() {
         colors = GhosttyApp.colors(dark: Self.systemIsDark)
+        listFontFamily = UserDefaults.standard.string(forKey: Self.listFontFamilyKey)
+        let size = UserDefaults.standard.double(forKey: Self.listFontSizeKey)
+        listFontSize = size > 0 ? size : Self.defaultListFontSize
         shownTheme = GhosttyApp.pickedTheme
         observation = NSApp.observe(\.effectiveAppearance) { [weak self] _, _ in
             MainActor.assumeIsolated { self?.update() }
@@ -67,6 +79,49 @@ final class Look {
         let dirs = GhosttyApp.themeDirectories
         let names = GhosttyThemes.names(in: dirs)
         if names != themes.map(\.name) { themes = GhosttyThemes.themes(named: names, in: dirs, own: GhosttyThemes.ownDirectories()) }
+    }
+
+    /// Uses `family` in the session list from now on, or the system font
+    /// when nil.
+    func setListFontFamily(_ family: String?) {
+        UserDefaults.standard.set(family, forKey: Self.listFontFamilyKey)
+        listFontFamily = family
+    }
+
+    /// Sets the session list's title size, within 9 to 24 points, or puts
+    /// it back at the default when nil.
+    func setListFontSize(_ points: CGFloat?) {
+        if let points {
+            let size = min(max(points, 9), 24)
+            UserDefaults.standard.set(Double(size), forKey: Self.listFontSizeKey)
+            listFontSize = size
+        } else {
+            UserDefaults.standard.removeObject(forKey: Self.listFontSizeKey)
+            listFontSize = Self.defaultListFontSize
+        }
+    }
+
+    /// A session list font: `size` is its size at the default title size,
+    /// scaled to the one picked, in the picked family.
+    func listFont(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        let points = size * listFontSize / Self.defaultListFontSize
+        guard let family = listFontFamily,
+              let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: Self.fontManagerWeight(weight), size: points)
+        else { return .system(size: points, weight: weight) }
+        return Font(font as CTFont)
+    }
+
+    /// `weight` on NSFontManager's 0 to 15 scale, where 5 is regular.
+    private static func fontManagerWeight(_ weight: Font.Weight) -> Int {
+        switch weight {
+        case .ultraLight, .thin: 2
+        case .light: 3
+        case .medium: 6
+        case .semibold: 8
+        case .bold: 9
+        case .heavy, .black: 11
+        default: 5
+        }
     }
 
     var isDark: Bool { colors.isDark }

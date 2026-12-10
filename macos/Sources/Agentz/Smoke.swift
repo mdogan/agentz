@@ -1575,6 +1575,40 @@ final class SmokeTest {
         }
     }
 
+    /// Settings › Appearance: the session list and the terminals each take
+    /// their own font, kept across launches. Put back as they were after.
+    private func fonts(_ settings: NSWindow, _ controller: SettingsWindowController) async {
+        let look = Look.shared
+        let (listFamily, listSize, termFamily) = (look.listFontFamily, look.listFontSize, GhosttyApp.fontFamily)
+        defer {
+            look.setListFontFamily(listFamily)
+            look.setListFontSize(listSize == Look.defaultListFontSize ? nil : listSize)
+            GhosttyApp.setFontFamily(termFamily)
+        }
+        look.setListFontFamily("Menlo")
+        look.setListFontSize(15)
+        check("the session list takes its own font", look.listFontFamily == "Menlo" && look.listFontSize == 15
+            && UserDefaults.standard.string(forKey: "sessionListFontFamily") == "Menlo")
+        look.setListFontSize(99)
+        check("the session list's font size stays within bounds", look.listFontSize == 24, "\(look.listFontSize)")
+        look.setListFontSize(15)
+
+        let mono = GhosttyApp.monospacedFamilies
+        check("monospaced font families are found", mono.contains("Menlo") && !mono.contains("Helvetica"), "\(mono.prefix(8))")
+        let size = Terminal.fontSize
+        let pick = mono.first { $0 != termFamily && $0 != GhosttyApp.configFontFamily } ?? "Menlo"
+        GhosttyApp.setFontFamily(pick)
+        check("the terminals take their own font", GhosttyApp.fontFamily == pick && GhosttyApp.configIssue == nil,
+              GhosttyApp.configIssue ?? "")
+        check("the session list keeps its font", look.listFontFamily == "Menlo")
+        check("a terminal keeps its font size", await wait(2) { Terminal.fontSize == size },
+              "\(String(describing: size)) → \(String(describing: Terminal.fontSize))")
+        controller.show(.appearance)
+        try? await Task.sleep(for: .milliseconds(400))
+        snapshot("settings-fonts", of: settings)
+        snapshot("list-font")
+    }
+
     /// Agentz › Settings: ⌘, opens it, a shortcut typed in it goes to the
     /// menu and Help › Keyboard Shortcuts, ⌫ removes it, ⌘W closes it.
     private func settings(_ app: AppDelegate) async {
@@ -1600,6 +1634,7 @@ final class SmokeTest {
             try? await Task.sleep(for: .milliseconds(300))
             snapshot("settings-\(tab.rawValue.lowercased())", of: settings)
         }
+        await fonts(settings, controller)
         controller.show(.shortcuts)
         try? await Task.sleep(for: .milliseconds(500))
         snapshot("settings-shortcuts", of: settings)
