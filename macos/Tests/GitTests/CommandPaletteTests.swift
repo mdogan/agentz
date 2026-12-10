@@ -40,7 +40,8 @@ struct CommandPaletteTests {
         let dictation = NSMenuItem(title: "Start Dictation…", action: #selector(PaletteTestTarget.run(_:)), keyEquivalent: "")
         dictation.target = PaletteTestTarget()
         view.addItem(dictation)
-        let commands = PaletteCommand.collect(from: menu, owner: target, excluding: #selector(PaletteTestTarget.palette(_:)))
+        let selector = #selector(PaletteTestTarget.palette(_:))
+        let commands = PaletteCommand.collect(from: menu, owner: target, excluding: selector)
 
         #expect(commands.map(\.title) == ["Split Right", "Sample Theme", "Unavailable"])
         #expect(commands[0].category == "View")
@@ -50,6 +51,9 @@ struct CommandPaletteTests {
         #expect(commands[1].isOn)
         #expect(!commands[2].isEnabled)
         #expect(commands[0].item === split)
+
+        let withoutThemes = PaletteCommand.collect(from: menu, owner: target, excluding: selector, skipping: [themes])
+        #expect(withoutThemes.map(\.title) == ["Split Right", "Unavailable"])
     }
 
     @Test

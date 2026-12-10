@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// Keeps the actual menu item: actions such as selecting a session range
-/// or a theme need its tag or representedObject as their sender.
+/// need its tag or representedObject as their sender.
 @MainActor
 struct PaletteCommand: Identifiable {
     let id: ObjectIdentifier
@@ -23,13 +23,16 @@ struct PaletteCommand: Identifiable {
         isOn = item.state == .on
     }
 
-    /// Refreshes dynamic menus, including themes, and snapshots availability
-    /// before the palette takes the keyboard from the original responder.
-    /// Lists only the app's own commands, the ones targeting `owner`, so
-    /// standard macOS items such as Copy, Hide or Minimize, and the ones
-    /// AppKit adds by itself, stay out.
-    static func collect(from menu: NSMenu, owner: AnyObject, excluding action: Selector) -> [PaletteCommand] {
+    /// Refreshes dynamic menus and snapshots availability before the palette
+    /// takes the keyboard from the original responder. Lists only the app's
+    /// own commands, the ones targeting `owner`, so standard macOS items
+    /// such as Copy, Hide or Minimize, and the ones AppKit adds by itself,
+    /// stay out. Submenus in `skipping`, such as View › Theme, stay out too.
+    static func collect(from menu: NSMenu, owner: AnyObject, excluding action: Selector,
+                        skipping: [NSMenu] = []) -> [PaletteCommand]
+    {
         func visit(_ menu: NSMenu, path: [String]) -> [PaletteCommand] {
+            guard !skipping.contains(where: { $0 === menu }) else { return [] }
             menu.delegate?.menuNeedsUpdate?(menu)
             menu.update()
             // Put the application menu's commands last.
@@ -162,8 +165,10 @@ final class PaletteSheet {
     }
 
     /// All Actions: the app's menu commands.
-    func showCommands(in parent: NSWindow, menu: NSMenu, owner: AnyObject, excluding action: Selector) {
-        let commands = PaletteCommand.collect(from: menu, owner: owner, excluding: action)
+    func showCommands(in parent: NSWindow, menu: NSMenu, owner: AnyObject, excluding action: Selector,
+                      skipping: [NSMenu] = [])
+    {
+        let commands = PaletteCommand.collect(from: menu, owner: owner, excluding: action, skipping: skipping)
         show(in: parent, title: "All Actions") { close in
             PaletteView(
                 title: "All Actions", keys: "⇧⌘P", prompt: "Search commands…", empty: "No matching commands", verb: "run",

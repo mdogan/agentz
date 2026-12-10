@@ -764,7 +764,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let menu = NSApp.mainMenu,
               let parent = NSApp.keyWindow ?? windowController?.window
         else { return }
-        palette.showCommands(in: parent, menu: menu, owner: self, excluding: #selector(showCommandPalette(_:)))
+        // Themes have their own menu and Settings; hundreds of them would
+        // crowd out the commands.
+        palette.showCommands(in: parent, menu: menu, owner: self, excluding: #selector(showCommandPalette(_:)),
+                             skipping: themeMenu.map { [$0] } ?? [])
     }
 
     /// Searches every session, also the ones the list's range and filters
