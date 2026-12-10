@@ -2,7 +2,7 @@ import AgentzCore
 import Foundation
 
 private let msgUsage = """
-usage: agentz msg peers [--all] [--json]
+usage: agentz msg peers [--split] [--all] [--json]
        agentz msg read <peer> [--turns N] [--json]
        agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS] [--json]
        agentz msg inbox [--all] [--thread ID] [--tab ID] [--peek] [--json]
@@ -49,38 +49,69 @@ func runMsgCLI(_ args: [String]) -> Int32 {
 
 private func cmdPeers(_ args: [String]) throws {
     var all = false
+    var splitOnly = false
     var asJSON = false
     for arg in args {
         switch arg {
         case "--all", "-a": all = true
+        case "--split", "-s": splitOnly = true
         case "--json": asJSON = true
         case "-h", "--help":
-            print("usage: agentz msg peers [--all] [--json]")
+            print("usage: agentz msg peers [--split] [--all] [--json]")
             return
         default:
             throw MsgCLIError("unknown option '\(arg)'")
         }
     }
     let cwd = FileManager.default.currentDirectoryPath
-    let repo = all ? nil : repoKey(cwd)
-    let peers = try mailboxListPeers(repo, all)
+    let selfId = ProcessInfo.processInfo.environment[mailboxTabIdEnv()]
+    let allPeers = try mailboxListPeers(nil, true)
+    let mySplit = selfId.flatMap { id in allPeers.first { $0.tabId == id }?.splitGroup }
+    let peers: [Peer]
+    if splitOnly {
+        guard let mySplit else {
+            if asJSON {
+                printJSON([])
+            } else {
+                print("This tab is not sharing a split screen.")
+            }
+            return
+        }
+        peers = allPeers.filter { $0.splitGroup == mySplit }
+    } else if all {
+        peers = allPeers
+    } else {
+        let repo = repoKey(cwd)
+        peers = allPeers.filter { $0.repoRoot == repo || (mySplit != nil && $0.splitGroup == mySplit) }
+    }
     if asJSON {
-        printJSON(peers.map(peerDict))
+        printJSON(peers.map { peerDict($0, callerSplit: mySplit) })
         return
     }
     if peers.isEmpty {
         print(all ? "No running agentz peers." : "No running agentz peers in this repo. Try `agentz msg peers --all`.")
         return
     }
-    let selfId = ProcessInfo.processInfo.environment[mailboxTabIdEnv()]
-    var rows: [[String]] = [["", "ID", "AGENT", "STATUS", "BRANCH", "TITLE"]]
+    let showSplit = peers.contains { $0.splitGroup != nil }
+    var rows: [[String]] = showSplit
+        ? [["", "ID", "AGENT", "STATUS", "SPLIT", "BRANCH", "TITLE"]]
+        : [["", "ID", "AGENT", "STATUS", "BRANCH", "TITLE"]]
     for p in peers {
         let mark = p.tabId == selfId ? "*" : ""
         let id = String(p.tabId.prefix(8))
         let status = peerStatusLabel(p.status)
         let branch = p.branch ?? "-"
         let title = p.action.map { "\(p.title) (\($0))" } ?? p.title
-        rows.append([mark, id, p.agent.name, status, branch, title])
+        if showSplit {
+            let splitLabel: String = if let g = p.splitGroup {
+                g == mySplit ? "same" : "other"
+            } else {
+                "-"
+            }
+            rows.append([mark, id, p.agent.name, status, splitLabel, branch, title])
+        } else {
+            rows.append([mark, id, p.agent.name, status, branch, title])
+        }
     }
     printTable(rows)
 }
@@ -430,7 +461,7 @@ private func deliveryLabel(_ mode: DeliveryMode) -> String {
     }
 }
 
-private func peerDict(_ p: Peer) -> [String: Any] {
+private func peerDict(_ p: Peer, callerSplit: String? = nil) -> [String: Any] {
     var d: [String: Any] = [
         "tab_id": p.tabId,
         "app_pid": p.appPid,
@@ -440,10 +471,12 @@ private func peerDict(_ p: Peer) -> [String: Any] {
         "repo_root": p.repoRoot,
         "status": peerStatusLabel(p.status),
         "updated_at": p.updatedAt,
+        "same_split": callerSplit != nil && p.splitGroup == callerSplit,
     ]
     if let sessionId = p.sessionId { d["session_id"] = sessionId }
     if let branch = p.branch { d["branch"] = branch }
     if let action = p.action { d["action"] = action }
+    if let splitGroup = p.splitGroup { d["split_group"] = splitGroup }
     return d
 }
 

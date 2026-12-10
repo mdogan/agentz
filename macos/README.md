@@ -119,7 +119,7 @@ The **Git** menu works on the git tab in the focused pane, or else on the Change
 **Agent messaging.** Open Claude, Codex and Antigravity tabs can inspect and message each other through the `agentz msg` CLI, backed by a local SQLite mailbox at `/tmp/agentz-$UID/mailbox.db` (override with `AGENTZ_MAILBOX_DB`). Each launched tab receives `$AGENTZ_TAB_ID` automatically so `agentz msg` knows which peer is calling.
 
 - Run `agentz msg install` once (after `make link`) to install the `agentz-messaging` skill for Claude Code, Codex and Antigravity (`agentz msg uninstall` removes it).
-- `agentz msg peers [--all]` lists running peers (scoped to the current repository and its worktrees by default). Right-click a running agent in the sidebar and pick **Copy Peer ID** to copy its short ID.
+- `agentz msg peers [--split] [--all]` lists running peers (scoped to the current repository and its worktrees by default, plus any peers sharing your split screen; `--split` shows only split-mates). Peers in the same split are marked `same` in the `SPLIT` column and preferred when resolving names. Right-click a running agent in the sidebar and pick **Copy Peer ID** to copy its short ID.
 - `agentz msg read <peer> [--turns N]` reads a peer's recent turns from its transcript without interrupting it.
 - `agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS]` sends a message (or reads from stdin). `<peer>` matches a tab ID prefix, session ID prefix, agent name (`claude`, `codex`, `antigravity`/`agy`), branch, or title substring.
 - `agentz msg inbox` reads unread messages addressed to the current tab; `agentz msg board post|read` shares notes on a per-repo board without waking peers.

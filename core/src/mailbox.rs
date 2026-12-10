@@ -121,6 +121,10 @@ pub struct Peer {
     pub status: PeerStatus,
     pub action: Option<String>,
     pub updated_at: i64,
+    /// Shared identifier for tabs currently in the same split pane group.
+    #[uniffi(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_group: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
@@ -277,7 +281,8 @@ fn open_db(path: Option<&Path>) -> Result<Connection> {
                  branch      TEXT,
                  status      TEXT NOT NULL,
                  action      TEXT,
-                 updated_at  INTEGER NOT NULL
+                 updated_at  INTEGER NOT NULL,
+                 split_group TEXT
              );
              CREATE INDEX IF NOT EXISTS idx_peers_repo ON peers(repo_root);
              CREATE INDEX IF NOT EXISTS idx_peers_pid ON peers(app_pid);
@@ -305,9 +310,30 @@ fn open_db(path: Option<&Path>) -> Result<Connection> {
                  after_msg_id INTEGER NOT NULL
              );",
         )?;
+        ensure_peers_split_column(&conn)?;
         cache.insert(resolved);
     }
     Ok(conn)
+}
+
+/// Upgrades an existing `peers` table created before `split_group` was added.
+fn ensure_peers_split_column(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(peers)")?;
+    let has_split = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(|r| r.ok())
+        .any(|name| name == "split_group");
+    if !has_split {
+        match conn.execute("ALTER TABLE peers ADD COLUMN split_group TEXT", []) {
+            Ok(_) => {}
+            Err(e)
+                if e.to_string()
+                    .to_ascii_lowercase()
+                    .contains("duplicate column") => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn pid_alive(pid: u32) -> bool {
@@ -367,8 +393,8 @@ pub fn sync_peers(db_path: Option<&Path>, app_pid: u32, peers: &[Peer]) -> Resul
     {
         let mut upsert = tx.prepare(
             "INSERT INTO peers
-                (tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                (tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at, split_group)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(tab_id) DO UPDATE SET
                 app_pid = excluded.app_pid,
                 agent = excluded.agent,
@@ -379,7 +405,8 @@ pub fn sync_peers(db_path: Option<&Path>, app_pid: u32, peers: &[Peer]) -> Resul
                 branch = excluded.branch,
                 status = excluded.status,
                 action = excluded.action,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                split_group = excluded.split_group",
         )?;
         for peer in peers {
             upsert.execute(params![
@@ -398,6 +425,7 @@ pub fn sync_peers(db_path: Option<&Path>, app_pid: u32, peers: &[Peer]) -> Resul
                 } else {
                     now
                 },
+                peer.split_group,
             ])?;
         }
     }
@@ -424,6 +452,7 @@ fn peer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
         status: PeerStatus::parse(&status),
         action: row.get(9)?,
         updated_at: row.get(10)?,
+        split_group: row.get(11)?,
     })
 }
 
@@ -453,7 +482,7 @@ fn load_peers(conn: &Connection, repo_root: Option<&Path>, include_all: bool) ->
     let mut out = Vec::new();
     if !include_all && let Some(repo) = repo_root {
         let mut stmt = conn.prepare(
-            "SELECT tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at
+            "SELECT tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at, split_group
              FROM peers
              WHERE repo_root = ?1
              ORDER BY agent ASC, tab_id ASC",
@@ -466,7 +495,7 @@ fn load_peers(conn: &Connection, repo_root: Option<&Path>, include_all: bool) ->
     }
 
     let mut stmt = conn.prepare(
-        "SELECT tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at
+        "SELECT tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at, split_group
          FROM peers
          ORDER BY repo_root ASC, agent ASC, tab_id ASC",
     )?;
@@ -489,7 +518,7 @@ pub fn list_peers(
 
 fn peer_by_tab_id(conn: &Connection, tab_id: &str) -> Result<Option<Peer>> {
     conn.query_row(
-        "SELECT tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at
+        "SELECT tab_id, app_pid, agent, session_id, title, cwd, repo_root, branch, status, action, updated_at, split_group
          FROM peers
          WHERE tab_id = ?1",
         [tab_id],
@@ -517,146 +546,134 @@ fn format_candidates(matches: &[&Peer]) -> String {
         .join("\n")
 }
 
-fn match_peer_in<'a>(
-    peers: &'a [Peer],
-    target: &str,
-    caller_tab_id: Option<&str>,
+fn pick_unique<'a>(
+    scopes: &[Vec<&'a Peer>],
+    ambiguous_label: &str,
+    predicate: impl Fn(&Peer) -> bool,
 ) -> Result<Option<&'a Peer>> {
-    let needle = target.trim();
-    let lower = needle.to_ascii_lowercase();
-
-    // 1. Exact tab_id match.
-    if let Some(p) = peers.iter().find(|p| p.tab_id == needle) {
-        return Ok(Some(p));
-    }
-
-    // 2. Unique tab_id prefix match (require >= 4 chars so short words like "add"
-    // or "a" don't accidentally match hex UUID prefixes).
-    if needle.len() >= 4 {
-        let by_tab_prefix: Vec<&Peer> = peers
-            .iter()
-            .filter(|p| p.tab_id.to_ascii_lowercase().starts_with(&lower))
-            .collect();
-        if by_tab_prefix.len() == 1 {
-            return Ok(Some(by_tab_prefix[0]));
+    for scope in scopes {
+        let matches: Vec<&Peer> = scope.iter().copied().filter(|p| predicate(p)).collect();
+        if matches.len() == 1 {
+            return Ok(Some(matches[0]));
         }
-        if by_tab_prefix.len() > 1 {
-            bail!(
-                "ambiguous peer prefix '{needle}':\n{}",
-                format_candidates(&by_tab_prefix)
-            );
+        if matches.len() > 1 {
+            bail!("{ambiguous_label}:\n{}", format_candidates(&matches));
         }
     }
-
-    // 3. Exact or unique prefix match (>= 4 chars) on session_id.
-    if let Some(p) = peers
-        .iter()
-        .find(|p| p.session_id.as_deref() == Some(needle))
-    {
-        return Ok(Some(p));
-    }
-    if needle.len() >= 4 {
-        let by_session_prefix: Vec<&Peer> = peers
-            .iter()
-            .filter(|p| {
-                p.session_id
-                    .as_deref()
-                    .is_some_and(|s| s.to_ascii_lowercase().starts_with(&lower))
-            })
-            .collect();
-        if by_session_prefix.len() == 1 {
-            return Ok(Some(by_session_prefix[0]));
-        }
-        if by_session_prefix.len() > 1 {
-            bail!(
-                "ambiguous session prefix '{needle}':\n{}",
-                format_candidates(&by_session_prefix)
-            );
-        }
-    }
-
-    // For fuzzy selectors (agent / branch / title), prefer peers other than the caller.
-    let others: Vec<&Peer> = peers
-        .iter()
-        .filter(|p| caller_tab_id != Some(p.tab_id.as_str()))
-        .collect();
-
-    // 4. Agent name match (`claude`, `codex`, `antigravity`, `agy`).
-    let by_agent: Vec<&Peer> = others
-        .iter()
-        .copied()
-        .filter(|p| agent_matches_selector(p.agent, needle))
-        .collect();
-    if by_agent.len() == 1 {
-        return Ok(Some(by_agent[0]));
-    }
-    if by_agent.len() > 1 {
-        bail!(
-            "multiple '{needle}' peers are running; specify a tab ID prefix:\n{}",
-            format_candidates(&by_agent)
-        );
-    }
-
-    // 5. Exact branch name match.
-    let by_branch: Vec<&Peer> = others
-        .iter()
-        .copied()
-        .filter(|p| p.branch.as_deref().is_some_and(|b| b == needle))
-        .collect();
-    if by_branch.len() == 1 {
-        return Ok(Some(by_branch[0]));
-    }
-    if by_branch.len() > 1 {
-        bail!(
-            "multiple peers on branch '{needle}'; specify a tab ID prefix:\n{}",
-            format_candidates(&by_branch)
-        );
-    }
-
-    // 6. Case-insensitive title substring match.
-    let by_title: Vec<&Peer> = others
-        .iter()
-        .copied()
-        .filter(|p| p.title.to_ascii_lowercase().contains(&lower))
-        .collect();
-    if by_title.len() == 1 {
-        return Ok(Some(by_title[0]));
-    }
-    if by_title.len() > 1 {
-        bail!(
-            "multiple peers match title '{needle}'; specify a tab ID prefix:\n{}",
-            format_candidates(&by_title)
-        );
-    }
-
     Ok(None)
 }
 
 /// Resolves a target selector (tab ID, prefix, session ID, agent name, branch,
-/// or title substring) to a single peer. Checks `repo_root` first when given,
-/// then falls back to all active peers.
+/// or title substring) to a single peer. Matches by specificity first, and
+/// within each specificity tier prefers split-mates, then same repo, then all
+/// active peers (so e.g. a real `codex` peer in the repo beats a split-mate
+/// Claude tab titled "codex review").
 pub fn resolve_peer(
     db_path: Option<&Path>,
     target: &str,
     caller_tab_id: Option<&str>,
     repo_root: Option<&Path>,
 ) -> Result<Peer> {
-    let target = target.trim();
-    if target.is_empty() {
+    let needle = target.trim();
+    if needle.is_empty() {
         bail!("peer target cannot be empty");
     }
+    let lower = needle.to_ascii_lowercase();
     let conn = open_db(db_path)?;
-    if let Some(repo) = repo_root {
-        let local = load_peers(&conn, Some(repo), false)?;
-        if let Some(found) = match_peer_in(&local, target, caller_tab_id)? {
-            return Ok(found.clone());
-        }
-    }
     let all = load_peers(&conn, None, true)?;
-    if let Some(found) = match_peer_in(&all, target, caller_tab_id)? {
-        return Ok(found.clone());
+
+    let caller_split = caller_tab_id.and_then(|id| {
+        all.iter()
+            .find(|p| p.tab_id == id)
+            .and_then(|p| p.split_group.clone())
+    });
+
+    let mut id_scopes: Vec<Vec<&Peer>> = Vec::with_capacity(3);
+    if let Some(group) = caller_split.as_deref() {
+        id_scopes.push(
+            all.iter()
+                .filter(|p| p.split_group.as_deref() == Some(group))
+                .collect(),
+        );
     }
-    bail!("no running peer matches '{target}'. Run `agentz msg peers --all` to list active tabs.")
+    if let Some(repo) = repo_root {
+        id_scopes.push(all.iter().filter(|p| p.repo_root == repo).collect());
+    }
+    id_scopes.push(all.iter().collect());
+
+    // 1. Exact tab_id match.
+    if let Some(p) = all.iter().find(|p| p.tab_id == needle) {
+        return Ok(p.clone());
+    }
+
+    // 2. Unique tab_id prefix match (>= 4 chars).
+    if needle.len() >= 4
+        && let Some(p) = pick_unique(
+            &id_scopes,
+            &format!("ambiguous peer prefix '{needle}'"),
+            |p| p.tab_id.to_ascii_lowercase().starts_with(&lower),
+        )?
+    {
+        return Ok(p.clone());
+    }
+
+    // 3. Exact or unique prefix match (>= 4 chars) on session_id.
+    if let Some(p) = all.iter().find(|p| p.session_id.as_deref() == Some(needle)) {
+        return Ok(p.clone());
+    }
+    if needle.len() >= 4
+        && let Some(p) = pick_unique(
+            &id_scopes,
+            &format!("ambiguous session prefix '{needle}'"),
+            |p| {
+                p.session_id
+                    .as_deref()
+                    .is_some_and(|s| s.to_ascii_lowercase().starts_with(&lower))
+            },
+        )?
+    {
+        return Ok(p.clone());
+    }
+
+    // Fuzzy selectors (agent / branch / title) exclude the caller.
+    let fuzzy_scopes: Vec<Vec<&Peer>> = id_scopes
+        .into_iter()
+        .map(|scope| {
+            scope
+                .into_iter()
+                .filter(|p| caller_tab_id != Some(p.tab_id.as_str()))
+                .collect()
+        })
+        .collect();
+
+    // 4. Agent name match (`claude`, `codex`, `antigravity`, `agy`).
+    if let Some(p) = pick_unique(
+        &fuzzy_scopes,
+        &format!("multiple '{needle}' peers are running; specify a tab ID prefix"),
+        |p| agent_matches_selector(p.agent, needle),
+    )? {
+        return Ok(p.clone());
+    }
+
+    // 5. Exact branch name match.
+    if let Some(p) = pick_unique(
+        &fuzzy_scopes,
+        &format!("multiple peers on branch '{needle}'; specify a tab ID prefix"),
+        |p| p.branch.as_deref().is_some_and(|b| b == needle),
+    )? {
+        return Ok(p.clone());
+    }
+
+    // 6. Case-insensitive title substring match.
+    if let Some(p) = pick_unique(
+        &fuzzy_scopes,
+        &format!("multiple peers match title '{needle}'; specify a tab ID prefix"),
+        |p| p.title.to_ascii_lowercase().contains(&lower),
+    )? {
+        return Ok(p.clone());
+    }
+
+    bail!("no running peer matches '{needle}'. Run `agentz msg peers --all` to list active tabs.")
 }
 
 fn sender_label(conn: &Connection, from_tab_id: Option<&str>, fallback: Option<&str>) -> String {
@@ -1127,6 +1144,8 @@ pub fn tab_message_counts(
 
 /// Returns true if `tab_id` is currently registered by another live agentz
 /// process, so a second window restoring the same saved state can mint a new ID.
+/// Uses a short 50ms busy timeout so calling it during tab restore never stalls
+/// the UI thread.
 pub fn tab_id_in_use(db_path: Option<&Path>, tab_id: &str, app_pid: u32) -> bool {
     let resolved = db_path
         .map(Path::to_path_buf)
@@ -1134,9 +1153,13 @@ pub fn tab_id_in_use(db_path: Option<&Path>, tab_id: &str, app_pid: u32) -> bool
     if !resolved.exists() {
         return false;
     }
-    let Ok(conn) = open_db(Some(&resolved)) else {
+    let Ok(conn) = Connection::open_with_flags(
+        &resolved,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
         return false;
     };
+    let _ = conn.busy_timeout(Duration::from_millis(50));
     let owner: Option<i64> = conn
         .query_row(
             "SELECT app_pid FROM peers WHERE tab_id = ?1",
@@ -1195,9 +1218,10 @@ When running inside `agentz`, your session has `$AGENTZ_TAB_ID` set and can talk
 
 ## Commands
 
-- **List peers** (current repo & worktrees by default; `--all` for all repos):
+- **List peers** (current repo & worktrees by default; `--split` for your current split screen, `--all` for all repos):
   ```sh
   agentz msg peers
+  agentz msg peers --split
   agentz msg peers --all
   ```
 - **Read a peer's recent turns** without interrupting it:
@@ -1223,7 +1247,7 @@ When running inside `agentz`, your session has `$AGENTZ_TAB_ID` set and can talk
   agentz msg board read
   ```
 
-`<peer>` can be a tab ID prefix (4+ chars), session ID prefix (4+ chars), agent name (`claude`, `codex`, `antigravity`/`agy`), branch name, or title substring.
+`<peer>` can be a tab ID prefix (4+ chars), session ID prefix (4+ chars), agent name (`claude`, `codex`, `antigravity`/`agy`), branch name, or title substring. Peers sharing your split screen are marked `same` in the `SPLIT` column and preferred when resolving names.
 
 ## Safety
 
@@ -1306,6 +1330,7 @@ mod tests {
             status: PeerStatus::Idle,
             action: None,
             updated_at: now_secs(),
+            split_group: None,
         }
     }
 
@@ -1683,5 +1708,99 @@ mod tests {
         )
         .unwrap();
         assert!(!w4.hop_limit_reached);
+    }
+
+    #[test]
+    fn split_group_prefers_split_mate_and_migrates_old_schema() {
+        let db = temp_db();
+        let pid = std::process::id();
+
+        // Simulate an older DB whose `peers` table lacks `split_group`.
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE peers (
+                     tab_id      TEXT PRIMARY KEY,
+                     app_pid     INTEGER NOT NULL,
+                     agent       TEXT NOT NULL,
+                     session_id  TEXT,
+                     title       TEXT NOT NULL,
+                     cwd         TEXT NOT NULL,
+                     repo_root   TEXT NOT NULL,
+                     branch      TEXT,
+                     status      TEXT NOT NULL,
+                     action      TEXT,
+                     updated_at  INTEGER NOT NULL
+                 );",
+            )
+            .unwrap();
+        }
+
+        let mut me = sample_peer(
+            "1111aaaa",
+            Agent::Antigravity,
+            "/repo/a",
+            Some("main"),
+            "Me",
+        );
+        me.split_group = Some(format!("{pid}:shown"));
+        let mut split_claude = sample_peer(
+            "2222bbbb",
+            Agent::Claude,
+            "/repo/a",
+            Some("main"),
+            "codex review",
+        );
+        split_claude.split_group = Some(format!("{pid}:shown"));
+        let other_claude = sample_peer(
+            "3333cccc",
+            Agent::Claude,
+            "/repo/a",
+            Some("other"),
+            "Other tab",
+        );
+        let repo_codex = sample_peer("4444dddd", Agent::Codex, "/repo/a", Some("main"), "Backend");
+
+        sync_peers(
+            Some(&db),
+            pid,
+            &[me, split_claude, other_claude, repo_codex],
+        )
+        .unwrap();
+
+        // Two Claude tabs exist in /repo/a, so `claude` prefers the split-mate.
+        let picked = resolve_peer(
+            Some(&db),
+            "claude",
+            Some("1111aaaa"),
+            Some(Path::new("/repo/a")),
+        )
+        .unwrap();
+        assert_eq!(picked.tab_id, "2222bbbb");
+        assert_eq!(
+            picked.split_group.as_deref(),
+            Some(format!("{pid}:shown").as_str())
+        );
+
+        // Agent-name match in repo beats title-substring ("codex review") in split.
+        let codex = resolve_peer(
+            Some(&db),
+            "codex",
+            Some("1111aaaa"),
+            Some(Path::new("/repo/a")),
+        )
+        .unwrap();
+        assert_eq!(codex.tab_id, "4444dddd");
+
+        // Explicit ID prefix still resolves the non-split peer.
+        let explicit = resolve_peer(
+            Some(&db),
+            "3333",
+            Some("1111aaaa"),
+            Some(Path::new("/repo/a")),
+        )
+        .unwrap();
+        assert_eq!(explicit.tab_id, "3333cccc");
+        assert_eq!(explicit.split_group, None);
     }
 }

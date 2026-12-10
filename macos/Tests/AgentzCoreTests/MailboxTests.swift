@@ -41,7 +41,8 @@ final class MailboxTests: XCTestCase {
             branch: "main",
             status: .idle,
             action: nil,
-            updatedAt: now
+            updatedAt: now,
+            splitGroup: "\(pid):shown"
         )
         let codex = Peer(
             tabId: "bbbb2222",
@@ -54,12 +55,14 @@ final class MailboxTests: XCTestCase {
             branch: "fix/jwt",
             status: .idle,
             action: nil,
-            updatedAt: now
+            updatedAt: now,
+            splitGroup: "\(pid):shown"
         )
 
         try mailboxSyncPeers(pid, [claude, codex])
         let listed = try mailboxListPeers(repo, false)
         XCTAssertEqual(listed.count, 2)
+        XCTAssertEqual(listed[0].splitGroup, "\(pid):shown")
 
         let sent = try mailboxSend(
             "codex",

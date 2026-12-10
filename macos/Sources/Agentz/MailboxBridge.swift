@@ -70,12 +70,24 @@ final class MailboxBridge {
         let branch: String?
         let status: PeerStatus
         let action: String?
+        let splitGroup: String?
     }
 
-    func tick(tabs: [Tab], sessions: [Session], waiting: [ObjectIdentifier: String]) {
+    func tick(
+        tabs: [Tab],
+        sessions: [Session],
+        waiting: [ObjectIdentifier: String],
+        splitGroups: [String: String] = [:]
+    ) {
         guard enabled else { return }
         let now = Date()
-        syncPeersIfNeeded(tabs: tabs, sessions: sessions, waiting: waiting, now: now)
+        syncPeersIfNeeded(
+            tabs: tabs,
+            sessions: sessions,
+            waiting: waiting,
+            splitGroups: splitGroups,
+            now: now
+        )
         updateIdleTracking(tabs: tabs, now: now)
         pollWakesIfNeeded(tabs: tabs, now: now)
     }
@@ -164,6 +176,7 @@ final class MailboxBridge {
         tabs: [Tab],
         sessions: [Session],
         waiting: [ObjectIdentifier: String],
+        splitGroups: [String: String],
         now: Date
     ) {
         guard !syncInFlight else { return }
@@ -188,6 +201,7 @@ final class MailboxBridge {
                 .idle
             }
             let repo = repoRoot(for: tab.cwd)
+            let splitGroup = splitGroups[tab.tabId].map { "\(appPid):\($0)" }
             snapshots.append(PeerSnapshot(
                 tabId: tab.tabId,
                 agent: agentKey.agent,
@@ -197,7 +211,8 @@ final class MailboxBridge {
                 repoRoot: repo,
                 branch: branch,
                 status: status,
-                action: action
+                action: action,
+                splitGroup: splitGroup
             ))
             peers.append(Peer(
                 tabId: tab.tabId,
@@ -210,7 +225,8 @@ final class MailboxBridge {
                 branch: branch,
                 status: status,
                 action: action,
-                updatedAt: ts
+                updatedAt: ts,
+                splitGroup: splitGroup
             ))
         }
 

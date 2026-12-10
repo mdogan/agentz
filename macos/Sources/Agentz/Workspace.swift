@@ -490,6 +490,25 @@ final class Workspace {
         return String(tab.tabId.prefix(8))
     }
 
+    private func currentSplitGroups() -> [String: String] {
+        var groups: [String: String] = [:]
+        if panes.isSplit {
+            for key in panes.keys.compactMap(\.self) {
+                if let tab = tabs.first(where: { $0.shows(key) && $0.isRunning }) {
+                    groups[tab.tabId] = "shown"
+                }
+            }
+        }
+        for (i, layout) in hiddenSplits.enumerated() {
+            for key in layout.keys.compactMap(\.self) {
+                if let tab = tabs.first(where: { $0.shows(key) && $0.isRunning }) {
+                    groups[tab.tabId] = "hidden-\(i)"
+                }
+            }
+        }
+        return groups
+    }
+
     private func syncMessageCounts() {
         var mapped: [SessionKey: TabMessageCounts] = [:]
         for tab in tabs where tab.isRunning {
@@ -769,7 +788,7 @@ final class Workspace {
         }
         endSnoozes()
         continueAfterLimits()
-        mailbox.tick(tabs: tabs, sessions: sessions, waiting: waiting)
+        mailbox.tick(tabs: tabs, sessions: sessions, waiting: waiting, splitGroups: currentSplitGroups())
         syncMessageCounts()
         if status != nil, Date().timeIntervalSince(statusAt) > 6 { status = nil }
         if Date().timeIntervalSince(now) >= 10 { now = Date() }
