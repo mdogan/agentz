@@ -1,4 +1,4 @@
-// Agentz › Settings… (⌘,): general preferences and keyboard shortcuts.
+// Agentz › Settings… (⌘,): preferences, in tabs, and keyboard shortcuts.
 
 import AgentzCore
 import AppKit
@@ -7,8 +7,8 @@ import SwiftUI
 
 // MARK: - General
 
-/// What the General tab shows. Read again each time the window comes to
-/// the front, since the menus change the same settings.
+/// What the General, Appearance and Agents tabs show. Read again each time
+/// the window comes to the front, since the menus change the same settings.
 @MainActor
 @Observable
 final class GeneralSettings {
@@ -96,6 +96,7 @@ final class GeneralSettings {
     }
 }
 
+/// The General tab: projects, the editor and notifications.
 struct GeneralSettingsView: View {
     let model: GeneralSettings
     @State private var recentProjectsLimitText = ""
@@ -103,148 +104,71 @@ struct GeneralSettingsView: View {
 
     var body: some View {
         let look = Look.shared
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                SettingsSection("Projects") {
-                    SettingsRow("Projects root folder", detail: "Always shown below Home in New Shell and new agent pickers. Git repos inside it can be found by typing in the picker.") {
-                        HStack(spacing: 6) {
-                            Text(model.projectsRootDir.map(tilde) ?? "Not set")
-                                .font(.system(size: 12))
-                                .foregroundStyle(model.projectsRootDir == nil ? look.secondary : look.text)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: 160, alignment: .trailing)
-                                .help(model.projectsRootDir.map(tilde) ?? "")
-                            Button("Choose…") { model.chooseProjectsRootDir() }
+        SettingsPage {
+            SettingsSection("Projects") {
+                SettingsRow("Projects root folder", detail: "Always shown below Home in New Shell and new agent pickers. Git repos inside it can be found by typing in the picker.") {
+                    HStack(spacing: 6) {
+                        Text(model.projectsRootDir.map(tilde) ?? "Not set")
+                            .font(.system(size: 12))
+                            .foregroundStyle(model.projectsRootDir == nil ? look.secondary : look.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(maxWidth: 160, alignment: .trailing)
+                            .help(model.projectsRootDir.map(tilde) ?? "")
+                        Button("Choose…") { model.chooseProjectsRootDir() }
+                            .buttonStyle(SettingsButtonStyle())
+                        if model.projectsRootDir != nil {
+                            Button("Clear") { model.setProjectsRootDir(nil) }
                                 .buttonStyle(SettingsButtonStyle())
-                            if model.projectsRootDir != nil {
-                                Button("Clear") { model.setProjectsRootDir(nil) }
-                                    .buttonStyle(SettingsButtonStyle())
-                            }
-                        }
-                    }
-                    SettingsDivider()
-                    SettingsRow("Recent projects", detail: "Maximum number of recent projects to keep. Oldest entries are removed first.") {
-                        HStack(spacing: 6) {
-                            TextField("Recent projects", text: $recentProjectsLimitText)
-                                .focused($editingRecentProjectsLimit)
-                                .onSubmit { saveRecentProjectsLimit() }
-                                .frame(width: 50)
-                                .multilineTextAlignment(.trailing)
-                                .textFieldStyle(.roundedBorder)
-                                .controlSize(.small)
-                            Stepper("Recent projects", value: Binding(
-                                get: { model.recentProjectsLimit },
-                                set: { model.setRecentProjectsLimit($0) }
-                            ), in: 1...Int.max)
-                                .labelsHidden()
-                                .controlSize(.small)
                         }
                     }
                 }
-                SettingsSection("Editor") {
-                    SettingsRow("Default editor", detail: "Used when opening folders and repositories in an editor.") {
-                        Menu {
-                            ForEach(DefaultEditor.allCases) { editor in
-                                Toggle(editor.menuTitle, isOn: Binding(
-                                    get: { EditorSettings.shared.editor == editor },
-                                    set: { _ in EditorSettings.shared.set(editor) }
-                                ))
-                            }
-                        } label: {
-                            Text(EditorSettings.shared.editor.menuTitle).font(.system(size: 12))
-                        }
-                        .menuStyle(.borderlessButton)
-                        .tint(look.text)
-                        .fixedSize()
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    }
-                }
-                SettingsSection("Session List") {
-                    SettingsRow("Auto-hide the session list",
-                                detail: "It slides in when the mouse rests at the window's left edge.") {
-                        Toggle("", isOn: Binding(get: { model.autoHide }, set: { model.setAutoHide($0) }))
-                            .toggleStyle(.switch)
+                SettingsDivider()
+                SettingsRow("Recent projects", detail: "Maximum number of recent projects to keep. Oldest entries are removed first.") {
+                    HStack(spacing: 6) {
+                        TextField("Recent projects", text: $recentProjectsLimitText)
+                            .focused($editingRecentProjectsLimit)
+                            .onSubmit { saveRecentProjectsLimit() }
+                            .frame(width: 50)
+                            .multilineTextAlignment(.trailing)
+                            .textFieldStyle(.roundedBorder)
                             .controlSize(.small)
+                        Stepper("Recent projects", value: Binding(
+                            get: { model.recentProjectsLimit },
+                            set: { model.setRecentProjectsLimit($0) }
+                        ), in: 1...Int.max)
                             .labelsHidden()
-                    }
-                }
-                SettingsSection("Buttons") {
-                    let hidden = StartButtons.shared.hidden
-                    ForEach(StartButtons.all, id: \.self) { agent in
-                        SettingsRow(agent.displayName, detail: buttonDetail(agent)) {
-                            Toggle("", isOn: Binding(get: { !hidden.contains(agent) },
-                                                     set: { StartButtons.shared.set(agent, shown: $0) }))
-                                .toggleStyle(.switch)
-                                .controlSize(.small)
-                                .labelsHidden()
-                        }
-                    }
-                }
-                SettingsSection("Terminal") {
-                    SettingsRow("Font size", detail: model.ownFontSize ? "Set here or with ⌘+ and ⌘-." : "From your Ghostty config.") {
-                        HStack(spacing: 6) {
-                            Text(model.fontSize.map { String(format: "%g pt", $0) } ?? "—")
-                                .font(.system(size: 12))
-                                .monospacedDigit()
-                            Stepper("Font size", onIncrement: { model.changeFontSize(by: 1) },
-                                    onDecrement: { model.changeFontSize(by: -1) })
-                                .labelsHidden()
-                                .controlSize(.small)
-                                .disabled(model.fontSize == nil)
-                            Button("Use Ghostty's") { model.resetFontSize() }
-                                .buttonStyle(SettingsButtonStyle())
-                                .disabled(!model.ownFontSize)
-                        }
-                    }
-                    SettingsDivider()
-                    SettingsRow("Theme", detail: "The terminals' colors, and the app's.") {
-                        Menu {
-                            themeItem(nil)
-                            if !model.lightThemes.isEmpty {
-                                Section("Light") { ForEach(model.lightThemes, id: \.self) { themeItem($0) } }
-                            }
-                            if !model.darkThemes.isEmpty {
-                                Section("Dark") { ForEach(model.darkThemes, id: \.self) { themeItem($0) } }
-                            }
-                        } label: {
-                            Text(model.theme ?? "Follow Ghostty").font(.system(size: 12))
-                        }
-                        .menuStyle(.borderlessButton)
-                        .tint(look.text)
-                        .fixedSize()
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    }
-                }
-                SettingsSection("Notifications") {
-                    SettingsRow("Notifications", detail: "When a session finishes or needs you while you are away.") {
-                        Button("Open System Settings…") { model.actions.notificationSettings() }
-                            .buttonStyle(SettingsButtonStyle())
-                    }
-                }
-                SettingsSection("Status Line") {
-                    ForEach([
-                        (Agent.claude, "Gives agentz Claude's rate limits and context window size from a claude you start by hand."),
-                        (Agent.antigravity, "Gives agentz Antigravity's rate limits, model and context from an agy you start by hand."),
-                    ], id: \.0) { agent, detail in
-                        SettingsRow(agent.displayName, detail: detail) {
-                            HStack(spacing: 6) {
-                                Button("Install") { model.actions.statusLine(agent, true) }
-                                Button("Uninstall") { model.actions.statusLine(agent, false) }
-                            }
-                            .buttonStyle(SettingsButtonStyle())
-                        }
+                            .controlSize(.small)
                     }
                 }
             }
-            .padding(16)
+            SettingsSection("Editor") {
+                SettingsRow("Default editor", detail: "Used when opening folders and repositories in an editor.") {
+                    Menu {
+                        ForEach(DefaultEditor.allCases) { editor in
+                            Toggle(editor.menuTitle, isOn: Binding(
+                                get: { EditorSettings.shared.editor == editor },
+                                set: { _ in EditorSettings.shared.set(editor) }
+                            ))
+                        }
+                    } label: {
+                        Text(EditorSettings.shared.editor.menuTitle).font(.system(size: 12))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .tint(look.text)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+            }
+            SettingsSection("Notifications") {
+                SettingsRow("Notifications", detail: "When a session finishes or needs you while you are away.") {
+                    Button("Open System Settings…") { model.actions.notificationSettings() }
+                        .buttonStyle(SettingsButtonStyle())
+                }
+            }
         }
-        .scrollContentBackground(.hidden)
-        .background(look.background)
         .onAppear { recentProjectsLimitText = String(model.recentProjectsLimit) }
         .onChange(of: model.recentProjectsLimit) { _, limit in recentProjectsLimitText = String(limit) }
         .onChange(of: editingRecentProjectsLimit) { _, editing in
@@ -252,6 +176,83 @@ struct GeneralSettingsView: View {
         }
         .onDisappear {
             if editingRecentProjectsLimit { saveRecentProjectsLimit() }
+        }
+    }
+
+    // Commit the whole number so typing 100 does not first trim the list to 1.
+    private func saveRecentProjectsLimit() {
+        if let limit = Int(recentProjectsLimitText.trimmingCharacters(in: .whitespaces)) {
+            model.setRecentProjectsLimit(limit)
+        }
+        recentProjectsLimitText = String(model.recentProjectsLimit)
+    }
+}
+
+/// The Appearance tab: the terminals' look, and what the session list shows.
+struct AppearanceSettingsView: View {
+    let model: GeneralSettings
+
+    var body: some View {
+        let look = Look.shared
+        SettingsPage {
+            SettingsSection("Terminal") {
+                SettingsRow("Font size", detail: model.ownFontSize ? "Set here or with ⌘+ and ⌘-." : "From your Ghostty config.") {
+                    HStack(spacing: 6) {
+                        Text(model.fontSize.map { String(format: "%g pt", $0) } ?? "—")
+                            .font(.system(size: 12))
+                            .monospacedDigit()
+                        Stepper("Font size", onIncrement: { model.changeFontSize(by: 1) },
+                                onDecrement: { model.changeFontSize(by: -1) })
+                            .labelsHidden()
+                            .controlSize(.small)
+                            .disabled(model.fontSize == nil)
+                        Button("Use Ghostty's") { model.resetFontSize() }
+                            .buttonStyle(SettingsButtonStyle())
+                            .disabled(!model.ownFontSize)
+                    }
+                }
+                SettingsDivider()
+                SettingsRow("Theme", detail: "The terminals' colors, and the app's.") {
+                    Menu {
+                        themeItem(nil)
+                        if !model.lightThemes.isEmpty {
+                            Section("Light") { ForEach(model.lightThemes, id: \.self) { themeItem($0) } }
+                        }
+                        if !model.darkThemes.isEmpty {
+                            Section("Dark") { ForEach(model.darkThemes, id: \.self) { themeItem($0) } }
+                        }
+                    } label: {
+                        Text(model.theme ?? "Follow Ghostty").font(.system(size: 12))
+                    }
+                    .menuStyle(.borderlessButton)
+                    .tint(look.text)
+                    .fixedSize()
+                    .padding(.horizontal, 8)
+                    .frame(height: 22)
+                    .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
+                }
+            }
+            SettingsSection("Session List") {
+                SettingsRow("Auto-hide the session list",
+                            detail: "It slides in when the mouse rests at the window's left edge.") {
+                    Toggle("", isOn: Binding(get: { model.autoHide }, set: { model.setAutoHide($0) }))
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+            }
+            SettingsSection("Buttons") {
+                let hidden = StartButtons.shared.hidden
+                ForEach(StartButtons.all, id: \.self) { agent in
+                    SettingsRow(agent.displayName, detail: buttonDetail(agent)) {
+                        Toggle("", isOn: Binding(get: { !hidden.contains(agent) },
+                                                 set: { StartButtons.shared.set(agent, shown: $0) }))
+                            .toggleStyle(.switch)
+                            .controlSize(.small)
+                            .labelsHidden()
+                    }
+                }
+            }
         }
     }
 
@@ -265,17 +266,48 @@ struct GeneralSettingsView: View {
         }
     }
 
-    // Commit the whole number so typing 100 does not first trim the list to 1.
-    private func saveRecentProjectsLimit() {
-        if let limit = Int(recentProjectsLimitText.trimmingCharacters(in: .whitespaces)) {
-            model.setRecentProjectsLimit(limit)
-        }
-        recentProjectsLimitText = String(model.recentProjectsLimit)
-    }
-
     /// A theme in the menu, checked when picked; nil to follow Ghostty.
     private func themeItem(_ name: String?) -> some View {
         Toggle(name ?? "Follow Ghostty", isOn: Binding(get: { model.theme == name }, set: { _ in model.selectTheme(name) }))
+    }
+}
+
+/// The Agents tab: the status lines that give agentz what agents started
+/// by hand know.
+struct AgentsSettingsView: View {
+    let model: GeneralSettings
+
+    var body: some View {
+        SettingsPage {
+            SettingsSection("Status Line") {
+                ForEach([
+                    (Agent.claude, "Gives agentz Claude's rate limits and context window size from a claude you start by hand."),
+                    (Agent.antigravity, "Gives agentz Antigravity's rate limits, model and context from an agy you start by hand."),
+                ], id: \.0) { agent, detail in
+                    SettingsRow(agent.displayName, detail: detail) {
+                        HStack(spacing: 6) {
+                            Button("Install") { model.actions.statusLine(agent, true) }
+                            Button("Uninstall") { model.actions.statusLine(agent, false) }
+                        }
+                        .buttonStyle(SettingsButtonStyle())
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A tab's sections, one under the other, scrolling when they don't fit.
+private struct SettingsPage<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) { content }
+                .padding(16)
+        }
+        .scrollContentBackground(.hidden)
+        .background(Look.shared.background)
     }
 }
 
@@ -571,11 +603,13 @@ private struct ShortcutRow: View {
 @Observable
 final class SettingsTabs {
     enum Tab: String, CaseIterable {
-        case general = "General", shortcuts = "Shortcuts"
+        case general = "General", appearance = "Appearance", agents = "Agents", shortcuts = "Shortcuts"
 
         var symbol: String {
             switch self {
             case .general: "gearshape"
+            case .appearance: "paintpalette"
+            case .agents: "sparkles"
             case .shortcuts: "keyboard"
             }
         }
@@ -614,6 +648,8 @@ private struct SettingsView: View {
             Rectangle().fill(look.divider).frame(height: 1)
             switch tabs.tab {
             case .general: GeneralSettingsView(model: general)
+            case .appearance: AppearanceSettingsView(model: general)
+            case .agents: AgentsSettingsView(model: general)
             case .shortcuts: ShortcutsSettingsView(bindings: bindings, recorder: recorder)
             }
         }

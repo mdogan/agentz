@@ -1595,6 +1595,11 @@ final class SmokeTest {
         guard let settings = NSApp.keyWindow, let controller = settings.windowController as? SettingsWindowController else { return }
         try? await Task.sleep(for: .milliseconds(300))
         snapshot("settings-general", of: settings)
+        for tab in [SettingsTabs.Tab.appearance, .agents] {
+            controller.show(tab)
+            try? await Task.sleep(for: .milliseconds(300))
+            snapshot("settings-\(tab.rawValue.lowercased())", of: settings)
+        }
         controller.show(.shortcuts)
         try? await Task.sleep(for: .milliseconds(500))
         snapshot("settings-shortcuts", of: settings)
