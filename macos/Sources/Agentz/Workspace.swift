@@ -969,12 +969,20 @@ final class Workspace {
             } else if let old = r.linked, selection == old {
                 selection = r.key
             }
-            if r.linked != nil, r.linked != linked {
-                r.turns.forgetReportedBusy()
-                r.antigravitySignal = nil
-                r.busy = false
-                waiting[ObjectIdentifier(r)] = nil
-                if selection == r.linked { selection = linked ?? r.key }
+            if let old = r.linked, old != linked {
+                let boundFromProvisional = linked.map {
+                    old.id.hasPrefix("new-") && !$0.id.hasPrefix("new-") && old.agent == $0.agent
+                } ?? false
+                if boundFromProvisional, let linked {
+                    notes.rebind(from: old, to: linked)
+                    bookmarks.rebind(from: old, to: linked)
+                } else {
+                    r.turns.forgetReportedBusy()
+                    r.antigravitySignal = nil
+                    r.busy = false
+                    waiting[ObjectIdentifier(r)] = nil
+                }
+                if selection == old { selection = linked ?? r.key }
             }
             if r.linked != linked { changed = true }
             r.linked = linked
@@ -1049,10 +1057,12 @@ final class Workspace {
         // Sessions we started that have no transcript yet, and shells. A
         // shell running an agent is shown as that agent's session.
         for r in tabs where !rows.contains(where: { r.shows($0.key) }) {
-            guard !onlyBookmarks || bookmarks.contains(r.key) else { continue }
-            rows.append(Row(key: r.key, title: r.title, sessionName: sessionName(for: r.linked ?? r.key),
+            let key = r.linked ?? r.key
+            guard !onlyBookmarks || bookmarks.contains(key) else { continue }
+            let title = r.linked.map { newTitle($0.agent) } ?? r.title
+            rows.append(Row(key: key, title: title, sessionName: sessionName(for: key),
                             cwd: r.cwd, place: place(r.cwd), updated: r.spawnedAt, order: r.order,
-                            bookmarked: bookmarks.contains(r.key), active: true, git: r.git?.status))
+                            bookmarked: bookmarks.contains(key), active: true, git: r.git?.status))
         }
         // Bookmarks the scan has not read yet, or whose session is gone,
         // from what the bookmark kept.
@@ -1083,7 +1093,8 @@ final class Workspace {
                        updated: session.updated, order: session.updated, bookmarked: bookmarks.contains(key))
         }
         guard let tab = tabs.first(where: { $0.shows(key) }) else { return nil }
-        return Row(key: key, title: tab.title, sessionName: sessionName(for: tab.linked ?? key),
+        let title = tab.linked.map { newTitle($0.agent) } ?? tab.title
+        return Row(key: key, title: title, sessionName: sessionName(for: tab.linked ?? key),
                    cwd: tab.cwd, place: place(tab.cwd), updated: tab.spawnedAt, order: tab.order)
     }
 

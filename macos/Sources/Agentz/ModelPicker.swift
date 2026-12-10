@@ -44,18 +44,20 @@ enum AgentInput {
     /// prompt sign, among the last lines that show. Nil when there is none:
     /// the agent asks something or shows a menu there. Past prompts start
     /// with the sign too, but Claude's box has a rule above it, Antigravity's
-    /// has a rule both above and below it (which skips its autocomplete popup
-    /// under the box), and Codex marks the picked item of a menu, which is
-    /// numbered, with the sign.
+    /// has a rule both above and below it (possibly with wrapped continuation
+    /// lines in between, which still skips its autocomplete popup under the
+    /// box), and Codex marks the picked item of a menu, which is numbered,
+    /// with the sign.
     static func text(in screen: String, agent: Agent) -> String? {
         let prompt = prompt(agent)
         // Claude puts a no-break space after its sign.
         let lines = screen.replacingOccurrences(of: "\u{00A0}", with: " ")
             .split(separator: "\n", omittingEmptySubsequences: false)
+        let maxShown = agent == .antigravity ? 30 : 12
         var shown = 0
         for i in lines.indices.reversed() where !lines[i].allSatisfy(\.isWhitespace) {
             shown += 1
-            if shown > 12 { return nil }
+            if shown > maxShown { return nil }
             guard lines[i].first == prompt else { continue }
             let text = lines[i].dropFirst().trimmingCharacters(in: .whitespaces)
             switch agent {
@@ -63,16 +65,88 @@ enum AgentInput {
                 let above = i > lines.startIndex ? lines[i - 1].drop(while: \.isWhitespace) : ""
                 return above.first == "─" ? text : nil
             case .antigravity:
-                let above = i > lines.startIndex ? lines[i - 1].drop(while: \.isWhitespace) : ""
-                let next = lines.index(after: i)
-                let below = next < lines.endIndex ? lines[next].drop(while: \.isWhitespace) : ""
-                if above.first == "─", below.first == "─" { return text }
+                if let box = antigravityBox(in: lines, promptIndex: i) { return box }
                 continue
             default:
                 return text.range(of: #"^\d+\. "#, options: .regularExpression) == nil ? text : nil
             }
         }
         return nil
+    }
+
+    /// Reads all lines of an Antigravity input box starting at `promptIndex`.
+    /// Antigravity draws a `─` rule immediately above `>` and another `─` rule
+    /// below the last wrapped line of the input. Checking for the closing rule
+    /// skips autocomplete items under the box (which also start with `>` right
+    /// below the closing rule, but have no `─` rule beneath them).
+    private static func antigravityBox(in lines: [Substring], promptIndex i: Int) -> String? {
+        guard i > lines.startIndex,
+              lines[i - 1].drop(while: \.isWhitespace).first == "─"
+        else { return nil }
+
+        let maxBoxLines = 20
+        var closing: Int?
+        var j = lines.index(after: i)
+        while j < lines.endIndex, j - i <= maxBoxLines {
+            if lines[j].first == "─" {
+                closing = j
+                break
+            }
+            // Continuation lines inside Antigravity's input box are blank or
+            // indented (2 spaces). A non-empty line starting at column 0 with
+            // another character (like `? for shortcuts` or `esc to cancel`)
+            // means `i` was an autocomplete/menu row below the box.
+            if !lines[j].allSatisfy(\.isWhitespace), lines[j].first?.isWhitespace != true {
+                return nil
+            }
+            j = lines.index(after: j)
+        }
+        guard let closing else { return nil }
+
+        // Reject boxes buried above a tall overlay (like `/help`): at most 10
+        // non-empty lines may appear below the closing rule (status line plus
+        // an optional autocomplete popup).
+        var belowCount = 0
+        for k in lines.index(after: closing) ..< lines.endIndex where !lines[k].allSatisfy(\.isWhitespace) {
+            belowCount += 1
+            if belowCount > 10 { return nil }
+        }
+
+        let first = lines[i].dropFirst().trimmingCharacters(in: .whitespaces)
+        let next = lines.index(after: i)
+        if closing == next { return first }
+        var parts = [first]
+        for k in next ..< closing {
+            parts.append(lines[k].trimmingCharacters(in: .whitespaces))
+        }
+        return parts.joined(separator: "\n")
+    }
+
+    /// Whether `rendered` (from `text(in:agent:)`) shows `expected` verbatim,
+    /// allowing `expected` to have wrapped across multiple visual lines (either
+    /// at whitespace boundaries or mid-word).
+    static func matchesPasted(_ rendered: String, expected: String) -> Bool {
+        let target = expected
+            .replacingOccurrences(of: "\u{00A0}", with: " ")
+            .trimmingCharacters(in: .whitespaces)
+        let shown = rendered.trimmingCharacters(in: .whitespaces)
+        if shown == target { return true }
+        guard shown.contains("\n") else { return false }
+
+        let segments = shown.split(separator: "\n", omittingEmptySubsequences: false)
+        var pos = target.startIndex
+        for (index, raw) in segments.enumerated() {
+            let seg = raw.trimmingCharacters(in: .whitespaces)
+            guard !seg.isEmpty else { return false }
+            if index > 0 {
+                while pos < target.endIndex, target[pos] == " " {
+                    pos = target.index(after: pos)
+                }
+            }
+            guard target[pos...].hasPrefix(seg) else { return false }
+            pos = target.index(pos, offsetBy: seg.count)
+        }
+        return pos == target.endIndex
     }
 
     /// The commands that change the model, then the effort level.
@@ -208,7 +282,10 @@ final class ModelSwitcher {
         var shown = false
         for _ in 0 ..< 20 {
             try? await Task.sleep(for: .milliseconds(75))
-            if let screen = terminal.screenText(), AgentInput.text(in: screen, agent: agent) == line {
+            if let screen = terminal.screenText(),
+               let input = AgentInput.text(in: screen, agent: agent),
+               AgentInput.matchesPasted(input, expected: line)
+            {
                 shown = true
                 break
             }

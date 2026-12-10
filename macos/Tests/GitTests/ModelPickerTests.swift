@@ -80,10 +80,93 @@ struct ModelPickerTests {
       ↑/↓ Navigate · enter Confirm
     """
 
+    private let agyWrappedWake = """
+    ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+    > [agentz msg #42 from Claude]: Please review the SQL migration and check all edge cases in core/src/mailbox.rs —
+      reply: agentz msg send abcd1234 --reply-to 42 "..."
+    ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+                                                                                                 auto · Gemini 4 Neon · high
+    """
+
+    private let agyHardWrappedWake = """
+    ────────────────────────────────────────────────────────────────────────────────
+    > [agentz msg #99 from claude [abcd1234]]:
+      aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+      a — reply: agentz msg send abcd1234 --reply-to 99 "..."
+    ────────────────────────────────────────────────────────────────────────────────
+                                                         auto · Gemini 4 Neon · high
+    """
+
+    private let agyWrappedWithAutocomplete = """
+    ────────────────────────────────────
+    > /model
+      gemini-pro-orchestrator-neon
+    ────────────────────────────────────
+    > Orchestrator (Neon)
+      ↑/↓ Navigate · enter Select
+                                    auto
+    """
+
+    private let agyHelpOverlay = """
+    ────────────────────────────────────────────────────────────────────────────────────────────────────
+    >
+    ────────────────────────────────────────────────────────────────────────────────────────────────────
+    Antigravity CLI   general    commands    shortcuts   (←/→ or tab to cycle)
+    Antigravity CLI understands your codebase, makes edits with your permission,
+    and executes commands — right from your terminal.
+
+    Version 1.5.28
+    user@example.com
+    Workspace: ~/work/agentz
+    Project Config: ~/.gemini/config/projects/default-cli-project.json
+    Log File: ~/.gemini/antigravity-cli/log/cli.log
+
+    Quick Reference
+      /  Type / to see available commands
+
+    Keyboard: ↑/↓ Navigate  ←/→ Switch View  esc Close
+                                                                             auto · Gemini 4 Neon · high
+    """
+
     @Test func theInputBoxIsTheLowestLineWithThePromptSign() {
         #expect(AgentInput.text(in: claudeIdle, agent: .claude) == "/effort low")
         #expect(AgentInput.text(in: codexDraft, agent: .codex) == "my draft/model --reasoning=high")
         #expect(AgentInput.text(in: agyAutocomplete, agent: .antigravity) == "/model gemini-4-carbon-medium")
+    }
+
+    @Test func antigravityReadsMultiLineWrappedInputBoxes() {
+        let wrapped = AgentInput.text(in: agyWrappedWake, agent: .antigravity)
+        #expect(wrapped == """
+        [agentz msg #42 from Claude]: Please review the SQL migration and check all edge cases in core/src/mailbox.rs —
+        reply: agentz msg send abcd1234 --reply-to 42 "..."
+        """)
+        let expectedWake = #"[agentz msg #42 from Claude]: Please review the SQL migration and check all edge cases in core/src/mailbox.rs — reply: agentz msg send abcd1234 --reply-to 42 "...""#
+        #expect(wrapped.map { AgentInput.matchesPasted($0, expected: expectedWake) } == true)
+
+        let hardWrapped = AgentInput.text(in: agyHardWrappedWake, agent: .antigravity)
+        let expectedHard = "[agentz msg #99 from claude [abcd1234]]: " + String(repeating: "a", count: 155) + #" — reply: agentz msg send abcd1234 --reply-to 99 "...""#
+        #expect(hardWrapped.map { AgentInput.matchesPasted($0, expected: expectedHard) } == true)
+
+        let withPopup = AgentInput.text(in: agyWrappedWithAutocomplete, agent: .antigravity)
+        #expect(withPopup == "/model\ngemini-pro-orchestrator-neon")
+        #expect(withPopup.map { AgentInput.matchesPasted($0, expected: "/model gemini-pro-orchestrator-neon") } == true)
+    }
+
+    @Test func matchesPastedRejectsDraftsAndPartialPastes() {
+        let expected = "[agentz msg #1 from Claude]: hello world"
+        #expect(AgentInput.matchesPasted(expected, expected: expected))
+        #expect(AgentInput.matchesPasted("[agentz msg #1 from Claude]:\nhello world", expected: expected))
+        #expect(AgentInput.matchesPasted("[agentz msg #1 from Claude]: hel\nlo world", expected: expected))
+        #expect(AgentInput.matchesPasted("[agentz msg #1 from Claude]: hello world", expected: "[agentz msg #1 from Claude]:\u{00A0}hello world"))
+        // Leading draft
+        #expect(!AgentInput.matchesPasted("my draft [agentz msg #1 from Claude]:\nhello world", expected: expected))
+        // Trailing draft
+        #expect(!AgentInput.matchesPasted("[agentz msg #1 from Claude]:\nhello world my draft", expected: expected))
+        // Truncated / mid-render
+        #expect(!AgentInput.matchesPasted("[agentz msg #1 from Claude]:\nhello", expected: expected))
+        // Blank line inside draft
+        #expect(!AgentInput.matchesPasted("\n[agentz msg #1 from Claude]: hello world", expected: expected))
     }
 
     @Test func aMenuInPlaceOfTheInputBoxIsNotOne() {
@@ -91,6 +174,7 @@ struct ModelPickerTests {
         #expect(AgentInput.text(in: codexMenu, agent: .codex) == nil)
         #expect(AgentInput.text(in: agyMenu, agent: .antigravity) == nil)
         #expect(AgentInput.text(in: agyTrust, agent: .antigravity) == nil)
+        #expect(AgentInput.text(in: agyHelpOverlay, agent: .antigravity) == nil)
     }
 
     @Test func claudeGetsOneCommandForEachChange() {

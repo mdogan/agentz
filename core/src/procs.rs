@@ -195,8 +195,10 @@ fn shell_processes_from_table(
             foreground: None,
         };
         // Breadth-first, so the agent the user started wins over anything
-        // that agent started itself.
+        // that agent started itself. A real session ID always beats a
+        // provisional match (e.g. a wrapper process before its child).
         let mut queue: Vec<u32> = children.get(&shell).cloned().unwrap_or_default();
+        let mut fallback: Option<SessionKey> = None;
         let mut i = 0;
         while i < queue.len() {
             let pid = queue[i];
@@ -242,11 +244,43 @@ fn shell_processes_from_table(
                 state.agent = Some(key);
                 break;
             }
+            // Codex and Antigravity do not create a session/conversation file
+            // until the first prompt is sent. Link the shell provisionally so
+            // it immediately gets a peer ID, agent icon, and model picker.
+            if fallback.is_none() {
+                if is_codex_tui(proc) {
+                    fallback = Some(SessionKey {
+                        agent: Agent::Codex,
+                        id: provisional_id(proc),
+                    });
+                } else if is_antigravity_tui(proc) {
+                    fallback = Some(SessionKey {
+                        agent: Agent::Antigravity,
+                        id: provisional_id(proc),
+                    });
+                }
+            }
             queue.extend(children.get(&pid).into_iter().flatten());
+        }
+        if state.agent.is_none() {
+            state.agent = fallback;
         }
         out.push(state);
     }
     out
+}
+
+/// Stable provisional session ID for an interactive agent started manually in
+/// a shell before it writes a transcript or conversation file. Starts with
+/// `new-` so the UI and mailbox treat it like any other unbound new session.
+fn provisional_id(proc: &Process) -> String {
+    match proc
+        .started
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+    {
+        Some(d) => format!("new-pid-{}-{}", proc.pid, d.as_secs()),
+        None => format!("new-pid-{}", proc.pid),
+    }
 }
 
 /// pid -> parent, groups, name and start time, from the kernel.
@@ -497,6 +531,10 @@ fn is_codex_tui(proc: &Process) -> bool {
                     | "mcp-server"
                     | "features"
                     | "help"
+                    | "-h"
+                    | "--help"
+                    | "-V"
+                    | "--version"
             )
         )
 }
@@ -1728,6 +1766,74 @@ mod tests {
         assert!(!agy(&["agy", "-p", "hi"]));
         assert!(!agy(&["antigravity", "models"]));
         assert!(!agy(&["gravity"]));
+    }
+
+    #[test]
+    fn manual_codex_and_antigravity_link_provisionally_before_first_prompt() {
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let mut procs = HashMap::new();
+        procs.insert(10, process(10, 1, 10, Some(20), &["zsh"]));
+        let mut codex = process(20, 10, 20, Some(20), &["/opt/homebrew/bin/codex"]);
+        codex.started = Some(t0);
+        procs.insert(20, codex);
+
+        procs.insert(11, process(11, 1, 11, Some(21), &["zsh"]));
+        let mut agy = process(
+            21,
+            11,
+            21,
+            Some(21),
+            &["/opt/homebrew/Caskroom/antigravity-cli/1.5.28/antigravity"],
+        );
+        agy.started = Some(t0);
+        procs.insert(21, agy);
+
+        // Non-interactive invocations must not link provisionally.
+        procs.insert(12, process(12, 1, 12, Some(22), &["zsh"]));
+        procs.insert(22, process(22, 12, 22, Some(22), &["codex", "exec", "hi"]));
+        procs.insert(13, process(13, 1, 13, Some(23), &["zsh"]));
+        procs.insert(23, process(23, 13, 23, Some(23), &["agy", "-p", "hi"]));
+
+        let found =
+            shell_processes_from_table(&[10, 11, 12, 13], &procs, None, &mut HashMap::new, &|_| {
+                None
+            });
+        assert_eq!(
+            found[0].agent,
+            Some(SessionKey {
+                agent: Agent::Codex,
+                id: "new-pid-20-1700000000".into(),
+            })
+        );
+        assert_eq!(
+            found[1].agent,
+            Some(SessionKey {
+                agent: Agent::Antigravity,
+                id: "new-pid-21-1700000000".into(),
+            })
+        );
+        assert_eq!(found[2].agent, None);
+        assert_eq!(found[3].agent, None);
+    }
+
+    #[test]
+    fn real_child_session_beats_provisional_wrapper() {
+        let mut procs = HashMap::new();
+        procs.insert(10, process(10, 1, 10, Some(20), &["zsh"]));
+        // Wrapper named `agy` spawning a child `antigravity` that holds the real session.
+        procs.insert(20, process(20, 10, 20, Some(20), &["agy"]));
+        procs.insert(21, process(21, 20, 20, Some(20), &["antigravity"]));
+
+        let found = shell_processes_from_table(&[10], &procs, None, &mut HashMap::new, &|pid| {
+            (pid == 21).then(|| "real-conv-id".into())
+        });
+        assert_eq!(
+            found[0].agent,
+            Some(SessionKey {
+                agent: Agent::Antigravity,
+                id: "real-conv-id".into(),
+            })
+        );
     }
 
     #[test]

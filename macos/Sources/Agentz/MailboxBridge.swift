@@ -192,7 +192,7 @@ final class MailboxBridge {
             guard agentKey.agent.isAgent else { continue }
             let session = sessions.first { $0.key == agentKey }
             let sessionId: String? = agentKey.id.hasPrefix("new-") ? nil : agentKey.id
-            let title = session?.title ?? tab.fallbackTitle
+            let title = session?.title ?? tab.linked.map { "New \($0.agent.name) session" } ?? tab.fallbackTitle
             let branch = session?.branch
             let action = tab.isBusy ? session?.action?.detail : nil
             let status: PeerStatus = if tab.isBusy {
@@ -406,7 +406,9 @@ final class MailboxBridge {
                let input = AgentInput.text(in: screen, agent: agent)
             {
                 let trimmed = input.trimmingCharacters(in: .whitespaces)
-                if trimmed == line || (trimmed.count >= minMatch && line.hasPrefix(trimmed)) {
+                if AgentInput.matchesPasted(trimmed, expected: line)
+                    || (!trimmed.contains("\n") && trimmed.count >= minMatch && line.hasPrefix(trimmed))
+                {
                     pasted = true
                     break
                 }
