@@ -9,7 +9,7 @@
 all:
 	$(MAKE) -C macos app
 
-# Copies the app to ~/Applications/Agentz.app.
+# Copies the app to /Applications/Agentz.app.
 install:
 	$(MAKE) -C macos install
 

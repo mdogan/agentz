@@ -11,9 +11,9 @@ struct Launch {
     /// Agents run through `/usr/bin/env`: Ghostty's wrapper uses `exec -l`,
     /// which would name the process `-claude`. `env` looks the program up
     /// in PATH and gives it its real name.
-    static func agent(_ agent: Agent, args: [String], cwd: String) -> Launch {
+    static func agent(_ agent: Agent, args: [String], cwd: String, tabId: String) -> Launch {
         var args = args
-        var env: [String: String] = [:]
+        var env = mailboxEnv(tabId: tabId)
         // Claude and Antigravity only tell their status line how much of
         // the rate limits is left, so we put ours in front of the user's.
         let exe = Bundle.main.executablePath
@@ -45,8 +45,23 @@ struct Launch {
 
     /// The user's login shell. Ghostty sees which shell it is and sets up
     /// its shell integration (folder reports, prompt marks).
-    static func shell() -> Launch {
-        Launch(command: quoteIfNeeded(ShellEnvironment.shell))
+    static func shell(tabId: String? = nil) -> Launch {
+        Launch(command: quoteIfNeeded(ShellEnvironment.shell), env: mailboxEnv(tabId: tabId))
+    }
+
+    /// Environment passed into every agent and shell tab so `agentz msg`
+    /// knows the calling tab and mailbox path.
+    private static func mailboxEnv(tabId: String?) -> [String: String] {
+        var env: [String: String] = [
+            mailboxDbEnv(): mailboxDefaultPath(),
+        ]
+        if let tabId {
+            env[mailboxTabIdEnv()] = tabId
+        }
+        if let exe = Bundle.main.executablePath {
+            env["AGENTZ_BIN"] = exe
+        }
+        return env
     }
 
     /// The shell's name, e.g. "fish", used as its title.

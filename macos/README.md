@@ -10,7 +10,7 @@ Needs Xcode (Swift 6.2 or later), Rust and macOS 14 or later. The first build do
 cd macos
 make run        # build a debug app and open it for this repo
 make app        # release build: .build/Agentz.app
-make install    # copy to ~/Applications/Agentz.app
+make install    # copy to /Applications/Agentz.app
 make link       # link `agentz` into /usr/local/bin (may need sudo)
 make test       # unit tests
 make smoke      # opens the app with real terminals and checks it (~40 s)
@@ -115,6 +115,16 @@ The **Git** menu works on the git tab in the focused pane, or else on the Change
 - The bookmark button at the right of the sidebar session counts, or **Bookmarked Sessions** in the filter menu or the **Sessions** menu, shows only the bookmarked sessions, whatever their age, newest first. Click the button again to go back to the sessions you showed before. The repository filter and the text filter still work on top.
 - Right-click a session and pick **Remove Bookmark**, or press ⇧⌘B again, to remove it. Closing a session or quitting agentz keeps its bookmark.
 - Bookmarks are kept in `~/Library/Application Support/Agentz/bookmarks.json`, with each session's last known title and folder. If a session's transcript is deleted, its row stays in the bookmarked list as **Session unavailable** until you remove the bookmark. A fork does not get the bookmark of the session it came from.
+
+**Agent messaging.** Open Claude, Codex and Antigravity tabs can inspect and message each other through the `agentz msg` CLI, backed by a local SQLite mailbox at `/tmp/agentz-$UID/mailbox.db` (override with `AGENTZ_MAILBOX_DB`). Each launched tab receives `$AGENTZ_TAB_ID` automatically so `agentz msg` knows which peer is calling.
+
+- Run `agentz msg install` once (after `make link`) to install the `agentz-messaging` skill for Claude Code, Codex and Antigravity (`agentz msg uninstall` removes it).
+- `agentz msg peers [--all]` lists running peers (scoped to the current repository and its worktrees by default). Right-click a running agent in the sidebar and pick **Copy Peer ID** to copy its short ID.
+- `agentz msg read <peer> [--turns N]` reads a peer's recent turns from its transcript without interrupting it.
+- `agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS]` sends a message (or reads from stdin). `<peer>` matches a tab ID prefix, session ID prefix, agent name (`claude`, `codex`, `antigravity`/`agy`), branch, or title substring.
+- `agentz msg inbox` reads unread messages addressed to the current tab; `agentz msg board post|read` shares notes on a per-repo board without waking peers.
+- By default (`wake` mode), agentz wakes the target tab once it has been idle for a second and its input box is empty (never overwriting a draft or answering a permission prompt). Short single-line messages are inlined directly; longer or batched messages prompt the peer to run `agentz msg inbox`.
+- Autonomous reply chains pause after 8 hops without human input. Rows with unread messages show an envelope badge; rows with paused messages show a yellow badge—click it or right-click and pick **Resume Paused Messages** to deliver them. Use **Sessions › Pause Agent Messaging** to pause or resume all auto-wake delivery.
 
 | Shortcut | Action |
 | --- | --- |

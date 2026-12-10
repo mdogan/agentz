@@ -138,6 +138,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             workspace.saveContinues = { keys in
                 UserDefaults.standard.set(keys.map(\.description).sorted(), forKey: Self.continuesKey)
             }
+            if UserDefaults.standard.bool(forKey: Self.messagingPausedKey) {
+                workspace.setMessagingPaused(true)
+            }
+            workspace.onMessagingPausedChanged = { paused in
+                UserDefaults.standard.set(paused, forKey: Self.messagingPausedKey)
+            }
         }
         SmokeTest.prepareAntigravity()
         let scanner = Scanner(workspace)
@@ -200,6 +206,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private static let projectsRootDirKey = "projectsRootDir"
     private static let autoHideKey = "autoHideSessionList"
     private static let continuesKey = "continueAtReset"
+    private static let messagingPausedKey = "messagingPaused"
 
     /// Shows the project of `dir`, and opens it there on the next launch.
     /// With `recent`, it goes to the top of the recent folders.
@@ -408,6 +415,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         tickTimer?.invalidate()
         workspace?.keepTabs = nil
         workspace?.sleepBlocker.setWorking(false)
+        workspace?.mailbox.shutdown()
     }
 
     private func confirm(_ message: String, _ info: String, button: String) -> Bool {
@@ -444,6 +452,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func showBookmarks(_: Any?) {
         workspace?.toggleBookmarkedRange()
+    }
+
+    @objc func toggleMessagingPaused(_: Any?) {
+        workspace?.toggleMessagingPaused()
     }
 
     @objc func showAllNotes(_: Any?) {
@@ -884,6 +896,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item.state = workspace.range == SessionRange.allCases[item.tag] ? .on : .off
         case #selector(showBookmarks(_:)):
             item.state = workspace.range == .bookmarked ? .on : .off
+        case #selector(toggleMessagingPaused(_:)):
+            item.state = workspace.messagingPaused ? .on : .off
         case #selector(closeCurrent(_:)):
             if keyPanelWindow != nil { item.title = "Close Window"; return true }
             if inNotes { item.title = "Close Notes"; return true }
@@ -1057,6 +1071,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 add(sessions, range.title, #selector(selectRange(_:))).tag = i
             }
         }
+        sessions.addItem(.separator())
+        add(sessions, "Pause Agent Messaging", #selector(toggleMessagingPaused(_:)))
 
         // For the git tab in the focused pane, else for the Changes panel's
         // repository. GitFork's keys, where agentz has no other use for them.

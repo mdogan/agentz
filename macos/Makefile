@@ -1,5 +1,5 @@
 APP := .build/Agentz.app
-APPDIR ?= $(HOME)/Applications
+APPDIR ?= /Applications
 PREFIX ?= /usr/local
 
 .PHONY: app debug core run test smoke install uninstall link unlink clean
@@ -29,7 +29,7 @@ smoke: debug
 	cat .build/smoke.log
 	grep -qx PASS .build/smoke.log
 
-# Copies the app to ~/Applications.
+# Copies the app to /Applications.
 install: app
 	mkdir -p "$(APPDIR)"
 	rm -rf "$(APPDIR)/Agentz.app"

@@ -20,6 +20,7 @@ use std::time::SystemTime;
 mod action;
 mod antigravity;
 mod export;
+mod mailbox;
 mod models;
 mod procs;
 mod project;
@@ -29,6 +30,7 @@ mod turns;
 mod usage;
 mod worktree;
 
+use mailbox::{DeliveryMode, MailboxMessage, Peer, SendResult, TabMessageCounts};
 use models::ModelChoice;
 use procs::{Leftover, RunningElsewhere};
 use sessions::{Agent, Session, SessionKey};
@@ -84,6 +86,13 @@ impl From<anyhow::Error> for CoreError {
 #[uniffi::export]
 pub fn project_root(dir: PathBuf) -> PathBuf {
     project::root_of(&dir)
+}
+
+/// Canonical repository key shared across all worktrees of a git repo, or
+/// the canonical folder path outside a repo.
+#[uniffi::export]
+pub fn repo_key(dir: PathBuf) -> PathBuf {
+    project::repo_key(&dir)
 }
 
 // ---------- worktrees ----------
@@ -654,4 +663,173 @@ impl TurnTracker {
     pub fn update(&self, running: bool) -> TurnUpdate {
         lock(&self.0).update(running)
     }
+}
+
+// ---------- inter-agent mailbox ----------
+
+/// Default mailbox SQLite path (`/tmp/agentz-$UID/mailbox.db`, or `$AGENTZ_MAILBOX_DB`).
+#[uniffi::export]
+pub fn mailbox_default_path() -> PathBuf {
+    mailbox::default_db_path()
+}
+
+#[uniffi::export]
+pub fn mailbox_tab_id_env() -> String {
+    mailbox::TAB_ID_ENV.to_string()
+}
+
+#[uniffi::export]
+pub fn mailbox_db_env() -> String {
+    mailbox::MAILBOX_DB_ENV.to_string()
+}
+
+#[uniffi::export]
+pub fn mailbox_max_hops() -> u32 {
+    mailbox::MAX_HOPS
+}
+
+#[uniffi::export]
+pub fn mailbox_sync_peers(app_pid: u32, peers: Vec<Peer>) -> Result<(), CoreError> {
+    Ok(mailbox::sync_peers(None, app_pid, &peers)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_list_peers(
+    repo_root: Option<PathBuf>,
+    include_all: bool,
+) -> Result<Vec<Peer>, CoreError> {
+    Ok(mailbox::list_peers(
+        None,
+        repo_root.as_deref(),
+        include_all,
+    )?)
+}
+
+#[uniffi::export]
+pub fn mailbox_resolve_peer(
+    target: String,
+    caller_tab_id: Option<String>,
+    repo_root: Option<PathBuf>,
+) -> Result<Peer, CoreError> {
+    Ok(mailbox::resolve_peer(
+        None,
+        &target,
+        caller_tab_id.as_deref(),
+        repo_root.as_deref(),
+    )?)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[uniffi::export]
+pub fn mailbox_send(
+    target: String,
+    body: String,
+    from_tab_id: Option<String>,
+    from_label: Option<String>,
+    repo_root: Option<PathBuf>,
+    reply_to: Option<i64>,
+    deliver: DeliveryMode,
+    max_hops: u32,
+) -> Result<SendResult, CoreError> {
+    Ok(mailbox::send_message(
+        None,
+        &target,
+        &body,
+        from_tab_id.as_deref(),
+        from_label.as_deref(),
+        repo_root.as_deref(),
+        reply_to,
+        deliver,
+        max_hops,
+    )?)
+}
+
+#[uniffi::export]
+pub fn mailbox_read_inbox(
+    tab_id: String,
+    unread_only: bool,
+    thread_id: Option<String>,
+    mark_read: bool,
+) -> Result<Vec<MailboxMessage>, CoreError> {
+    Ok(mailbox::read_inbox(
+        None,
+        &tab_id,
+        unread_only,
+        thread_id.as_deref(),
+        mark_read,
+    )?)
+}
+
+#[uniffi::export]
+pub fn mailbox_wait_reply(
+    message_id: i64,
+    thread_id: String,
+    target_tab_id: String,
+    caller_tab_id: Option<String>,
+    timeout_secs: u64,
+) -> Result<Option<MailboxMessage>, CoreError> {
+    Ok(mailbox::wait_for_reply(
+        None,
+        message_id,
+        &thread_id,
+        &target_tab_id,
+        caller_tab_id.as_deref(),
+        timeout_secs,
+    )?)
+}
+
+#[uniffi::export]
+pub fn mailbox_post_board(
+    channel: String,
+    from_tab_id: Option<String>,
+    from_label: Option<String>,
+    body: String,
+) -> Result<MailboxMessage, CoreError> {
+    Ok(mailbox::post_board(
+        None,
+        &channel,
+        from_tab_id.as_deref(),
+        from_label.as_deref(),
+        &body,
+    )?)
+}
+
+#[uniffi::export]
+pub fn mailbox_read_board(channel: String, limit: u32) -> Result<Vec<MailboxMessage>, CoreError> {
+    Ok(mailbox::read_board(None, &channel, limit)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_pending_wakes(app_pid: u32) -> Result<Vec<MailboxMessage>, CoreError> {
+    Ok(mailbox::pending_wakes(None, app_pid)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_mark_injected(ids: Vec<i64>, mark_read: bool) -> Result<(), CoreError> {
+    Ok(mailbox::mark_injected(None, &ids, mark_read)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_mark_paused(ids: Vec<i64>) -> Result<(), CoreError> {
+    Ok(mailbox::mark_paused(None, &ids)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_reset_thread_hops(tab_id: String) -> Result<(), CoreError> {
+    Ok(mailbox::reset_thread_hops(None, &tab_id)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_tab_counts(app_pid: u32) -> Result<HashMap<String, TabMessageCounts>, CoreError> {
+    Ok(mailbox::tab_message_counts(None, app_pid)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_resume_paused(tab_id: String) -> Result<u32, CoreError> {
+    Ok(mailbox::resume_paused(None, &tab_id)?)
+}
+
+#[uniffi::export]
+pub fn configure_messaging_skill(action: String) -> Result<String, CoreError> {
+    Ok(mailbox::configure_messaging_skill(&action)?)
 }

@@ -3,6 +3,7 @@ import AppKit
 
 let usage = """
 usage: agentz [folder]                  open the app for a folder (default: here)
+       agentz msg <command>             message peer agents (peers, read, send, inbox, board, install)
        agentz statusline                Claude's and Antigravity's status line command (reads stdin)
        agentz statusline install [agy]  report limits from every `claude` (or `agy`) started by hand
        agentz statusline uninstall [agy]
@@ -13,6 +14,9 @@ usage: agentz [folder]                  open the app for a folder (default: here
 let args = Array(CommandLine.arguments.dropFirst())
 
 switch args.first {
+case "msg":
+    exit(runMsgCLI(Array(args.dropFirst())))
+
 case "statusline":
     if args.count > 1 {
         let agent: Agent

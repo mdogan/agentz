@@ -400,6 +400,7 @@ struct SidebarView: View {
             limit: workspace.limitStops[row.key],
             continues: workspace.continueAtReset.contains(row.key),
             leftovers: workspace.leftovers[row.key] ?? [],
+            messages: workspace.messageCounts[row.key],
             actionWidth: showsActions || actionLayout == .reserved ? actionWidth : 0,
             hovered: hovered == row.key,
             now: workspace.now,
@@ -508,6 +509,9 @@ struct SidebarView: View {
         if let left = workspace.leftovers[key], !left.isEmpty {
             Button("Stop Leftover Processes") { actions.stopLeftovers(left) }
         }
+        if running, let counts = workspace.messageCounts[key], counts.paused > 0 {
+            Button("Resume Paused Messages (\(counts.paused))") { workspace.resumePausedMessages(for: key) }
+        }
         Divider()
         ForEach([Agent.claude, .codex, .antigravity, .shell, .git], id: \.self) { agent in
             Button(agent.newHere) { workspace.newSession(agent, cwd: row.cwd) }
@@ -529,6 +533,9 @@ struct SidebarView: View {
         Button("Copy Folder Path") { copy(row.cwd) }
         if key.agent != .shell, !key.id.hasPrefix("new-") {
             Button("Copy Session ID") { copy(key.id) }
+        }
+        if let peerId = workspace.peerId(for: key) {
+            Button("Copy Peer ID") { copy(peerId) }
         }
         if let name = row.sessionName {
             Button("Copy Session Name") { copy(name) }
@@ -586,6 +593,16 @@ struct SidebarView: View {
                 .font(.system(size: 11))
                 .foregroundStyle(look.secondary)
             }
+            if workspace.messagingPaused {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Image(systemName: "pause.circle")
+                    Text("Agent messaging is paused.")
+                    Button("Resume") { workspace.toggleMessagingPaused() }
+                        .buttonStyle(.link)
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(look.yellow)
+            }
             if !workspace.leftovers.isEmpty {
                 leftoversLine
             }
@@ -597,7 +614,9 @@ struct SidebarView: View {
         .padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
         .overlay(alignment: .top) {
-            if !usage.isEmpty || workspace.status != nil || workspace.notificationsOff || !workspace.leftovers.isEmpty {
+            if !usage.isEmpty || workspace.status != nil || workspace.notificationsOff
+                || workspace.messagingPaused || !workspace.leftovers.isEmpty
+            {
                 Rectangle().fill(look.divider).frame(height: 1)
             }
         }
@@ -717,6 +736,8 @@ private struct RowView: View {
     let continues: Bool
     /// Programs left running in its folder.
     let leftovers: [Leftover]
+    /// Unread and paused inter-agent mailbox messages for this session.
+    let messages: TabMessageCounts?
     let actionWidth: CGFloat
     let hovered: Bool
     let now: Date
@@ -759,6 +780,33 @@ private struct RowView: View {
                             .font(.system(size: 9))
                             .foregroundStyle(look.secondary)
                             .help("Bookmarked")
+                    }
+                    if let messages, messages.paused > 0 {
+                        Button { workspace.resumePausedMessages(for: row.key) } label: {
+                            HStack(spacing: 2) {
+                                Image(systemName: "envelope.badge")
+                                Text("\(messages.paused)")
+                            }
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(look.yellow)
+                        }
+                        .buttonStyle(.plain)
+                        .help(messages.paused == 1
+                            ? "1 paused message (hop limit reached). Click to resume."
+                            : "\(messages.paused) paused messages (hop limit reached). Click to resume.")
+                        .accessibilityLabel("Resume paused messages")
+                    } else if let messages, messages.unread > 0 {
+                        HStack(spacing: 2) {
+                            Image(systemName: "envelope.fill")
+                            Text("\(messages.unread)")
+                        }
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(look.accent)
+                        .help(messages.unread == 1
+                            ? "1 unread agent message"
+                            : "\(messages.unread) unread agent messages")
                     }
                 }
                 if let attention {

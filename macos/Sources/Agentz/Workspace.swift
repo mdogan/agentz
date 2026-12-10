@@ -26,6 +26,9 @@ extension Terminal: PaneContent {
 /// belongs to.
 @MainActor
 final class Tab {
+    /// Stable UUID passed into the launched process via `$AGENTZ_TAB_ID` for
+    /// inter-agent messaging, even before Codex/Antigravity gets a session ID.
+    let tabId: String
     var key: SessionKey
     /// What its pane shows.
     let content: PaneContent
@@ -52,7 +55,15 @@ final class Tab {
     /// switcher's order.
     var shownAt: Date?
 
-    init(key: SessionKey, content: PaneContent, cwd: String, title: String, resumed: Bool) {
+    init(
+        tabId: String = UUID().uuidString.lowercased(),
+        key: SessionKey,
+        content: PaneContent,
+        cwd: String,
+        title: String,
+        resumed: Bool
+    ) {
+        self.tabId = tabId
         self.key = key
         self.content = content
         self.cwd = cwd
@@ -334,6 +345,10 @@ final class Workspace {
     /// Programs left running in the background, by the session that ran
     /// in their folder when they started.
     private(set) var leftovers: [SessionKey: [Leftover]] = [:]
+    /// Unread and paused inter-agent mailbox messages per running session.
+    private(set) var messageCounts: [SessionKey: TabMessageCounts] = [:]
+    /// Auto-wake delivery for inter-agent messages is paused.
+    private(set) var messagingPaused = false
     /// macOS does not let agentz show notifications.
     var notificationsOff = false
     private(set) var runningCount = 0
@@ -357,6 +372,9 @@ final class Workspace {
         }
     }
     @ObservationIgnored let sleepBlocker = SleepBlocker()
+    @ObservationIgnored let mailbox = MailboxBridge()
+    @ObservationIgnored private var rawMessageCounts: [String: TabMessageCounts] = [:]
+    @ObservationIgnored var onMessagingPausedChanged: ((Bool) -> Void)?
     /// The top of the project's git worktree.
     @ObservationIgnored private(set) var root: String
     @ObservationIgnored private var statusAt = Date.distantPast
@@ -427,7 +445,56 @@ final class Workspace {
             }
         }
         self.bookmarks.onChange = { [weak self] in self?.rebuildRows() }
+        mailbox.onCountsChanged = { [weak self] counts in
+            self?.rawMessageCounts = counts
+            self?.syncMessageCounts()
+        }
         findRoot()
+    }
+
+    func setMessagingPaused(_ paused: Bool, announce: Bool = false) {
+        guard messagingPaused != paused else { return }
+        messagingPaused = paused
+        mailbox.paused = paused
+        onMessagingPausedChanged?(paused)
+        if announce {
+            setStatus(paused ? "Agent messaging paused." : "Agent messaging resumed.")
+        }
+    }
+
+    func toggleMessagingPaused() {
+        setMessagingPaused(!messagingPaused, announce: true)
+    }
+
+    func resumePausedMessages(for key: SessionKey) {
+        guard let tab = tabs.first(where: { $0.shows(key) && $0.isRunning }) else { return }
+        mailbox.resumePaused(tabId: tab.tabId) { [weak self] resumed in
+            guard let self else { return }
+            if resumed == 0 {
+                self.setStatus("No paused messages for this session.")
+            } else {
+                let noun = resumed == 1 ? "message" : "messages"
+                self.setStatus("Resumed \(resumed) paused \(noun).")
+            }
+        }
+    }
+
+    /// Short peer ID for `agentz msg send <id>`, for a running agent tab.
+    func peerId(for key: SessionKey) -> String? {
+        guard let tab = tabs.first(where: { $0.shows(key) && $0.isRunning }),
+              (tab.linked ?? tab.key).agent.isAgent
+        else { return nil }
+        return String(tab.tabId.prefix(8))
+    }
+
+    private func syncMessageCounts() {
+        var mapped: [SessionKey: TabMessageCounts] = [:]
+        for tab in tabs where tab.isRunning {
+            guard let count = rawMessageCounts[tab.tabId], count.unread > 0 || count.paused > 0 else { continue }
+            mapped[tab.key] = count
+            if let linked = tab.linked { mapped[linked] = count }
+        }
+        if messageCounts != mapped { messageCounts = mapped }
     }
 
     /// Resolve a shell to the agent currently running inside it. Bare shells
@@ -699,6 +766,8 @@ final class Workspace {
         }
         endSnoozes()
         continueAfterLimits()
+        mailbox.tick(tabs: tabs, sessions: sessions, waiting: waiting)
+        syncMessageCounts()
         if status != nil, Date().timeIntervalSince(statusAt) > 6 { status = nil }
         if Date().timeIntervalSince(now) >= 10 { now = Date() }
         onTick?()
@@ -1797,10 +1866,11 @@ final class Workspace {
         case (.git, _):
             return false
         }
-        let launch = agent == .shell ? Launch.shell() : Launch.agent(agent, args: args, cwd: cwd)
+        let tabId = UUID().uuidString.lowercased()
+        let launch = agent == .shell ? Launch.shell(tabId: tabId) : Launch.agent(agent, args: args, cwd: cwd, tabId: tabId)
         let terminal = Terminal(command: launch.command, cwd: cwd, env: launch.env)
         // A fork's own id has no transcript to resume until Claude writes it.
-        let tab = Tab(key: key, content: terminal, cwd: cwd, title: title, resumed: resume != nil && agent != .shell && !fork)
+        let tab = Tab(tabId: tabId, key: key, content: terminal, cwd: cwd, title: title, resumed: resume != nil && agent != .shell && !fork)
         terminal.onSignal = { [weak tab] signal in tab?.turns.receive(signal) }
         terminal.onExit = { [weak self, weak tab] in
             guard let self, let tab else { return }
@@ -2001,6 +2071,7 @@ final class Workspace {
         r.turns.userInput()
         r.placeholder = false
         waiting[ObjectIdentifier(r)] = nil
+        mailbox.userTyped(tabId: r.tabId)
     }
 
     /// What quitting would stop. Agents started by hand in a shell count as

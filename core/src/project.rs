@@ -107,6 +107,21 @@ pub fn root_of(dir: &Path) -> PathBuf {
         .map_or_else(|| dir.to_path_buf(), PathBuf::from)
 }
 
+/// A canonical key shared by all worktrees of the same git repository, or
+/// the canonical path of `dir` outside a repository.
+pub fn repo_key(dir: &Path) -> PathBuf {
+    if let Some(common) = git_common_dir(dir) {
+        let canonical = common.canonicalize().unwrap_or(common);
+        if canonical.file_name().and_then(|n| n.to_str()) == Some(".git")
+            && let Some(parent) = canonical.parent()
+        {
+            return parent.to_path_buf();
+        }
+        return canonical;
+    }
+    dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf())
+}
+
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }

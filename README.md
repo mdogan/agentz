@@ -26,7 +26,7 @@ See [macos/README.md](macos/README.md) for how to use it. The Rust core it uses 
 
 ```sh
 make            # build the app: macos/.build/Agentz.app
-make install    # copy it to ~/Applications/Agentz.app
+make install    # copy it to /Applications/Agentz.app
 make test       # unit tests of everything
 make check      # formatting and lints
 make smoke      # open the app with real terminals and check it
