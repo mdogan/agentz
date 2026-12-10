@@ -12,25 +12,39 @@ final class MailboxBridge {
 
     /// Cached `cwd -> repo_root` so ticks never spawn `git` repeatedly.
     private var repoCache: [String: String] = [:]
-    /// Last synced peer snapshot (ignoring timestamps) to skip no-op writes.
+    /// Last successfully synced peer snapshot (ignoring timestamps).
     private var lastSynced: [PeerSnapshot] = []
+    private var lastSyncAt = Date.distantPast
+    private var syncInFlight = false
     /// When each tab last became idle (for a brief settle debounce before waking).
     private var idleSince: [String: Date] = [:]
     /// Tabs currently mid-paste so two deliveries never overlap.
     private var delivering: Set<String> = []
+    /// Per-tab generation counter bumped on every user keystroke so in-flight
+    /// pastes abort cleanly instead of clobbering or mixing with user input.
+    private var typingGen: [String: UInt64] = [:]
+    private var lastTypedAt: [String: Date] = [:]
+    private var lastHopResetAt: [String: Date] = [:]
     /// Input-box text that recently failed our empty-box check (a real user
-    /// draft), so we don't repeatedly paste/undo while the user is typing.
-    private var draftGuard: [String: String] = [:]
+    /// draft), with a TTL so slow rendering never blocks wakes indefinitely.
+    private var draftGuard: [String: DraftBlock] = [:]
     private var lastPoll = Date.distantPast
     private var pollInFlight = false
     /// Pause autonomous wake delivery (messages stay queued in SQLite).
     var paused = false
     /// Called on the main actor whenever unread/paused counts by `tabId` change.
     var onCountsChanged: (([String: TabMessageCounts]) -> Void)?
+    /// Called once per distinct mailbox error so DB failures are not silent.
+    var onError: ((String) -> Void)?
     private var lastCounts: [String: TabMessageCounts] = [:]
+    private var lastErrors: [String: String] = [:]
 
     private static let pollInterval: TimeInterval = 0.5
+    private static let resyncInterval: TimeInterval = 15.0
     private static let idleSettle: TimeInterval = 1.0
+    private static let typingQuietWindow: TimeInterval = 3.0
+    private static let hopResetDebounce: TimeInterval = 2.0
+    private static let draftGuardBackoffs: [TimeInterval] = [30.0, 120.0, 600.0]
 
     /// Avoid writing to the user's shared mailbox during smoke tests unless
     /// `AGENTZ_MAILBOX_DB` is explicitly overridden.
@@ -38,6 +52,12 @@ final class MailboxBridge {
         if SmokeTest.logPath == nil { return true }
         let override = ProcessInfo.processInfo.environment[mailboxDbEnv()] ?? ""
         return !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private struct DraftBlock {
+        let text: String
+        let until: Date
+        let attempts: Int
     }
 
     private struct PeerSnapshot: Equatable {
@@ -69,12 +89,26 @@ final class MailboxBridge {
         }
     }
 
-    /// Resets autonomous hop counters for threads involving `tabId`.
+    /// Records a user keystroke in `tabId` and resets autonomous hop counters
+    /// (debounced per tab so rapid typing doesn't hammer SQLite).
     func userTyped(tabId: String) {
+        let now = Date()
+        typingGen[tabId, default: 0] &+= 1
+        lastTypedAt[tabId] = now
         draftGuard[tabId] = nil
         guard enabled else { return }
-        ioQueue.async {
-            try? mailboxResetThreadHops(tabId)
+        if let last = lastHopResetAt[tabId], now.timeIntervalSince(last) < Self.hopResetDebounce {
+            return
+        }
+        lastHopResetAt[tabId] = now
+        ioQueue.async { [weak self] in
+            do {
+                try mailboxResetThreadHops(tabId)
+                Task { @MainActor [weak self] in self?.clearError(for: "reset") }
+            } catch {
+                let message = errorMessage(error)
+                Task { @MainActor [weak self] in self?.reportError(message, for: "reset") }
+            }
         }
     }
 
@@ -86,17 +120,37 @@ final class MailboxBridge {
         }
         let pid = appPid
         ioQueue.async { [weak self] in
-            let resumed = (try? mailboxResumePaused(tabId)) ?? 0
-            let counts = (try? mailboxTabCounts(pid)) ?? [:]
-            Task { @MainActor [weak self] in
-                if let self, counts != self.lastCounts {
-                    self.lastCounts = counts
-                    self.onCountsChanged?(counts)
+            do {
+                let resumed = try mailboxResumePaused(tabId)
+                let counts = try mailboxTabCounts(pid)
+                Task { @MainActor [weak self] in
+                    self?.clearError(for: "resume")
+                    if let self, counts != self.lastCounts {
+                        self.lastCounts = counts
+                        self.onCountsChanged?(counts)
+                    }
+                    self?.lastPoll = .distantPast
+                    completion(resumed)
                 }
-                self?.lastPoll = .distantPast
-                completion(resumed)
+            } catch {
+                let message = errorMessage(error)
+                Task { @MainActor [weak self] in
+                    self?.reportError(message, for: "resume")
+                    completion(0)
+                }
             }
         }
+    }
+
+    private func reportError(_ message: String, for op: String) {
+        guard lastErrors[op] != message else { return }
+        lastErrors[op] = message
+        NSLog("agentz mailbox (%@): %@", op, message)
+        onError?(message)
+    }
+
+    private func clearError(for op: String) {
+        lastErrors[op] = nil
     }
 
     private func repoRoot(for cwd: String) -> String {
@@ -112,6 +166,7 @@ final class MailboxBridge {
         waiting: [ObjectIdentifier: String],
         now: Date
     ) {
+        guard !syncInFlight else { return }
         var snapshots: [PeerSnapshot] = []
         var peers: [Peer] = []
         let ts = Int64(now.timeIntervalSince1970)
@@ -159,11 +214,28 @@ final class MailboxBridge {
             ))
         }
 
-        guard snapshots != lastSynced else { return }
-        lastSynced = snapshots
+        let dueForResync = !snapshots.isEmpty && now.timeIntervalSince(lastSyncAt) >= Self.resyncInterval
+        guard snapshots != lastSynced || dueForResync else { return }
+        syncInFlight = true
         let pid = appPid
-        ioQueue.async {
-            try? mailboxSyncPeers(pid, peers)
+        ioQueue.async { [weak self] in
+            do {
+                try mailboxSyncPeers(pid, peers)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncInFlight = false
+                    self.lastSynced = snapshots
+                    self.lastSyncAt = Date()
+                    self.clearError(for: "sync")
+                }
+            } catch {
+                let message = errorMessage(error)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.syncInFlight = false
+                    self.reportError(message, for: "sync")
+                }
+            }
         }
     }
 
@@ -181,6 +253,22 @@ final class MailboxBridge {
         }
         idleSince = idleSince.filter { liveIds.contains($0.key) }
         draftGuard = draftGuard.filter { liveIds.contains($0.key) }
+        typingGen = typingGen.filter { liveIds.contains($0.key) }
+        lastTypedAt = lastTypedAt.filter { liveIds.contains($0.key) }
+        lastHopResetAt = lastHopResetAt.filter { liveIds.contains($0.key) }
+    }
+
+    private func isQuietForWake(_ tab: Tab, now: Date) -> Bool {
+        guard tab.isRunning, !tab.isBusy, !delivering.contains(tab.tabId) else { return false }
+        let agentKey = tab.linked ?? tab.key
+        guard agentKey.agent.isAgent else { return false }
+        guard let since = idleSince[tab.tabId], now.timeIntervalSince(since) >= Self.idleSettle else {
+            return false
+        }
+        if let typed = lastTypedAt[tab.tabId], now.timeIntervalSince(typed) < Self.typingQuietWindow {
+            return false
+        }
+        return true
     }
 
     private func pollWakesIfNeeded(tabs: [Tab], now: Date) {
@@ -196,29 +284,33 @@ final class MailboxBridge {
             }
             return
         }
-        let shouldWake = !paused && tabs.contains { tab in
-            guard tab.isRunning, !tab.isBusy, !delivering.contains(tab.tabId) else { return false }
-            let agentKey = tab.linked ?? tab.key
-            guard agentKey.agent.isAgent else { return false }
-            guard let since = idleSince[tab.tabId] else { return false }
-            return now.timeIntervalSince(since) >= Self.idleSettle
-        }
+        let shouldWake = !paused && tabs.contains { isQuietForWake($0, now: now) }
 
         lastPoll = now
         pollInFlight = true
         let pid = appPid
         ioQueue.async { [weak self] in
-            let counts = (try? mailboxTabCounts(pid)) ?? [:]
-            let wakes = shouldWake ? ((try? mailboxPendingWakes(pid)) ?? []) : []
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.pollInFlight = false
-                if counts != self.lastCounts {
-                    self.lastCounts = counts
-                    self.onCountsChanged?(counts)
+            do {
+                let counts = try mailboxTabCounts(pid)
+                let wakes = shouldWake ? try mailboxPendingWakes(pid) : []
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pollInFlight = false
+                    self.clearError(for: "poll")
+                    if counts != self.lastCounts {
+                        self.lastCounts = counts
+                        self.onCountsChanged?(counts)
+                    }
+                    guard !wakes.isEmpty else { return }
+                    self.dispatch(wakes: wakes, tabs: tabs)
                 }
-                guard !wakes.isEmpty else { return }
-                self.dispatch(wakes: wakes, tabs: tabs)
+            } catch {
+                let message = errorMessage(error)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.pollInFlight = false
+                    self.reportError(message, for: "poll")
+                }
             }
         }
     }
@@ -227,12 +319,9 @@ final class MailboxBridge {
         let grouped = Dictionary(grouping: wakes) { $0.toTabId ?? "" }
         let now = Date()
         for (tabId, messages) in grouped where !tabId.isEmpty && !messages.isEmpty {
-            guard !delivering.contains(tabId),
-                  let tab = tabs.first(where: { $0.tabId == tabId }),
-                  tab.isRunning, !tab.isBusy,
-                  let terminal = tab.terminal,
-                  let since = idleSince[tabId],
-                  now.timeIntervalSince(since) >= Self.idleSettle
+            guard let tab = tabs.first(where: { $0.tabId == tabId }),
+                  isQuietForWake(tab, now: now),
+                  let terminal = tab.terminal
             else { continue }
 
             let agent = (tab.linked ?? tab.key).agent
@@ -253,7 +342,11 @@ final class MailboxBridge {
         terminal: Terminal,
         agent: Agent
     ) async {
+        let now = Date()
         guard tab.isRunning, !tab.isBusy else { return }
+        if let typed = lastTypedAt[tab.tabId], now.timeIntervalSince(typed) < Self.typingQuietWindow {
+            return
+        }
         // Only inject when the prompt box is visible (nil means a permission
         // prompt or menu is open). Empty boxes in Claude/Codex/Antigravity can
         // still contain dimmed placeholder text in plain screen dumps, so we
@@ -262,19 +355,35 @@ final class MailboxBridge {
               let beforeInput = AgentInput.text(in: beforeScreen, agent: agent)
         else { return }
 
-        if let blocked = draftGuard[tab.tabId] {
-            if beforeInput == blocked { return }
+        let previousBlock = draftGuard[tab.tabId]
+        if let previousBlock, previousBlock.text == beforeInput, previousBlock.until > now {
+            return
+        }
+        if let previousBlock, previousBlock.text != beforeInput {
             draftGuard[tab.tabId] = nil
         }
 
+        let gen = typingGen[tab.tabId] ?? 0
         let (line, inlined) = Self.formatWakeLine(messages)
+        let ids = messages.map(\.id)
         let minMatch = min(line.count, 20)
         terminal.paste(line)
 
         var pasted = false
         for _ in 0 ..< 16 {
             try? await Task.sleep(for: .milliseconds(75))
-            guard tab.isRunning, !tab.isBusy else { return }
+            // User started typing during verification: abort without deleting
+            // their keys or pressing Enter, and mark injected (unread) since
+            // the pasted line is already visible in front of the user.
+            if (typingGen[tab.tabId] ?? 0) != gen {
+                markInjected(ids: ids, markRead: false)
+                return
+            }
+            guard tab.isRunning else { return }
+            if tab.isBusy {
+                terminal.deleteBackward(line.count)
+                return
+            }
             if let screen = terminal.screenText(),
                let input = AgentInput.text(in: screen, agent: agent)
             {
@@ -286,9 +395,26 @@ final class MailboxBridge {
             }
         }
 
+        if (typingGen[tab.tabId] ?? 0) != gen {
+            markInjected(ids: ids, markRead: false)
+            return
+        }
+        guard tab.isRunning else { return }
+
         guard pasted else {
             terminal.deleteBackward(line.count)
-            draftGuard[tab.tabId] = beforeInput
+            let attempts = (previousBlock?.text == beforeInput ? previousBlock?.attempts ?? 0 : 0) + 1
+            let ttl = Self.draftGuardBackoffs[min(attempts - 1, Self.draftGuardBackoffs.count - 1)]
+            draftGuard[tab.tabId] = DraftBlock(
+                text: beforeInput,
+                until: Date().addingTimeInterval(ttl),
+                attempts: attempts
+            )
+            return
+        }
+
+        if tab.isBusy {
+            terminal.deleteBackward(line.count)
             return
         }
 
@@ -296,37 +422,71 @@ final class MailboxBridge {
         terminal.pressEnter()
         // Reset idle timer so another wake waits for the new turn to finish.
         idleSince[tab.tabId] = nil
-        let ids = messages.map(\.id)
+        markInjected(ids: ids, markRead: inlined)
+    }
+
+    private func markInjected(ids: [Int64], markRead: Bool) {
         let pid = appPid
         ioQueue.async { [weak self] in
-            try? mailboxMarkInjected(ids, inlined)
-            let counts = (try? mailboxTabCounts(pid)) ?? [:]
-            Task { @MainActor [weak self] in
-                guard let self, counts != self.lastCounts else { return }
-                self.lastCounts = counts
-                self.onCountsChanged?(counts)
+            do {
+                try mailboxMarkInjected(ids, markRead)
+                let counts = try mailboxTabCounts(pid)
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.clearError(for: "mark")
+                    if counts != self.lastCounts {
+                        self.lastCounts = counts
+                        self.onCountsChanged?(counts)
+                    }
+                }
+            } catch {
+                let message = errorMessage(error)
+                Task { @MainActor [weak self] in self?.reportError(message, for: "mark") }
             }
         }
+    }
+
+    /// Removes control (`Cc`), format/bidi (`Cf`), and line/paragraph separator
+    /// scalars so untrusted text cannot emit escape sequences or break out of
+    /// bracketed paste.
+    nonisolated static func sanitizeForPTY(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            if scalar == "\t" {
+                out.append(" ")
+                continue
+            }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                continue
+            default:
+                out.append(scalar)
+            }
+        }
+        return String(out)
     }
 
     /// Formats one or more queued wake messages into a single prompt line.
     /// Returns `inlined: true` when the full body was placed directly into the
     /// prompt (so it can be marked read immediately).
-    static func formatWakeLine(_ messages: [MailboxMessage]) -> (line: String, inlined: Bool) {
+    nonisolated static func formatWakeLine(_ messages: [MailboxMessage]) -> (line: String, inlined: Bool) {
         if messages.count == 1, let m = messages.first {
-            let oneLine = m.body
+            let raw = m.body
                 .replacingOccurrences(of: "\r\n", with: "\n")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            if !oneLine.contains("\n"), !oneLine.contains("\r"), oneLine.count <= 160 {
-                let clean = oneLine.replacingOccurrences(of: "\t", with: " ")
-                var text = "[agentz msg #\(m.id) from \(m.fromLabel)]: \(clean)"
+            if !raw.contains("\n"), !raw.contains("\r"), raw.count <= 160 {
+                let cleanBody = sanitizeForPTY(raw)
+                let cleanFrom = sanitizeForPTY(m.fromLabel)
+                var text = "[agentz msg #\(m.id) from \(cleanFrom)]: \(cleanBody)"
                 if let fromId = m.fromTabId, !fromId.isEmpty {
-                    text += " — reply: agentz msg send \(fromId.prefix(8)) --reply-to \(m.id) \"...\""
+                    let cleanId = sanitizeForPTY(String(fromId.prefix(8)))
+                    text += " — reply: agentz msg send \(cleanId) --reply-to \(m.id) \"...\""
                 }
                 return (text, true)
             }
         }
-        let summary = messages.prefix(3).map { "#\($0.id) from \($0.fromLabel)" }.joined(separator: ", ")
+        let summary = messages.prefix(3).map { "#\($0.id) from \(sanitizeForPTY($0.fromLabel))" }.joined(separator: ", ")
         let more = messages.count > 3 ? " +\(messages.count - 3) more" : ""
         let noun = messages.count == 1 ? "message" : "messages"
         return ("[agentz] \(messages.count) unread \(noun) (\(summary)\(more)). Run `agentz msg inbox` to read and reply.", false)

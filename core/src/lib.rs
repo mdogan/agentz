@@ -830,6 +830,11 @@ pub fn mailbox_resume_paused(tab_id: String) -> Result<u32, CoreError> {
 }
 
 #[uniffi::export]
+pub fn mailbox_tab_id_in_use(tab_id: String, app_pid: u32) -> bool {
+    mailbox::tab_id_in_use(None, &tab_id, app_pid)
+}
+
+#[uniffi::export]
 pub fn configure_messaging_skill(action: String) -> Result<String, CoreError> {
     Ok(mailbox::configure_messaging_skill(&action)?)
 }

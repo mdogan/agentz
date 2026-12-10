@@ -21,6 +21,10 @@ pub struct SavedTab {
     pub id: Option<String>,
     pub cwd: PathBuf,
     pub title: String,
+    /// Stable mailbox peer UUID preserved across restarts.
+    #[uniffi(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<String>,
 }
 
 /// Where the second pane goes when the pane area is split.
@@ -312,6 +316,7 @@ mod tests {
             id: id.map(str::to_string),
             cwd: PathBuf::from("/tmp"),
             title: "tab".into(),
+            tab_id: None,
         };
         save_in(
             &dir,
@@ -366,6 +371,7 @@ mod tests {
             id: Some("one".into()),
             cwd: PathBuf::from("/repo"),
             title: "tab".into(),
+            tab_id: None,
         };
         let state = SavedState {
             tabs: vec![tab.clone()],
@@ -388,6 +394,7 @@ mod tests {
             id: Some(id.into()),
             cwd: PathBuf::from("/tmp"),
             title: "tab".into(),
+            tab_id: None,
         };
         save_in(
             &dir,
@@ -502,6 +509,7 @@ mod tests {
             id: Some(id.into()),
             cwd: PathBuf::from("/tmp"),
             title: "tab".into(),
+            tab_id: None,
         };
         let state = |ids: &[&str]| SavedState {
             tabs: ids.iter().map(|id| tab(id)).collect(),

@@ -796,7 +796,8 @@ private struct RowView: View {
                             ? "1 paused message (hop limit reached). Click to resume."
                             : "\(messages.paused) paused messages (hop limit reached). Click to resume.")
                         .accessibilityLabel("Resume paused messages")
-                    } else if let messages, messages.unread > 0 {
+                    }
+                    if let messages, messages.unread > 0 {
                         HStack(spacing: 2) {
                             Image(systemName: "envelope.fill")
                             Text("\(messages.unread)")

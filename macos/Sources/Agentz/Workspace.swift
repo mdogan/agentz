@@ -449,6 +449,9 @@ final class Workspace {
             self?.rawMessageCounts = counts
             self?.syncMessageCounts()
         }
+        mailbox.onError = { [weak self] msg in
+            self?.setStatus("Agent messaging error: \(msg)")
+        }
         findRoot()
     }
 
@@ -654,7 +657,7 @@ final class Workspace {
             r.cwd
         }
         let title = session?.title ?? (agent == .shell ? Launch.shellName : r.title)
-        return SavedTab(agent: agent, id: id, cwd: cwd, title: title)
+        return SavedTab(agent: agent, id: id, cwd: cwd, title: title, tabId: r.tabId)
     }
 
     /// Hands the open tabs to `keepTabs` soon, once for all changes made
@@ -698,7 +701,7 @@ final class Workspace {
             // next launch tries again.
             let elsewhere = tab.agent == .claude ? tab.id.flatMap { claudeRunningElsewhere($0, quickShellPid()) } : nil
             if elsewhere != nil { skipped += 1 }
-            if elsewhere == nil, start(tab.agent, resume: tab.id, cwd: tab.cwd, title: tab.title, focus: false) {
+            if elsewhere == nil, start(tab.agent, resume: tab.id, cwd: tab.cwd, title: tab.title, focus: false, tabId: tab.tabId) {
                 started[i] = current
             } else {
                 if saved.active.map(Int.init) == i { failed.active = UInt32(failed.tabs.count) }
@@ -1827,7 +1830,7 @@ final class Workspace {
     /// that one's conversation. Returns false if it could not start.
     @discardableResult
     func start(
-        _ agent: Agent, resume: String?, fork: Bool = false, cwd: String, title: String, focus: Bool = true, pane: Int? = nil
+        _ agent: Agent, resume: String?, fork: Bool = false, cwd: String, title: String, focus: Bool = true, pane: Int? = nil, tabId: String? = nil
     ) -> Bool {
         guard checkFolder(cwd) else { return false }
         if agent == .git { return startGit(cwd, focus: focus) }
@@ -1866,11 +1869,15 @@ final class Workspace {
         case (.git, _):
             return false
         }
-        let tabId = UUID().uuidString.lowercased()
-        let launch = agent == .shell ? Launch.shell(tabId: tabId) : Launch.agent(agent, args: args, cwd: cwd, tabId: tabId)
+        let resolvedTabId: String = if let tabId, !tabId.isEmpty, !mailboxTabIdInUse(tabId, UInt32(getpid())) {
+            tabId
+        } else {
+            UUID().uuidString.lowercased()
+        }
+        let launch = agent == .shell ? Launch.shell(tabId: resolvedTabId) : Launch.agent(agent, args: args, cwd: cwd, tabId: resolvedTabId)
         let terminal = Terminal(command: launch.command, cwd: cwd, env: launch.env)
         // A fork's own id has no transcript to resume until Claude writes it.
-        let tab = Tab(tabId: tabId, key: key, content: terminal, cwd: cwd, title: title, resumed: resume != nil && agent != .shell && !fork)
+        let tab = Tab(tabId: resolvedTabId, key: key, content: terminal, cwd: cwd, title: title, resumed: resume != nil && agent != .shell && !fork)
         terminal.onSignal = { [weak tab] signal in tab?.turns.receive(signal) }
         terminal.onExit = { [weak self, weak tab] in
             guard let self, let tab else { return }

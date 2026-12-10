@@ -194,8 +194,8 @@ private func cmdSend(_ args: [String]) throws {
             i = args.count
             continue
         default:
-            if args[i].hasPrefix("-"), target == nil {
-                throw MsgCLIError("unknown option '\(args[i])'")
+            if args[i].hasPrefix("-") {
+                throw MsgCLIError("unknown option '\(args[i])' (use '--' before message text starting with '-')")
             }
             if target == nil {
                 target = args[i]
@@ -355,8 +355,8 @@ private func cmdBoard(_ args: [String]) throws {
             i = rest.count
             continue
         default:
-            if rest[i].hasPrefix("-"), mode == "read" {
-                throw MsgCLIError("unknown option '\(rest[i])'")
+            if rest[i].hasPrefix("-") {
+                throw MsgCLIError("unknown option '\(rest[i])' (use '--' before text starting with '-')")
             }
             parts.append(rest[i])
         }
