@@ -32,17 +32,28 @@ struct HistoryView: View {
             } else {
                 ScrollViewReader { proxy in
                     List(selection: commitSelection) {
-                        ForEach(Array(commits.enumerated()), id: \.element.id) { index, commit in
-                            CommitRow(
-                                commit: commit,
-                                remoteBranches: remoteBranches,
-                                graphRow: graph?.rows[index],
-                                graphColumnCount: graph?.columnCount ?? 0,
-                                showsGraph: showsGraph
-                            )
-                            .modifier(OpenDetailOnTap(openDetail: openDetail) {
-                                store.selectCommit(commit)
-                            })
+                        // Keyed by a stored hash: an ID read through a tuple of
+                        // `enumerated()` copied the whole commit, for every row on
+                        // every update.
+                        ForEach(commits.indices.map { HistoryRowID(hash: commits[$0].hash, index: $0) }, id: \.hash) { row in
+                            let commit = commits[row.index]
+                            // The container makes each commit exactly one row by its
+                            // type. `OpenDetailOnTap` alone, a modifier with an `if`,
+                            // does not, and then every List update, a click included,
+                            // walks the views of all rows before the one it needs: in
+                            // a long history that froze the app for seconds.
+                            HStack(spacing: 0) {
+                                CommitRow(
+                                    commit: commit,
+                                    remoteBranches: remoteBranches,
+                                    graphRow: graph?.rows[row.index],
+                                    graphColumnCount: graph?.columnCount ?? 0,
+                                    showsGraph: showsGraph
+                                )
+                                .modifier(OpenDetailOnTap(openDetail: openDetail) {
+                                    store.selectCommit(commit)
+                                })
+                            }
                             .tag(commit.hash)
                             .contextMenu {
                                 CommitMenu(commit: commit)
@@ -128,6 +139,11 @@ struct HistoryView: View {
             return true
         }
     }
+}
+
+private struct HistoryRowID {
+    let hash: String
+    let index: Int
 }
 
 /// In a narrow pane, a click on a commit also opens its detail. The tap
