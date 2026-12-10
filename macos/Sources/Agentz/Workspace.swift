@@ -1539,9 +1539,8 @@ final class Workspace {
         currentTab.map(folder(of:)) ?? root
     }
 
-    /// The folder whose repository the git panel shows: the shown
-    /// session's, or with none shown, the one picked in the list. Nil with
-    /// neither.
+    /// The folder whose repository Open Git opens: the shown session's, or
+    /// with none shown, the one picked in the list. Nil with neither.
     var gitFolder: String? {
         if let r = currentTab { return folder(of: r) }
         guard let key = selection else { return nil }
@@ -1930,13 +1929,12 @@ final class Workspace {
     /// `change`, it shows that changed file's diff. False, with a status
     /// line, outside a repository.
     @discardableResult
-    func openGit(_ cwd: String, showing change: ChangeEntryID? = nil) -> Bool {
+    func openGit(_ cwd: String) -> Bool {
         guard checkFolder(cwd) else { return false }
         let root = projectRoot(cwd)
         if let r = tabs.first(where: { $0.key == SessionKey(.git, root) && $0.isRunning }) {
             selection = r.key
             show(r, for: r.key)
-            if let change { r.git?.showChange(change) }
             focusTerminal?()
             return true
         }
@@ -1945,7 +1943,6 @@ final class Workspace {
             return false
         }
         let started = startGit(root, focus: true)
-        if started, let change { currentTab?.git?.showChange(change) }
         prune()
         return started
     }

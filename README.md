@@ -6,9 +6,9 @@ See [macos/README.md](macos/README.md) for how to use it. The Rust core it uses 
 
 ## Screenshots
 
-**Sessions and status.** Keep Claude Code, Codex and Antigravity sessions together, see which agents are working or need you, and track context usage and rate limits. The Changes panel shows changed files beside the terminal.
+**Sessions and status.** Keep Claude Code, Codex and Antigravity sessions together, see which agents are working or need you, and track context usage and rate limits.
 
-![Session list, Codex terminal, and Changes panel](docs/screenshots/sessions.png)
+![Session list and Codex terminal](docs/screenshots/sessions.png)
 
 **Split panes.** Split the window into as many panes as you like, side by side and above each other, as in Ghostty or iTerm2, with a session in each, including agents in separate git worktrees.
 

@@ -706,18 +706,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         workspace?.focusPane(PaneSide.allCases[sender.tag])
     }
     @objc func toggleQuickTerminal(_: Any?) { quickTerminal?.toggle() }
-    @objc func toggleGit(_: Any?) { windowController?.toggleGit() }
 
     // MARK: - Git
 
     /// The git tab in the focused pane.
     private var gitTab: GitSession? { workspace?.currentTab?.git }
 
-    /// Where the Git menu acts: the git tab in the focused pane, or else
-    /// the Changes panel while it shows a repository.
-    private var gitStore: RepositoryStore? {
-        gitTab?.store ?? windowController?.git.shownStore
-    }
 
     /// The git tab of the shown session's repository, or of the one picked
     /// in the list.
@@ -731,28 +725,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         workspace.openGit(folder)
     }
 
-    /// In a git tab, its changes; elsewhere, shows or hides the Changes panel.
-    @objc func showGitChanges(_: Any?) {
-        if let gitTab {
-            gitTab.store.selectChanges()
-        } else {
-            windowController?.toggleGit()
-        }
+    /// The changes in the git tab, which opens first if needed.
+    @objc func showGitChanges(_ sender: Any?) {
+        openGit(sender)
+        gitTab?.store.selectChanges()
     }
 
     @objc func showGitHistory(_: Any?) { gitTab?.store.showHistory() }
 
-    @objc func switchBranch(_: Any?) { gitStore?.showBranchPicker() }
-    @objc func newBranch(_: Any?) { gitStore?.showNewBranchSheet() }
+    @objc func switchBranch(_: Any?) { gitTab?.store.showBranchPicker() }
+    @objc func newBranch(_: Any?) { gitTab?.store.showNewBranchSheet() }
     @objc func pathHistory(_: Any?) { gitTab?.store.showPathHistoryPicker() }
     @objc func openCommit(_: Any?) { gitTab?.store.showCommitHashPicker() }
-    @objc func gitFetch(_: Any?) { gitStore?.fetch() }
-    @objc func gitPull(_: Any?) { gitStore?.pull() }
-    @objc func gitPush(_: Any?) { gitStore?.requestPushConfirmation() }
-    @objc func gitRefresh(_: Any?) { gitStore?.refresh() }
+    @objc func gitFetch(_: Any?) { gitTab?.store.fetch() }
+    @objc func gitPull(_: Any?) { gitTab?.store.pull() }
+    @objc func gitPush(_: Any?) { gitTab?.store.requestPushConfirmation() }
+    @objc func gitRefresh(_: Any?) { gitTab?.store.refresh() }
 
     @objc func gitCommandLog(_: Any?) {
-        GitCommandLog.shared.requestFocus(on: gitStore?.repositoryURL)
+        GitCommandLog.shared.requestFocus(on: gitTab?.store.repositoryURL)
         GitWindows.openCommandLog()
     }
 
@@ -869,7 +860,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         #selector(focusTerminal(_:)), #selector(nextSession(_:)), #selector(previousSession(_:)), #selector(nextAttention(_:)),
         #selector(toggleSessionList(_:)), #selector(toggleAutoHide(_:)), #selector(splitRight(_:)), #selector(splitDown(_:)),
         #selector(unsplit(_:)), #selector(evenPanes(_:)), #selector(focusOtherPane(_:)), #selector(focusPreviousPane(_:)),
-        #selector(focusPaneSide(_:)), #selector(toggleGit(_:)),
+        #selector(focusPaneSide(_:)),
         #selector(openGit(_:)), #selector(showGitChanges(_:)), #selector(showGitHistory(_:)),
         #selector(switchBranch(_:)), #selector(newBranch(_:)), #selector(pathHistory(_:)), #selector(openCommit(_:)),
         #selector(gitFetch(_:)), #selector(gitPull(_:)), #selector(gitPush(_:)), #selector(gitRefresh(_:)),
@@ -934,19 +925,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             return !workspace.attentionKeys.isEmpty
         case #selector(toggleAutoHide(_:)):
             item.state = windowController?.autoHide == true ? .on : .off
-        case #selector(toggleGit(_:)):
-            item.state = windowController?.isGitShown == true ? .on : .off
-            // A git tab on screen has the changes itself.
-            return windowController?.isGitTabShown == false
         case #selector(openGit(_:)), #selector(showGitChanges(_:)):
             return windowController != nil
         case #selector(showGitHistory(_:)), #selector(pathHistory(_:)), #selector(openCommit(_:)):
             // They show the history, which only a git tab has.
             return gitTab?.store.repositoryURL != nil
         case #selector(switchBranch(_:)), #selector(newBranch(_:)), #selector(gitRefresh(_:)):
-            return gitStore != nil
+            return gitTab != nil
         case #selector(gitFetch(_:)), #selector(gitPull(_:)), #selector(gitPush(_:)):
-            return gitStore.map { !$0.isLoading } ?? false
+            return gitTab.map { !$0.store.isLoading } ?? false
         case #selector(toggleQuickTerminal(_:)):
             item.state = quickTerminal?.isShown == true ? .on : .off
         case #selector(increaseFontSize(_:)), #selector(decreaseFontSize(_:)):
@@ -1027,7 +1014,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let sidebar = add(view, "Toggle Session List", #selector(toggleSessionList(_:)), "s")
         sidebar.keyEquivalentModifierMask = [.command, .control]
         add(view, "Auto-Hide Session List", #selector(toggleAutoHide(_:)))
-        add(view, "Changes Panel", #selector(toggleGit(_:)), "C")
         view.addItem(.separator())
         add(view, "Split Right", #selector(splitRight(_:)), "d")
         add(view, "Split Down", #selector(splitDown(_:)), "D")
@@ -1074,8 +1060,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         sessions.addItem(.separator())
         add(sessions, "Pause Agent Messaging", #selector(toggleMessagingPaused(_:)))
 
-        // For the git tab in the focused pane, else for the Changes panel's
-        // repository. GitFork's keys, where agentz has no other use for them.
+        // For the git tab in the focused pane. GitFork's keys, where agentz
+        // has no other use for them.
         let git = submenu(main, "Git")
         add(git, "Open Git", #selector(openGit(_:)), "g").keyEquivalentModifierMask = [.command, .option]
         add(git, "Changes", #selector(showGitChanges(_:)), "p")

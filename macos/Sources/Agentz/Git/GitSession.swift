@@ -1,13 +1,11 @@
 import AgentzCore
 import AppKit
-import Combine
 import SwiftUI
 
 /// A tab that shows a repository's git client: GitFork's whole window, in a
-/// pane like a terminal. There is one per worktree. It has a store of its
-/// own, so what it shows does not change the Changes panel; each reads the
-/// repository again when files change. It reads only while it is in a pane
-/// and the window can be seen.
+/// pane like a terminal. There is one per worktree. It reads the repository
+/// again when files change, but only while it is in a pane and the window
+/// can be seen.
 @MainActor
 final class GitSession: PaneContent {
     let root: URL
@@ -17,9 +15,6 @@ final class GitSession: PaneContent {
     private(set) var isRunning = true
     private var visible = false
     private var windowVisible = true
-    /// A change to show once the repository is read and has it.
-    private var pendingChange: ChangeEntryID?
-    private var changesRead: AnyCancellable?
 
     init(root: URL) {
         self.root = root
@@ -27,27 +22,8 @@ final class GitSession: PaneContent {
         // Read once now; watch only while shown.
         store.setMonitoringActive(false)
         store.openRepository(root)
-        // `changes` is published before it changes: look after.
-        changesRead = store.$changes.receive(on: DispatchQueue.main).sink { [weak self] _ in
-            MainActor.assumeIsolated { self?.showPendingChange() }
-        }
     }
 
-    /// Shows the changes, with the diff of the file `id`, as soon as the
-    /// repository has it.
-    func showChange(_ id: ChangeEntryID) {
-        pendingChange = id
-        store.selectChanges()
-        showPendingChange()
-    }
-
-    private func showPendingChange() {
-        guard let id = pendingChange, store.changeEntries.contains(where: { $0.id == id }) else { return }
-        pendingChange = nil
-        if store.selectedSection != .changes { store.selectChanges() }
-        store.selectChangeEntry(id)
-        store.compactDetailShown = true
-    }
 
     /// The branch it is on, for the session list.
     var title: String {
@@ -458,14 +434,11 @@ private struct GitTabButton: View {
     }
 }
 
-/// The sheets, alerts and the busy label the git views use, for both the
-/// Changes panel and the git tab.
+/// The sheets, alerts and the busy label the git tab uses.
 struct GitDialogs: ViewModifier {
     @ObservedObject var store: RepositoryStore
     @Binding var showingStashSheet: Bool
     let stashScope: StashScope
-    /// It can show a branch's commits: the git tab can, the Changes panel can't.
-    var showsHistory = true
 
     func body(content: Content) -> some View {
         content
@@ -509,7 +482,7 @@ struct GitDialogs: ViewModifier {
                     .lookWindowStyle()
             }
             .sheet(isPresented: $store.isShowingBranchPicker) {
-                BranchPickerSheet(showsCommits: showsHistory)
+                BranchPickerSheet()
                     .environmentObject(store)
                     .lookWindowStyle()
             }

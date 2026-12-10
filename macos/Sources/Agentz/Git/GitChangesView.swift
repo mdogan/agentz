@@ -5,9 +5,6 @@ struct GitChangesView: View {
     @EnvironmentObject private var store: RepositoryStore
     @Binding var showingStashSheet: Bool
     @Binding var stashScope: StashScope
-    /// With the menu that stashes changes. The Changes panel leaves it to
-    /// the git tab.
-    var showsStash = true
     @State private var showingCommitSheet = false
 
     var body: some View {
@@ -21,9 +18,7 @@ struct GitChangesView: View {
 
                 Spacer(minLength: 4)
 
-                if showsStash {
-                    stashMenu
-                }
+                stashMenu
 
                 Button {
                     showingCommitSheet = true
@@ -587,7 +582,6 @@ private struct ChangeFolderRow: View {
 private struct ChangeRow: View {
     @Environment(\.compactGitDetail) private var openDetail
     @EnvironmentObject private var store: RepositoryStore
-    @Environment(\.openChange) private var openChange
     static let indentStep: CGFloat = 12
     let entry: ChangeEntry
     /// The file name shown in the tree. The full path stays in the tooltip.
@@ -662,15 +656,6 @@ private struct ChangeRow: View {
                         .help("Resolve this conflict")
                         .disabled(store.isLoading)
                     }
-                    if let openChange {
-                        Button {
-                            openChange(entry.id)
-                        } label: {
-                            Self.rowIcon("arrow.up.left.and.arrow.down.right")
-                        }
-                        .buttonStyle(GitForkHoverButtonStyle(.icon))
-                        .help("Show its diff in the git tab (or double-click the file)")
-                    }
                     if !change.isConflicted {
                         Button {
                             staged ? store.unstage(change) : store.stage(change)
@@ -721,10 +706,6 @@ private struct ChangeRow: View {
     /// toggles one row, a plain click replaces the selection.
     private func handleClick() {
         let modifiers = NSEvent.modifierFlags
-        if let openChange, NSApp.currentEvent?.clickCount == 2, modifiers.isDisjoint(with: [.shift, .command]) {
-            openChange(entry.id)
-            return
-        }
         if modifiers.contains(.shift) {
             store.extendSelection(to: entry)
         } else if modifiers.contains(.command) {
@@ -1001,18 +982,5 @@ private struct CommitSheet: View {
                 : "Create an OpenPGP-signed commit using Git's configured key"
         }
         return store.amend ? "Replace the latest commit" : "Commit the staged changes"
-    }
-}
-
-private struct OpenChangeKey: EnvironmentKey {
-    static var defaultValue: ((ChangeEntryID) -> Void)? { nil }
-}
-
-extension EnvironmentValues {
-    /// What a double-click on a changed file does: the Changes panel opens
-    /// the file in the git tab. Nil does nothing more than a click.
-    var openChange: ((ChangeEntryID) -> Void)? {
-        get { self[OpenChangeKey.self] }
-        set { self[OpenChangeKey.self] = newValue }
     }
 }

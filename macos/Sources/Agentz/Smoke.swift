@@ -741,7 +741,7 @@ final class SmokeTest {
         await selectAndCopyAll(tmp)
         await fontSize(tmp)
         await quickTerminal(tmp)
-        await gitPanel(tmp)
+        await gitChanges(tmp)
         await gitTab(tmp)
         await gitSwitchWithAgent(tmp)
         finish(nil)
@@ -1243,13 +1243,10 @@ final class SmokeTest {
     /// `AGENTZ_SMOKE_SNAPSHOT=<file.png>` saves how the window looks. The
     /// app draws it itself, so no screen recording permission is needed;
     /// Metal terminals come out blank.
-    /// The git panel follows the shown session's repository, reads it again
-    /// by itself when files change, and stages, commits, branches and
-    /// stashes there.
-    private func gitPanel(_ tmp: String) async {
+    /// A git tab reads its repository again by itself when files change,
+    /// and stages, commits and branches there. ⌘P opens it on its changes.
+    private func gitChanges(_ tmp: String) async {
         let ws = workspace
-        let git = window.git
-        let store = git.store
         let repo = tmp + "/git"
         try? FileManager.default.createDirectory(atPath: repo, withIntermediateDirectories: true)
         func run(_ args: String...) {
@@ -1273,23 +1270,18 @@ final class SmokeTest {
         run("commit", "-q", "-m", "first")
 
         let app = NSApp.delegate as! AppDelegate
-        let item = NSMenuItem(title: "", action: #selector(AppDelegate.toggleGit(_:)), keyEquivalent: "")
-        window.setGitShown(false)
         ws.newSession(.shell, cwd: repo)
-        guard let shell = ws.currentTab else { return check("start a shell for the git panel", false) }
+        guard let shell = ws.currentTab else { return check("start a shell for the git changes", false) }
         _ = await wait(5) { shell.terminal!.pid != nil }
-        check("the git panel starts hidden here", !git.isShown && app.validateMenuItem(item) && item.state == .off)
         app.showGitChanges(nil)
-        check("⌘P shows it", window.isGitShown && git.isShown)
-        app.showGitChanges(nil)
-        check("⌘P hides it again", !window.isGitShown && !git.isShown)
-        app.toggleGit(nil)
-        _ = app.validateMenuItem(item)
-        check("⇧⌘C shows it", window.isGitShown && git.isShown && item.state == .on)
-        check("it shows the session's repository", await wait(8) {
-            git.place == .repository && store.repositoryURL.map { realPath($0.path) == realPath(repo) } == true
+        guard let tab = ws.currentTab, let git = tab.git else {
+            return check("⌘P opens a git tab", false, ws.currentTab?.key.description ?? "none")
+        }
+        let store = git.store
+        check("⌘P opens a git tab on its changes", await wait(8) {
+            store.selectedSection == .changes && store.repositoryURL.map { realPath($0.path) == realPath(repo) } == true
                 && store.branch == "main" && store.changes.isEmpty
-        }, "\(git.place) \(String(describing: store.repositoryURL)) \(store.branch)")
+        }, "\(String(describing: store.repositoryURL)) \(store.branch)")
 
         write("a.txt", "one\ntwo\n")
         write("b.txt", "new\n")
@@ -1297,20 +1289,6 @@ final class SmokeTest {
             Set(store.changes.map(\.path)) == ["a.txt", "b.txt"]
         }, "\(store.changes.map(\.path))")
         snapshot("git-changes")
-
-        // A file's button in the panel, or a double-click on it.
-        if let b = store.changeEntries.first(where: { $0.change.path == "b.txt" }) {
-            ws.openGit(repo, showing: b.id)
-            check("a file opens its diff in the git tab", await wait(8) {
-                ws.currentTab?.git.map {
-                    $0.store.selectedSection == .changes && $0.store.selectedChange?.path == "b.txt" && !$0.store.diff.isEmpty
-                } ?? false
-            }, "\(ws.currentTab?.key.description ?? "none")")
-            snapshot("git-tab-change")
-            if let key = ws.currentTab?.key, key.agent == .git { ws.close(key) }
-            ws.open(shell.key)
-        }
-        check("back on the shell, the panel shows again", await wait(3) { ws.current == shell.key && git.isShown })
 
         if let a = store.changes.first(where: { $0.path == "a.txt" }) { store.stage(a) }
         check("a file can be staged", await wait(5) {
@@ -1331,15 +1309,7 @@ final class SmokeTest {
 
         store.createBranch(named: "feature")
         check("a new branch is checked out", await wait(5) { store.branch == "feature" }, store.branch)
-
-        shell.terminal!.run("cd \(shellQuote(tmp))")
-        check("it follows the shell out of the repository", await wait(5) {
-            git.place == .notARepo(folder: tmp) || git.place == .notARepo(folder: realPath(tmp) ?? tmp)
-        }, "\(git.place)")
-        app.toggleGit(nil)
-        _ = app.validateMenuItem(item)
-        check("⇧⌘C hides it again", !window.isGitShown && !git.isShown && item.state == .off)
-        check("and it is out of sight", await wait(3) { self.window.gitPanelWidth == 0 }, "width \(window.gitPanelWidth)")
+        ws.close(tab.key)
         ws.close(shell.key)
     }
 
@@ -1366,12 +1336,7 @@ final class SmokeTest {
         let before = ws.quitCounts()
         let app = NSApp.delegate as! AppDelegate
         let item = NSMenuItem(title: "", action: #selector(AppDelegate.openGit(_:)), keyEquivalent: "")
-        let changes = NSMenuItem(title: "", action: #selector(AppDelegate.toggleGit(_:)), keyEquivalent: "")
-        window.setGitShown(true)
-        check("the Changes panel shows over the shell", window.isGitShown && app.validateMenuItem(changes))
         check("Open Git works from a shell in a repository", app.validateMenuItem(item))
-        let titleButtons = window.windowButtons
-        let buttonsWidth = titleButtons?.frame.width ?? 0
         app.openGit(nil)
         guard let tab = ws.tabs.first(where: { $0.key == key }), let git = tab.git else {
             return check("Open Git opens a git tab for the shell's worktree", false, "\(ws.tabs.map(\.key))")
@@ -1380,14 +1345,6 @@ final class SmokeTest {
         check("a git tab has no pane header", await wait(3) {
             tab.content.paneView.frame == tab.content.paneView.superview?.bounds
         }, "\(tab.content.paneView.frame)")
-        check("the Changes panel hides over it, and can't be shown", await wait(3) {
-            !self.window.isGitShown && self.window.gitPanelWidth == 0
-        } && !app.validateMenuItem(changes), "width \(window.gitPanelWidth)")
-        app.toggleGit(nil)
-        check("not even with ⇧⌘C", !window.isGitShown)
-        check("the window's buttons drop the Changes button", await wait(3) {
-            (titleButtons?.frame.width ?? 0) < buttonsWidth - 20
-        }, "\(buttonsWidth) -> \(titleButtons?.frame.width ?? 0)")
         check("it reads the repository, and its row is named after the branch", await wait(8) {
             git.store.branch == "main" && ws.rows.contains { $0.key == key && $0.title == "main" }
         }, "\(git.store.branch) \(ws.rows.map(\.title))")
@@ -1518,24 +1475,16 @@ final class SmokeTest {
         check("and can't go into the split", !ws.canOpenInSplit(key))
         ws.open(shell.key)
         check("the split comes back without it", ws.panes.split == .right && ws.panes.keys == split.keys, "\(ws.panes)")
-        // The Changes panel hid over the git tab. When it did so with an
-        // animation, switching away this fast left it hidden, as if the
-        // user had hidden it.
-        _ = await wait(1) { false }
-        check("switching away from it at once brings the Changes panel back", window.isGitShown && window.gitPanelWidth > 0,
-              "width \(window.gitPanelWidth)")
         // A hidden git tab stays over the terminals, where SwiftUI took the
         // clicks even then.
         let shellView = shell.terminal!.view
-        _ = await wait(3) { self.window.gitPanelWidth > 0 }
-        _ = await wait(0.5) { false }
+        _ = await wait(1.5) { false }
         let missed = missedClick(shellView)
         check("hidden, it takes no clicks meant for the terminals", git.paneView.isHidden && missed == nil, missed.map { "at \($0)" } ?? "")
         ws.unsplit()
 
         ws.close(key)
         check("closing it removes it", !ws.tabs.contains { $0.key == key } && !git.isRunning)
-        check("and the Changes panel is back", await wait(3) { self.window.isGitShown && self.window.gitPanelWidth > 0 })
         // An earlier version let git tabs into splits. Such a saved split
         // comes back as its tabs on their own.
         var saved = SavedState(tabs: [
@@ -1548,12 +1497,10 @@ final class SmokeTest {
         check("a saved git tab comes back", ws.tabs.contains { $0.key == key && $0.git != nil })
         check("but not in the split it was saved in", ws.panes.split == nil
             && !ws.hiddenSplits.contains { $0.keys.contains(key) }, "\(ws.panes)")
-        check("and hides the Changes panel again", ws.current != key || !window.isGitShown)
         ws.close(key)
         for r in ws.tabs where !tabsBefore.contains(r.key) {
             ws.close(r.key)
         }
-        window.setGitShown(false)
 
         check("outside a repository there is none", !ws.openGit(tmp) && !ws.tabs.contains { $0.key == SessionKey(.git, tmp) })
         ws.close(shell.key)

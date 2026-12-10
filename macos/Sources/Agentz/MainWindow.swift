@@ -3,8 +3,8 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The window: sessions on the left, the shown terminal or git tab in the
-/// middle, and the Changes panel on the right while it is shown.
+/// The window: sessions on the left, and the shown terminal or git tab
+/// next to them.
 @MainActor
 final class MainWindowController: NSWindowController, NSWindowDelegate {
     let workspace: Workspace
@@ -14,18 +14,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private let split = NSSplitViewController()
     private let sidebar: NSHostingController<SidebarView>
     private let sidebarItem: NSSplitViewItem
-    /// The Changes panel's state: the shown session's repository.
-    let git: GitPanelModel
-    /// The Changes panel's place in the split; collapsed while hidden.
-    private let gitItem: NSSplitViewItem
-    private var gitObservation: NSKeyValueObservation?
     /// The list over the terminal, in auto-hide mode.
     let overlay = SidebarOverlay()
     /// The window's buttons, at the right end of the top right pane's
     /// header. Their width changes with the number of sessions that want
-    /// the user, which they show, and with the Changes button, which a git
-    /// tab hides.
-    private var windowButtonsShape = (waiting: 0, changes: true)
+    /// the user, which they show.
+    private var windowButtonsWaiting = 0
     /// The list is out of the split, and shows over the terminal when
     /// wanted.
     private(set) var autoHide = false
@@ -38,24 +32,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         pane = PaneViewController(workspace: workspace, look: look, editNote: actions.editNote)
         sidebar = NSHostingController(rootView: SidebarView(workspace: workspace, look: look, focus: focus, actions: actions))
         sidebarItem = NSSplitViewItem(sidebarWithViewController: sidebar)
-        let git = GitPanelModel()
-        self.git = git
-        // Opening a worktree in the panel starts a session there.
-        git.store.startSession = { [weak workspace] agent, folder in
-            workspace?.newSession(agent, cwd: folder.path)
-        }
-        git.store.worktreeMade = { [weak workspace] made in
-            workspace?.worktreeMade(made)
-        }
-        git.store.agentsWorking = { [weak workspace] root in
-            workspace?.agentsWorking(in: root.path) ?? []
-        }
-        let gitView = NSHostingController(rootView: GitPanel(model: git, look: look) { [weak workspace, weak git] change in
-            if let root = git?.store.repositoryURL { workspace?.openGit(root.path, showing: change) }
-        })
-        // The width it has when first shown; later, the one it had.
-        gitView.view.frame.size.width = Self.gitWidth
-        gitItem = NSSplitViewItem(inspectorWithViewController: gitView)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1200, height: 760),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -86,14 +62,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
             split.addSplitViewItem(sidebarItem)
         }
         split.addSplitViewItem(NSSplitViewItem(viewController: pane))
-        gitItem.minimumThickness = Self.gitWidths.lowerBound
-        gitItem.maximumThickness = Self.gitWidths.upperBound
-        gitItem.canCollapse = true
-        split.addSplitViewItem(gitItem)
         if !autoHide { split.splitView.autosaveName = Self.splitName }
-        // After the split's saved layout, which may say otherwise.
-        gitWanted = SmokeTest.logPath == nil && UserDefaults.standard.bool(forKey: Self.gitShownKey)
-        gitItem.isCollapsed = !gitWanted
         window.contentViewController = split
         window.setContentSize(NSSize(width: 1200, height: 760))
         window.center()
@@ -101,17 +70,12 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         window.delegate = self
 
         // The split buttons, at the right end of the top right pane's header.
-        let buttons = NSHostingView(rootView: SplitButtons(workspace: workspace, look: look, git: git) { [weak self] in
-            self?.toggleGit()
-        })
+        let buttons = NSHostingView(rootView: SplitButtons(workspace: workspace, look: look))
         buttons.safeAreaRegions = []
         pane.windowButtons = buttons
 
         workspace.onLayout = { [weak self] in self?.layout() }
-        workspace.onTick = { [weak self] in
-            self?.updateTitle()
-            self?.followGit()
-        }
+        workspace.onTick = { [weak self] in self?.updateTitle() }
         workspace.focusTerminal = { [weak self] in self?.focusTerminal() }
         workspace.isUserPresent = { [weak window] in
             NSApp.isActive && window?.isKeyWindow == true && userIdleTime() < Workspace.awayAfter
@@ -121,19 +85,13 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         // Dragging a session out of the list, to drop it on a pane.
         pane.onSessionDrag = { [weak self] in self?.overlay.hide() }
-        // Hidden by dragging its edge, too.
-        gitObservation = gitItem.observe(\.isCollapsed) { [weak self] item, _ in
-            MainActor.assumeIsolated { self?.gitCollapsed(item.isCollapsed) }
-        }
-        updateGitPanel()
-        // Nothing is read for the panel while the window can't be seen.
+        // Git tabs read nothing while the window can't be seen.
         NotificationCenter.default.addObserver(
             forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
-                guard let self, let window = self.window else { return }
+                guard let window = self?.window else { return }
                 let visible = window.occlusionState.contains(.visible)
-                git.setWindowVisible(visible)
                 for tab in workspace.tabs { tab.git?.setWindowVisible(visible) }
             }
         }
@@ -159,7 +117,6 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     private func layout() {
         pane.sync()
         updateTitle()
-        updateGitPanel()
     }
 
     private func updateTitle() {
@@ -181,9 +138,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         let waiting = workspace.attentionKeys.count
         let badge = waiting > 0 ? String(waiting) : nil
         if NSApp.dockTile.badgeLabel != badge { NSApp.dockTile.badgeLabel = badge }
-        let shape = (waiting: waiting, changes: !workspace.showsGitTab)
-        if shape != windowButtonsShape {
-            windowButtonsShape = shape
+        if waiting != windowButtonsWaiting {
+            windowButtonsWaiting = waiting
             // SwiftUI redraws the buttons on the next pass; measure after it.
             DispatchQueue.main.async { [weak pane] in pane?.layoutPanes() }
         }
@@ -239,70 +195,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    // MARK: - Git
-
-    private static let gitWidth: CGFloat = 460
-    private static let gitWidths: ClosedRange<CGFloat> = 340 ... 1000
-    private static let gitShownKey = "gitPanelShown"
-
-    /// The user wants the Changes panel, as kept across launches. It still
-    /// hides while a git tab is on screen, which has the changes itself.
-    private var gitWanted = false
-
-    var isGitShown: Bool { !gitItem.isCollapsed }
-
-    /// The split buttons and the Changes button, for the smoke test.
+    /// The split buttons, for the smoke test.
     var windowButtons: NSView? { pane.windowButtons }
-
-    /// A git tab is on screen, on its own as always: the Changes panel
-    /// stays hidden then, and can't be shown.
-    var isGitTabShown: Bool { workspace.panes.keys.contains { $0?.agent == .git } }
-
-    /// How wide the Changes panel is on screen: 0 while hidden.
-    var gitPanelWidth: CGFloat {
-        let view = gitItem.viewController.view
-        return view.isHiddenOrHasHiddenAncestor || view.window == nil ? 0 : view.frame.width
-    }
-
-    func toggleGit() {
-        guard !isGitTabShown else { return }
-        setGitShown(!gitWanted)
-    }
-
-    /// Shows or hides the Changes panel from now on, and on the next launch.
-    func setGitShown(_ shown: Bool) {
-        gitWanted = shown
-        if SmokeTest.logPath == nil { UserDefaults.standard.set(shown, forKey: Self.gitShownKey) }
-        updateGitPanel()
-    }
-
-    /// The panel shows when it is wanted and no git tab is on screen. It
-    /// shows and hides at once, without an animation: a collapse that a
-    /// quick switch to another session cut short ended with the panel
-    /// collapsed anyway, which `gitCollapsed` took for the user hiding it.
-    private func updateGitPanel() {
-        let shown = gitWanted && !isGitTabShown
-        if isGitShown != shown { gitItem.isCollapsed = !shown }
-        if shown { git.follow(workspace.gitFolder) }
-        git.isShown = shown
-    }
-
-    /// The panel was collapsed or expanded. Not by `updateGitPanel`, which
-    /// expects that: the user dragged its edge.
-    private func gitCollapsed(_ collapsed: Bool) {
-        guard collapsed != !(gitWanted && !isGitTabShown) else { return }
-        if isGitTabShown {
-            updateGitPanel()
-        } else {
-            setGitShown(!collapsed)
-        }
-    }
-
-    /// The panel shows the changes in the repository of the session on
-    /// screen, or of the one picked in the list.
-    private func followGit() {
-        if git.isShown { git.follow(workspace.gitFolder) }
-    }
 
     // MARK: - Auto-hide
 
@@ -375,12 +269,10 @@ private func userIdleTime() -> TimeInterval {
 
 /// The window's buttons, in the top right pane's header. The split buttons
 /// each do what their View menu item does: split the focused pane that
-/// way. The last one shows or hides the Changes panel.
+/// way.
 private struct SplitButtons: View {
     let workspace: Workspace
     let look: Look
-    let git: GitPanelModel
-    let toggleGit: () -> Void
 
     var body: some View {
         HStack(spacing: PaneViewController.buttonGap) {
@@ -390,8 +282,6 @@ private struct SplitButtons: View {
             }
             SplitButton(workspace: workspace, look: look, direction: .right)
             SplitButton(workspace: workspace, look: look, direction: .down)
-            // A git tab shows the changes itself.
-            if !workspace.showsGitTab { GitButton(git: git, look: look, toggle: toggleGit) }
         }
         .padding(.trailing, PaneViewController.buttonsInset)
         .frame(maxHeight: .infinity)
@@ -423,29 +313,6 @@ private struct AttentionButton: View {
         }
         .buttonStyle(.plain)
         .onHover { hovered = $0 }
-    }
-}
-
-private struct GitButton: View {
-    let git: GitPanelModel
-    let look: Look
-    let toggle: () -> Void
-    @State private var hovered = false
-
-    var body: some View {
-        let on = git.isShown
-        Button(action: toggle) {
-            Image(systemName: "plus.forwardslash.minus")
-                .font(.system(size: 14, weight: on ? .semibold : .regular))
-                .foregroundStyle(on ? look.accent : look.secondary)
-                .frame(width: PaneViewController.buttonWidth, height: PaneViewController.buttonHeight)
-                .background(hovered ? look.selection : .clear, in: RoundedRectangle(cornerRadius: 5))
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { hovered = $0 }
-        .help(on ? "Hide Changes (⇧⌘C)" : "Show Changes (⇧⌘C)")
-        .accessibilityLabel(on ? "Hide Changes" : "Show Changes")
     }
 }
 
@@ -855,8 +722,7 @@ final class PaneViewController: NSViewController {
         layoutPanes()
     }
 
-    /// As tall as a git tab's bar and the Changes panel's header, so the
-    /// lines under them meet.
+    /// As tall as a git tab's bar, so the lines under them meet.
     static let headerHeight: CGFloat = 36
     /// The pane's buttons and the window's share a size, a gap and an
     /// inset from the right.

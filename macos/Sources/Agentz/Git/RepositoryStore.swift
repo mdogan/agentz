@@ -41,6 +41,8 @@ final class RepositoryStore: ObservableObject {
     @Published private(set) var isLoading = false
     @Published private(set) var operationLabel: String?
     @Published var compactDetailShown = false
+    /// The changes were asked for before the repository was opened.
+    private var changesWanted = false
     @Published var selectedSection: WorkspaceSection = .history {
         didSet { if oldValue != selectedSection { compactDetailShown = false } }
     }
@@ -320,9 +322,10 @@ final class RepositoryStore: ObservableObject {
             try await self.reload(root: root, historyScope: self.historyScope)
             try Task.checkCancellation()
             guard self.isCurrentRepository(root) else { return }
-            if !self.changes.isEmpty {
+            if !self.changes.isEmpty || self.changesWanted {
                 self.selectChanges()
             }
+            self.changesWanted = false
             self.startMonitoring(root: root)
         }
     }
@@ -353,6 +356,8 @@ final class RepositoryStore: ObservableObject {
     /// Shows the changes. What the history shows stays as it is, for when
     /// the user comes back to it.
     func selectChanges() {
+        // Opening the repository shows the history: the changes come after.
+        if repositoryURL == nil { changesWanted = true }
         cancelHistoryPagination(resetState: false)
         selectedSection = .changes
         if let change = changes.first {

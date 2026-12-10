@@ -54,12 +54,11 @@ enum BranchPickerNavigation {
     }
 }
 
-/// Picks a branch to switch to. Where commits can be shown, it can also
-/// show the picked branch's commits instead.
+/// Picks a branch to switch to, or shows the picked branch's commits
+/// instead.
 struct BranchPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var store: RepositoryStore
-    let showsCommits: Bool
     /// It acted and closes: Return can reach both the field and the button.
     @State private var isDone = false
     @FocusState private var isSearchFocused: Bool
@@ -172,9 +171,7 @@ struct BranchPickerSheet: View {
 
                 HStack(spacing: 10) {
                     Text("↑↓ Navigate")
-                    if showsCommits {
-                        Text("⌘↩ Commits")
-                    }
+                    Text("⌘↩ Commits")
                 }
                 .lineLimit(1)
                 .fixedSize()
@@ -186,20 +183,18 @@ struct BranchPickerSheet: View {
                 }
                 .keyboardShortcut(.cancelAction)
 
-                if showsCommits {
-                    Button("Show Commits") {
-                        showSelectedBranch()
-                    }
-                    .help("Show the commits of the picked branch, without switching to it (⌘↩)")
-                    .disabled(selectedBranch == nil)
-                    // A button with this key looks like the main one, so a
-                    // hidden one has it: Switch is the main one.
-                    .background {
-                        Button("", action: showSelectedBranch)
-                            .keyboardShortcut(.return, modifiers: .command)
-                            .disabled(selectedBranch == nil)
-                            .opacity(0)
-                    }
+                Button("Show Commits") {
+                    showSelectedBranch()
+                }
+                .help("Show the commits of the picked branch, without switching to it (⌘↩)")
+                .disabled(selectedBranch == nil)
+                // A button with this key looks like the main one, so a
+                // hidden one has it: Switch is the main one.
+                .background {
+                    Button("", action: showSelectedBranch)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .disabled(selectedBranch == nil)
+                        .opacity(0)
                 }
 
                 Button("Switch") {
