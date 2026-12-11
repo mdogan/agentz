@@ -141,6 +141,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             workspace.saveContinues = { keys in
                 UserDefaults.standard.set(keys.map(\.description).sorted(), forKey: Self.continuesKey)
             }
+            let reminders = UserDefaults.standard.dictionary(forKey: Self.remindersKey) as? [String: Double] ?? [:]
+            workspace.restoreReminders(Dictionary(uniqueKeysWithValues: reminders.compactMap { text, time in
+                SessionKey(parsing: text).map { ($0, Date(timeIntervalSince1970: time)) }
+            }))
+            workspace.saveReminders = { reminders in
+                UserDefaults.standard.set(
+                    Dictionary(uniqueKeysWithValues: reminders.map { ($0.key.description, $0.value.timeIntervalSince1970) }),
+                    forKey: Self.remindersKey
+                )
+            }
             if UserDefaults.standard.bool(forKey: Self.messagingPausedKey) {
                 workspace.setMessagingPaused(true)
             }
@@ -209,6 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private static let projectsRootDirKey = "projectsRootDir"
     private static let autoHideKey = "autoHideSessionList"
     private static let continuesKey = "continueAtReset"
+    private static let remindersKey = "sessionReminders"
     private static let messagingPausedKey = "messagingPaused"
 
     /// Shows the project of `dir`, and opens it there on the next launch.

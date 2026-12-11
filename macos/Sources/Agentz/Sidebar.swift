@@ -396,6 +396,8 @@ struct SidebarView: View {
             waiting: workspace.waitingMessages[row.key],
             quit: quit,
             snoozed: workspace.snoozed[row.key],
+            reminder: workspace.reminders[row.key],
+            reminded: workspace.remindedKeys.contains(row.key),
             limit: workspace.limitStops[row.key],
             continues: workspace.continueAtReset.contains(row.key),
             leftovers: workspace.leftovers[row.key] ?? [],
@@ -504,6 +506,16 @@ struct SidebarView: View {
                     Button(title) { workspace.snooze(key, until: date) }
                 }
             }
+        } else {
+            // Any other session, whatever it does: it wants the user then.
+            Menu(workspace.reminders[key] == nil ? "Remind Me" : "Change Reminder") {
+                ForEach(laterTimes(), id: \.0) { title, date in
+                    Button(title) { workspace.remind(key, at: date) }
+                }
+            }
+        }
+        if let date = workspace.reminders[key] {
+            Button("Cancel Reminder (\(clockTime(date)))") { workspace.cancelReminder(key) }
         }
         if running, let limit = workspace.limitStops[key], let reset = limit.reset {
             if workspace.continueAtReset.contains(key) {
@@ -736,6 +748,10 @@ private struct RowView: View {
     let quit: Bool
     /// It wants the user, put off until then.
     let snoozed: Date?
+    /// The user asked to be reminded of it then.
+    let reminder: Date?
+    /// Its reminder went off, and the user has not looked at it since.
+    let reminded: Bool
     /// The agent stopped at the rate limit.
     let limit: LimitInfo?
     /// It gets `continue` once the limit resets.
@@ -786,6 +802,13 @@ private struct RowView: View {
                             .foregroundStyle(look.secondary)
                             .help("Open in a separate window")
                             .accessibilityLabel("Open in a separate window")
+                    }
+                    if let reminder {
+                        Image(systemName: "alarm")
+                            .font(look.listFont(9.5))
+                            .foregroundStyle(look.secondary)
+                            .help("Reminds you \(atTime(reminder, now: now))")
+                            .accessibilityLabel("Reminds you \(atTime(reminder, now: now))")
                     }
                     if row.bookmarked {
                         Image(systemName: "bookmark.fill")
@@ -967,6 +990,7 @@ private struct RowView: View {
         if snoozed != nil { return nil }
         if quit { return ("Quit while you were away", look.red) }
         if let waiting { return (limitText ?? waiting, look.accent) }
+        if reminded { return (Workspace.reminderMessage, look.accent) }
         return nil
     }
 
@@ -1018,6 +1042,9 @@ private struct RowView: View {
         } else if let waiting {
             badge("bell.fill", look.accent)
                 .help(waiting)
+        } else if reminded {
+            badge("bell.fill", look.accent)
+                .help("You asked to be reminded of this session.")
         } else if busy {
             ProgressView()
                 .controlSize(.mini)

@@ -142,7 +142,11 @@ struct AttentionListButton<Label: View>: View {
                                         Text(row?.title ?? key.agent.displayName).fontWeight(.semibold)
                                         if case let .waiting(message) = workspace.tabState(key) {
                                             Text(message.isEmpty ? "Waiting for input" : message).lineLimit(3)
-                                        } else { Text("Session ended") }
+                                        } else if workspace.quitKeys.contains(key) || !workspace.remindedKeys.contains(key) {
+                                            Text("Session ended")
+                                        } else {
+                                            Text(Workspace.reminderMessage)
+                                        }
                                         HStack {
                                             Text(row?.place ?? key.agent.displayName)
                                             if let date = workspace.attentionSince[key] {

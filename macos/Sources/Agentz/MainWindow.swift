@@ -509,6 +509,7 @@ final class PaneViewController: NSViewController {
     private let chrome: PaneChrome
     private var layout: PaneLayout { workspace.layout(in: windowID) }
     private var noteButtons: [NSButton] = []
+    private var remindButtons: [NSButton] = []
     private var editorButtons: [NSButton] = []
     private var gitButtons: [NSButton] = []
     /// One per pane, shown while the pane has no terminal.
@@ -581,6 +582,7 @@ final class PaneViewController: NSViewController {
         view = root
         makePaneViews(1)
         restyle()
+        watchReminders()
     }
 
     /// Makes the views of each pane, up to `count` panes. From bottom to
@@ -607,6 +609,7 @@ final class PaneViewController: NSViewController {
             container.addSubview(picker, positioned: .below, relativeTo: buttonsLine)
             pickers.append(picker)
             for (name, symbol, label, action) in [
+                ("remind", "alarm", "Remind Me", #selector(openRemind(_:))),
                 ("note", "square.and.pencil", "Add Note", #selector(openNote(_:))),
                 ("editor", "chevron.left.forwardslash.chevron.right", EditorSettings.shared.editor.openTitle, #selector(openEditor(_:))),
                 ("git", "arrow.triangle.branch", "Open Git", #selector(openGit(_:))),
@@ -630,6 +633,7 @@ final class PaneViewController: NSViewController {
                 button.isHidden = true
                 container.addSubview(button, positioned: .above, relativeTo: buttonsLine)
                 switch name {
+                case "remind": remindButtons.append(button)
                 case "note": noteButtons.append(button)
                 case "editor": editorButtons.append(button)
                 default: gitButtons.append(button)
@@ -845,11 +849,18 @@ final class PaneViewController: NSViewController {
             button.toolTip = label
             button.setAccessibilityLabel(label)
             button.contentTintColor = note == nil ? NSColor(look.secondary) : NSColor(look.accent)
+            let remind = remindButtons[i]
+            let reminder = key.flatMap { workspace.reminders[$0] ?? workspace.snoozed[$0] }
+            remind.image = NSImage(systemSymbolName: reminder == nil ? "alarm" : "alarm.fill", accessibilityDescription: nil)
+            let remindLabel = reminder.map { "Reminds you \(atTime($0))" } ?? "Remind Me"
+            remind.toolTip = remindLabel
+            remind.setAccessibilityLabel(remindLabel)
+            remind.contentTintColor = reminder == nil ? NSColor(look.secondary) : NSColor(look.accent)
             // On the right of the pane's header, Git last, then a line and
             // the window's buttons in the top right pane.
             let width = Self.buttonWidth, height = Self.buttonHeight, step = width + Self.buttonGap
             guard i < rects.count else {
-                for control in [gitButtons[i], editorButtons[i], button, pickers[i]] { control.isHidden = true }
+                for control in [gitButtons[i], editorButtons[i], button, remind, pickers[i]] { control.isHidden = true }
                 continue
             }
             let y = contentRects[i].maxY + (Self.headerHeight - height) / 2
@@ -867,12 +878,14 @@ final class PaneViewController: NSViewController {
                 }
             }
             // A pane too narrow for its buttons shows none.
-            let fits = right - 3 * width - 2 * Self.buttonGap >= rects[i].minX + 8
-            for (offset, control) in [gitButtons[i], editorButtons[i], button].enumerated() {
+            let controls = [gitButtons[i], editorButtons[i], button, remind]
+            let count = CGFloat(controls.count)
+            let fits = right - count * width - (count - 1) * Self.buttonGap >= rects[i].minX + 8
+            for (offset, control) in controls.enumerated() {
                 control.isHidden = key == nil || !fits
                 control.frame = NSRect(x: right - width - CGFloat(offset) * step, y: y, width: width, height: height)
             }
-            let buttonsMinX = key == nil || !fits ? right : right - 3 * width - 2 * Self.buttonGap
+            let buttonsMinX = key == nil || !fits ? right : right - count * width - (count - 1) * Self.buttonGap
             let leading = 8 + windowControlsRoom(rects[i])
             // In the middle of the header, if there is room for it and some
             // of the text on its left.
@@ -941,6 +954,49 @@ final class PaneViewController: NSViewController {
         editNote(key)
     }
 
+    /// The times to be reminded of the pane's session. One that wants the
+    /// user now is put off instead, as from its row's menu.
+    @objc private func openRemind(_ sender: NSButton) {
+        guard layout.keys.indices.contains(sender.tag), let paneKey = layout.keys[sender.tag],
+              let key = workspace.agentKey(paneKey) else { return }
+        workspace.focusPane(sender.tag, in: windowID)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        if workspace.snoozed[key] != nil {
+            menu.addItem(MenuAction("Remind Me Now") { [weak workspace] in workspace?.endSnooze(key) })
+        } else {
+            let snooze = workspace.wantsUser(key)
+            let heading = NSMenuItem(title: snooze ? "Remind Me Later" : workspace.reminders[key] == nil ? "Remind Me" : "Change Reminder",
+                                     action: nil, keyEquivalent: "")
+            heading.isEnabled = false
+            menu.addItem(heading)
+            for (title, date) in laterTimes() {
+                menu.addItem(MenuAction(title) { [weak workspace] in
+                    if snooze { workspace?.snooze(key, until: date) } else { workspace?.remind(key, at: date) }
+                })
+            }
+        }
+        if let date = workspace.reminders[key] {
+            menu.addItem(.separator())
+            menu.addItem(MenuAction("Cancel Reminder (\(clockTime(date)))") { [weak workspace] in workspace?.cancelReminder(key) })
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.isFlipped ? sender.bounds.maxY + 4 : -4), in: sender)
+    }
+
+    /// The reminder buttons show when one is set.
+    private func watchReminders() {
+        withObservationTracking { [weak self] in
+            guard let self else { return }
+            _ = workspace.reminders
+            _ = workspace.snoozed
+        } onChange: { [weak self] in
+            DispatchQueue.main.async {
+                self?.layoutPanes()
+                self?.watchReminders()
+            }
+        }
+    }
+
     @objc private func openEditor(_ sender: NSButton) {
         workspace.focusPane(sender.tag, in: windowID)
         let folder = URL(fileURLWithPath: paneFolder(sender.tag))
@@ -997,7 +1053,7 @@ final class PaneViewController: NSViewController {
                 button.toolTip = editorTitle
                 button.setAccessibilityLabel(editorTitle)
             }
-            for button in noteButtons + editorButtons + gitButtons {
+            for button in remindButtons + noteButtons + editorButtons + gitButtons {
                 button.layer?.backgroundColor = nil
                 button.contentTintColor = NSColor(look.secondary)
             }

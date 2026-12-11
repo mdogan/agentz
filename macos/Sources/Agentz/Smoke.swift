@@ -864,6 +864,29 @@ final class SmokeTest {
         ws.snooze(key, until: Date().addingTimeInterval(60))
         away = false
         check("looking at it ends the snooze too", await wait(2) { ws.snoozed.isEmpty && ws.attentionKeys.isEmpty })
+
+        // Any session can get a reminder, not only one that wants the user.
+        away = true
+        let beforeReminder = notices.count
+        ws.remind(key, at: Date().addingTimeInterval(1.5))
+        check("a reminder waits until its time", ws.attentionKeys.isEmpty && ws.reminders[key] != nil)
+        check("then the session wants the user, with a notification", await wait(4) {
+            ws.attentionKeys == [key] && ws.remindedKeys == [key] && ws.reminders.isEmpty
+                && self.notices.dropFirst(beforeReminder).contains { $0.key == key && $0.heading == "Reminder" }
+        }, "\(ws.attentionKeys) \(notices.dropFirst(beforeReminder).map(\.heading))")
+        away = false
+        check("looking at it ends the reminder", await wait(2) { ws.remindedKeys.isEmpty && ws.attentionKeys.isEmpty })
+        ws.remind(key, at: Date().addingTimeInterval(60))
+        ws.cancelReminder(key)
+        check("a cancelled reminder is gone", ws.reminders.isEmpty)
+        ws.newSession(.shell, cwd: tmp)
+        if let shell = ws.currentTab, shell.key.agent == .shell {
+            ws.remind(shell.key, at: Date().addingTimeInterval(60))
+            ws.close(shell.key)
+            check("a shell's reminder ends with the shell", ws.reminders[shell.key] == nil)
+        } else {
+            check("start a shell to remind of", false)
+        }
         // Not in its first seconds, where quitting means it failed to start.
         _ = await wait(max(3.5 - Date().timeIntervalSince(codex.spawnedAt), 0)) { false }
         codex.terminal!.run("")
@@ -2049,6 +2072,14 @@ final class SmokeTest {
         check("Editor and Git buttons sit next to Note", buttons("editor").count == 1 && buttons("git").count == 1
               && buttons().first!.frame.maxX < buttons("editor").first!.frame.minX
               && buttons("editor").first!.frame.maxX < buttons("git").first!.frame.minX)
+        check("Remind Me sits left of Note", buttons("remind").count == 1 && buttons("remind").first?.toolTip == "Remind Me"
+              && buttons("remind").first!.frame.maxX < buttons().first!.frame.minX)
+        ws.remind(tab.key, at: Date().addingTimeInterval(3600))
+        check("a set reminder shows on its button", await wait(2) {
+            buttons("remind").first?.toolTip?.hasPrefix("Reminds you") == true
+        }, buttons("remind").first?.toolTip ?? "none")
+        ws.cancelReminder(tab.key)
+        check("a cancelled reminder leaves its button", await wait(2) { buttons("remind").first?.toolTip == "Remind Me" })
         let paneFrame = tab.content.paneView.frame
         // Then a line, and the window's buttons at the right end.
         let windowButtons = window.windowButtons?.frame ?? .zero

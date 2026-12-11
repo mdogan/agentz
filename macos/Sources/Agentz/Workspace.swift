@@ -350,6 +350,12 @@ final class Workspace {
     /// Sessions that want the user, put off until a time the user picked.
     /// Their row looks like any other until then.
     private(set) var snoozed: [SessionKey: Date] = [:]
+    /// Reminders the user set on sessions that did not want them, by when
+    /// they go off. Kept for the next launch.
+    private(set) var reminders: [SessionKey: Date] = [:]
+    /// Sessions whose reminder went off, until the user looks at them.
+    /// They want the user like an agent that is waiting.
+    private(set) var remindedKeys: Set<SessionKey> = []
     /// Sessions whose agent stopped at the rate limit.
     private(set) var limitStops: [SessionKey: LimitInfo] = [:]
     /// Sessions that get `continue` typed in once their rate limit resets.
@@ -379,6 +385,11 @@ final class Workspace {
                 waiting[ObjectIdentifier(old)] = nil
                 quit.remove(ObjectIdentifier(old))
                 endHiddenSplit(with: old.key)
+                // A shell or git tab is not resumed: its reminder ends.
+                if !old.key.agent.isAgent {
+                    cancelReminder(old.key)
+                    remindedKeys.remove(old.key)
+                }
             }
             notifyLayout()
             scheduleKeep()
@@ -416,6 +427,9 @@ final class Workspace {
     static let awayAfter: TimeInterval = 5 * 60
     /// `continueAtReset` changed, and should be kept for the next launch.
     @ObservationIgnored var saveContinues: (([SessionKey]) -> Void)?
+    /// `reminders` changed, and should be kept for the next launch. Only
+    /// agent sessions: a shell's id is not the same on the next launch.
+    @ObservationIgnored var saveReminders: (([SessionKey: Date]) -> Void)?
     /// The stop each session got `continue` for, so each stop gets it once.
     @ObservationIgnored private var continuedFor: [SessionKey: Date] = [:]
     /// How long after the reset time the agent named `continue` is typed:
@@ -924,6 +938,8 @@ final class Workspace {
             refreshStates()
         }
         endSnoozes()
+        fireReminders()
+        seeReminded(present: present)
         continueAfterLimits()
         mailbox.tick(tabs: tabs, sessions: sessions, waiting: waiting, splitGroups: currentSplitGroups())
         syncMessageCounts()
@@ -1145,6 +1161,8 @@ final class Workspace {
             if old.id.hasPrefix("new-") {
                 notes.rebind(from: old, to: key)
                 bookmarks.rebind(from: old, to: key)
+                if let date = reminders.removeValue(forKey: old) { remind(key, at: date) }
+                if remindedKeys.remove(old) != nil { remindedKeys.insert(key) }
             } else {
                 r.turns.forgetReportedBusy()
                 r.antigravitySignal = nil
@@ -1364,6 +1382,14 @@ final class Workspace {
         for r in tabs where r.isRunning ? waiting[ObjectIdentifier(r)] != nil : quit.contains(ObjectIdentifier(r)) {
             let key = r.linked ?? r.key
             if !attention.contains(where: r.shows) { attention.append(key) }
+        }
+        // A reminder that went off, in list order, then the hidden ones.
+        if !remindedKeys.isEmpty {
+            let shown = rows.map(\.key).filter(remindedKeys.contains)
+            for key in shown + remindedKeys.subtracting(shown).sorted(by: { $0.description < $1.description })
+                where !attention.contains(key) {
+                attention.append(key)
+            }
         }
         // Put off for later, until the user looks at it or it ends.
         var dates = attentionSince.filter { attention.contains($0.key) }
@@ -1595,6 +1621,66 @@ final class Workspace {
             let message = quitKeys.contains(key) ? "It quit while you were away." : waitingMessages[key]
             notify?("Reminder: \(key.agent.displayName) needs you", title, message, key)
         }
+    }
+
+    /// Reminds the user of any session at `date`: then it wants the user,
+    /// with a notification, as when its agent finishes. A later reminder
+    /// for the same session takes the place of this one.
+    func remind(_ key: SessionKey, at date: Date) {
+        reminders[key] = date
+        saveReminders?(reminders.filter { $0.key.agent.isAgent })
+    }
+
+    func cancelReminder(_ key: SessionKey) {
+        guard reminders.removeValue(forKey: key) != nil else { return }
+        saveReminders?(reminders.filter { $0.key.agent.isAgent })
+    }
+
+    /// The reminders saved by `saveReminders` on an earlier launch. Those
+    /// due while agentz was not running go off on the next tick.
+    func restoreReminders(_ saved: [SessionKey: Date]) {
+        reminders = saved
+    }
+
+    /// The text of a reminder that went off, for its row and the list of
+    /// sessions that need the user.
+    static let reminderMessage = "Reminder"
+
+    /// Makes the sessions whose reminder is due want the user, and tells
+    /// the user. One the user looks at right then is seen at once.
+    private func fireReminders() {
+        let now = Date()
+        let due = reminders.filter { $0.value <= now }.map(\.key)
+        guard !due.isEmpty else { return }
+        for key in due {
+            reminders[key] = nil
+        }
+        saveReminders?(reminders.filter { $0.key.agent.isAgent })
+        remindedKeys.formUnion(due)
+        refreshStates()
+        for key in due {
+            let title = rows.first { $0.key == key }?.title ?? sessions.first { $0.key == key }?.title ?? key.agent.displayName
+            // Its note, if it has one, says what it was about.
+            let note = notes.note(for: key)?.preview
+            notify?("Reminder", title, note?.isEmpty == false ? note : nil, key)
+        }
+    }
+
+    /// A session whose reminder went off no longer wants the user once
+    /// the user looks at it: it is in the pane they work in, or, with no
+    /// tab running it, picked in the list.
+    private func seeReminded(present: Bool) {
+        guard present, !remindedKeys.isEmpty else { return }
+        let seen = remindedKeys.filter { key in
+            isCurrent(key) || selection == key && focusedSessionWindow == nil
+                && !tabs.contains { $0.shows(key) && $0.isRunning }
+        }
+        guard !seen.isEmpty else { return }
+        remindedKeys.subtract(seen)
+        for key in seen {
+            onSeen?(key)
+        }
+        refreshStates()
     }
 
     // MARK: - Rate limits
@@ -2316,6 +2402,8 @@ final class Workspace {
         // Nothing types into it any more.
         for shown in [tabs[i].key, tabs[i].linked].compactMap(\.self) {
             setContinueAtReset(shown, false)
+            // Closing it deals with a reminder that went off.
+            remindedKeys.remove(shown)
         }
         // Dropping the terminal frees Ghostty's surface, which hangs up on
         // the program.
