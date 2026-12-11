@@ -1353,6 +1353,11 @@ final class SmokeTest {
             && ws.activeTab === agent)
         floating.miniaturize(nil)
         window.showWindow(nil)
+        _ = await wait(3) { floating.isMiniaturized && window.window?.isKeyWindow == true }
+        ws.select(shell.key, activateDetached: false)
+        check("keyboard selection over a detached row keeps focus in the main window",
+              ws.selection == shell.key && window.window?.isKeyWindow == true && floating.isMiniaturized
+              && ws.focusedSessionWindow == nil)
         ws.select(shell.key)
         check("selecting the detached shell restores its existing window", await wait(3) {
             floating.isKeyWindow && !floating.isMiniaturized && terminal.view.window === floating
@@ -1373,6 +1378,46 @@ final class SmokeTest {
         agentWindow?.performClose(nil)
         check("closing the detached window docks the live agent", ws.currentTab === agent
             && agent.isRunning && agent.content.paneView.window === window.window && ws.sessionWindows.isEmpty)
+
+        // Dropping a detached row onto an empty main pane docks it there.
+        ws.popOut(agent.key)
+        let detachedAgentID = ws.sessionWindow(for: agent.key)
+        ws.close(shell.key)
+        if let mainContent = window.window?.contentView, let mainContainer = paneContainer(in: mainContent) {
+            let center = NSPoint(x: mainContainer.bounds.midX, y: mainContainer.bounds.midY)
+            let drag = FakeDrag(agent.key, at: mainContainer.convert(center, to: nil))
+            let op = mainContainer.draggingEntered(drag)
+            let dropped = mainContainer.performDragOperation(drag)
+            mainContainer.draggingEnded(drag)
+            check("dropping a detached row on an empty main pane docks it",
+                  op == .move && dropped && !ws.isDetached(agent.key) && ws.currentTab === agent
+                  && agent.content.paneView.window === window.window)
+        } else {
+            check("main window has a pane container for drag-to-dock", false)
+        }
+        if let staleID = detachedAgentID {
+            let tabCount = ws.tabs.count
+            check("a dismissed window ID cannot be split", !ws.canSplit(.right, in: staleID))
+            ws.split(.right, in: staleID)
+            check("splitting a dismissed window ID spawns no orphaned tab", ws.tabs.count == tabCount)
+        }
+        // Attention for a non-running session surfaces the main window from a pop-out.
+        ws.popOut(agent.key)
+        _ = await wait(3) { ws.focusedSessionWindow != nil }
+        let missing = SessionKey(.claude, "smoke-missing-attention")
+        ws.showAttention(missing)
+        check("showing non-running attention from a pop-out brings the main window forward", await wait(3) {
+            window.window?.isKeyWindow == true && ws.selection == missing && ws.current == nil
+        })
+        // Docking the last pop-out re-shows the main window if it was closed.
+        window.window?.orderOut(nil)
+        ws.dock(agent.key)
+        check("docking the last pop-out restores a closed main window",
+              window.window?.isVisible == true && ws.currentTab === agent
+              && agent.content.paneView.window === window.window && ws.sessionWindows.isEmpty)
+        let extra = NSApp.windows.filter { $0.isVisible && $0 !== window.window }
+        check("no pop-out windows remain visible after sessionWindows", extra.isEmpty,
+              extra.map { "\($0.title) mini=\($0.isMiniaturized) ctrl=\(String(describing: $0.windowController))" }.joined(separator: "; "))
     }
 
     private func mergeSessionWindows(in folder: String) async {
@@ -1429,6 +1474,9 @@ final class SmokeTest {
         target.performClose(nil)
         check("docking a split window keeps both live panes", ws.sessionWindows.isEmpty
               && ws.panes.keys == [destination.key, source.key] && source.content.paneView.window === window.window)
+        let extra = NSApp.windows.filter { $0.isVisible && $0 !== window.window }
+        check("no pop-out windows remain visible after mergeSessionWindows", extra.isEmpty,
+              extra.map { "\($0.title) mini=\($0.isMiniaturized) ctrl=\(String(describing: $0.windowController))" }.joined(separator: "; "))
     }
 
     /// A git tab: GitFork's whole client for a worktree, in a pane like a

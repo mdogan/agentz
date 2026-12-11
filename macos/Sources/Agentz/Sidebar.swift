@@ -452,7 +452,7 @@ struct SidebarView: View {
         let rows = workspace.rows
         guard !rows.isEmpty else { return .ignored }
         let at = rows.firstIndex { $0.key == workspace.selection } ?? (delta > 0 ? -1 : rows.count)
-        workspace.select(rows[min(max(at + delta, 0), rows.count - 1)].key)
+        workspace.select(rows[min(max(at + delta, 0), rows.count - 1)].key, activateDetached: false)
         return .handled
     }
 

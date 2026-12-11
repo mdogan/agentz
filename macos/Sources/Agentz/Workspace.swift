@@ -287,12 +287,14 @@ final class Workspace {
     private(set) var sessionWindows: [UUID: PaneLayout] = [:] {
         didSet {
             rebuildRows()
-            onLayout?()
+            notifyLayout()
         }
     }
     var focusedSessionWindow: UUID?
     @ObservationIgnored var activateDetachedWindow: ((UUID) -> Void)?
     @ObservationIgnored private var sessionWindowSizes: [UUID: CGSize] = [:]
+    @ObservationIgnored private var deferringLayout = false
+    @ObservationIgnored private var layoutDeferred = false
 
     /// The tabs in the main window.
     private(set) var panes = PaneLayout() {
@@ -308,7 +310,7 @@ final class Workspace {
             if panes.isSplit || oldValue.isSplit, panes.root != oldValue.root {
                 rebuildRows()
             }
-            onLayout?()
+            notifyLayout()
             scheduleKeep()
         }
     }
@@ -378,7 +380,7 @@ final class Workspace {
                 quit.remove(ObjectIdentifier(old))
                 endHiddenSplit(with: old.key)
             }
-            onLayout?()
+            notifyLayout()
             scheduleKeep()
         }
     }
@@ -611,6 +613,31 @@ final class Workspace {
         return sessionWindow(for: tab.key) != nil
     }
 
+    private func notifyLayout() {
+        if deferringLayout {
+            layoutDeferred = true
+        } else {
+            onLayout?()
+        }
+    }
+
+    private func batchLayout(_ body: () -> Void) {
+        let wasDeferring = deferringLayout
+        deferringLayout = true
+        defer {
+            deferringLayout = wasDeferring
+            if !wasDeferring, layoutDeferred {
+                layoutDeferred = false
+                onLayout?()
+            }
+        }
+        body()
+    }
+
+    private func hasWindow(_ windowID: UUID?) -> Bool {
+        windowID.map { sessionWindows[$0] != nil } ?? true
+    }
+
     private func setLayout(_ layout: PaneLayout, in windowID: UUID?) {
         if let windowID {
             guard sessionWindows[windowID] != nil, sessionWindows[windowID] != layout else { return }
@@ -640,18 +667,22 @@ final class Workspace {
         }
         tab.placeholder = false
         endHiddenSplit(with: tab.key)
-        if let pane = panes.keys.firstIndex(of: tab.key) {
-            if panes.isSplit { panes.remove(pane) } else { current = nil }
-        }
         let id = UUID()
-        sessionWindows[id] = PaneLayout(keys: [tab.key])
+        batchLayout {
+            if let pane = panes.keys.firstIndex(of: tab.key) {
+                if panes.isSplit { panes.remove(pane) } else { current = nil }
+            }
+            sessionWindows[id] = PaneLayout(keys: [tab.key])
+        }
         activateDetachedWindow?(id)
     }
 
     func dock(_ key: SessionKey) {
         guard let tab = tabs.first(where: { $0.shows(key) }), sessionWindow(for: tab.key) != nil else { return }
-        removeFromSessionWindow(tab.key)
-        show(tab)
+        batchLayout {
+            removeFromSessionWindow(tab.key)
+            show(tab)
+        }
         selection = tab.linked ?? tab.key
         focusTerminal?()
     }
@@ -662,10 +693,13 @@ final class Workspace {
             dock(tab.key)
             return
         }
-        sessionWindowSizes[id] = nil
-        sessionWindows[id] = nil
-        if panes.isSplit { hiddenSplits.append(panes) }
-        panes = layout
+        batchLayout {
+            sessionWindowSizes[id] = nil
+            sessionWindows[id] = nil
+            if panes.isSplit { hiddenSplits.append(panes) }
+            panes = layout
+            prune()
+        }
         selection = tab.linked ?? tab.key
         focusTerminal?()
     }
@@ -1458,7 +1492,7 @@ final class Workspace {
     /// The list selection moved. Running sessions are shown right away;
     /// others wait for `open`, since resuming starts a process. Until then
     /// the pane offers to resume them.
-    func select(_ key: SessionKey?) {
+    func select(_ key: SessionKey?, activateDetached: Bool = true) {
         selection = key
         guard let key else { return }
         guard let r = tabs.first(where: { $0.shows(key) && $0.isRunning }) else {
@@ -1466,20 +1500,20 @@ final class Workspace {
             current = nil
             return
         }
-        show(r)
+        show(r, activateDetached: activateDetached)
     }
 
     /// Shows a detached tab in its window. A docked tab already on
     /// screen stays in its pane, which gets the focus, and one in a hidden
     /// split brings that split back. Any other is shown on its own; a git
     /// tab also when the split on screen has an empty pane.
-    private func show(_ r: Tab, focus: Bool = false) {
+    private func show(_ r: Tab, focus: Bool = false, activateDetached: Bool = true) {
         if let id = sessionWindow(for: r.key), var layout = sessionWindows[id],
            let pane = layout.keys.firstIndex(of: r.key) {
             layout.focused = pane
             setLayout(layout, in: id)
             selection = r.linked ?? r.key
-            activateDetachedWindow?(id)
+            if activateDetached { activateDetachedWindow?(id) }
             return
         }
         defer { if focus { focusTerminal?() } }
@@ -1637,7 +1671,9 @@ final class Workspace {
         if tabs.contains(where: { $0.shows(key) && $0.isRunning }) {
             open(key)
         } else {
+            let fromDetached = focusedSessionWindow != nil
             select(key)
+            if fromDetached { focusTerminal?() }
         }
     }
 
@@ -1712,6 +1748,10 @@ final class Workspace {
     /// agent started.
     private func folder(of r: Tab) -> String {
         r.key.agent == .shell ? r.terminal?.pid.flatMap(workingDirectory) ?? r.cwd : r.cwd
+    }
+
+    func folder(for key: SessionKey) -> String {
+        tabs.first { $0.shows(key) }.map(folder(of:)) ?? root
     }
 
     /// False, with a status line, if the folder is gone.
@@ -1826,7 +1866,7 @@ final class Workspace {
     }
 
     func canSplit(_ direction: SplitDirection, in windowID: UUID? = nil) -> Bool {
-        !showsGit(in: windowID) && hasRoom(toSplit: layout(in: windowID).focused, direction, in: windowID)
+        hasWindow(windowID) && !showsGit(in: windowID) && hasRoom(toSplit: layout(in: windowID).focused, direction, in: windowID)
     }
 
     /// Minimum size for all panes that would occupy the new part of a split.
@@ -1845,7 +1885,7 @@ final class Workspace {
     }
 
     func canOpenInSplit(_ key: SessionKey, beside pane: Int? = nil, in windowID: UUID? = nil) -> Bool {
-        guard key.agent != .git, !showsGit(in: windowID) else { return false }
+        guard hasWindow(windowID), key.agent != .git, !showsGit(in: windowID) else { return false }
         let layout = layout(in: windowID)
         let pane = pane ?? layout.focused
         guard layout.keys.indices.contains(pane) else { return false }
@@ -1894,14 +1934,16 @@ final class Workspace {
             sessionWindowSizes[source] = nil
             sessionWindows = windows
         } else {
-            if let r = running {
-                if sessionWindow(for: r.key) != windowID { removeFromSessionWindow(r.key) }
-                endHiddenSplit(with: r.key)
-                if windowID != nil, let source = panes.keys.firstIndex(of: r.key) {
-                    if panes.isSplit { dropPane(source) } else { current = nil }
+            batchLayout {
+                if let r = running {
+                    if sessionWindow(for: r.key) != windowID { removeFromSessionWindow(r.key) }
+                    endHiddenSplit(with: r.key)
+                    if windowID != nil, let source = panes.keys.firstIndex(of: r.key) {
+                        if panes.isSplit { dropPane(source) } else { current = nil }
+                    }
                 }
+                setLayout(layout, in: windowID)
             }
-            setLayout(layout, in: windowID)
         }
         if running == nil {
             resume(key, mode, in: windowID)
@@ -1942,10 +1984,12 @@ final class Workspace {
             layout.focused = pane
             panes = layout
         } else if let r = running {
-            removeFromSessionWindow(r.key)
-            endHiddenSplit(with: r.key)
-            panes.focused = pane
-            current = r.key
+            batchLayout {
+                removeFromSessionWindow(r.key)
+                endHiddenSplit(with: r.key)
+                panes.focused = pane
+                current = r.key
+            }
         } else {
             guard let mode = resumeMode(key) else { return }
             panes.focused = pane
@@ -2046,7 +2090,7 @@ final class Workspace {
     func start(
         _ agent: Agent, resume: String?, fork: Bool = false, cwd: String, title: String, focus: Bool = true, pane: Int? = nil, tabId: String? = nil, in windowID: UUID? = nil
     ) -> Bool {
-        guard checkFolder(cwd) else { return false }
+        guard hasWindow(windowID), checkFolder(cwd) else { return false }
         if agent == .git { return startGit(cwd, focus: focus) }
         let key: SessionKey
         var args: [String] = []

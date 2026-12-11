@@ -378,6 +378,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         true
     }
 
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { windowController?.showWindow(nil) }
+        return true
+    }
+
     func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
         guard let workspace, SmokeTest.logPath == nil else { return .terminateNow }
         var (working, idle, commands) = workspace.quitCounts()
@@ -476,7 +481,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if notesWindow == nil {
             notesWindow = NotesWindowController(workspace: workspace, look: look) { [weak self] key in
                 self?.workspace?.open(key)
-                self?.windowController?.window?.makeKeyAndOrderFront(nil)
+                if self?.workspace?.isDetached(key) != true {
+                    self?.windowController?.window?.makeKeyAndOrderFront(nil)
+                }
             }
         }
         notesWindow?.show()
@@ -513,7 +520,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case let .folder(dir, repo):
             start(agent, in: dir, repo: repo, inPlaceOfShell: true, in: windowID)
         case let .newWorktree(repo):
-            newWorktree(agent, in: repo)
+            newWorktree(agent, in: repo, in: windowID)
         case .openFolder:
             if let dir = chooseFolder("Start a new \(agent.displayName) session in this folder.", prompt: "Start") {
                 start(agent, in: dir, repo: dir, inPlaceOfShell: true, in: windowID)
@@ -527,17 +534,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Asks for a branch, makes a worktree of `repo` for it and starts the
     /// agent there.
-    private func newWorktree(_ agent: Agent, in repo: RecentRepo) {
+    private func newWorktree(_ agent: Agent, in repo: RecentRepo, in windowID: UUID? = nil) {
         guard let workspace else { return }
-        windowController?.showSheet { close in
+        let parent = sessionWindow(for: windowID)
+        windowController?.showSheet(in: parent) { close in
             NewWorktreeView(
                 worktrees: repo.worktrees,
                 current: worktree(containing: workspace.projectDir, in: repo.worktrees),
                 created: { [weak self] made in
-                    self?.start(agent, in: made.path, repo: repo.dir, inPlaceOfShell: true)
+                    self?.start(agent, in: made.path, repo: repo.dir, inPlaceOfShell: true, in: windowID)
                     workspace.worktreeMade(made)
                 },
-                switchTo: { [weak self] wt in self?.start(agent, in: wt.path, repo: repo.dir, inPlaceOfShell: true) },
+                switchTo: { [weak self] wt in self?.start(agent, in: wt.path, repo: repo.dir, inPlaceOfShell: true, in: windowID) },
                 close: close
             )
         }
@@ -673,11 +681,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func focusList(_: Any?) { windowController?.focusSidebar(.list) }
     @objc func focusFilter(_: Any?) { windowController?.focusSidebar(.filter) }
+    private func sessionWindow(for id: UUID?) -> NSWindow? {
+        guard let id, let workspace else { return windowController?.window }
+        return workspace.tab(in: id)?.content.paneView.window ?? windowController?.window
+    }
+
     private var activeSessionWindow: NSWindow? {
-        if let workspace, workspace.focusedSessionWindow != nil {
-            return workspace.activeTab?.content.paneView.window
-        }
-        return windowController?.window
+        sessionWindow(for: workspace?.focusedSessionWindow)
     }
 
     @objc func focusTerminal(_: Any?) {

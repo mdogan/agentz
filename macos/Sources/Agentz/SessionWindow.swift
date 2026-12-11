@@ -8,15 +8,17 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
     private let id: UUID
     private let workspace: Workspace
     private let pane: PaneViewController
+    private let sessionWindow: SessionWindow
 
     init(id: UUID, workspace: Workspace, look: Look, size: NSSize, editNote: @escaping (SessionKey) -> Void) {
         self.id = id
         self.workspace = workspace
         pane = PaneViewController(workspace: workspace, look: look, windowID: id, editNote: editNote)
         let size = NSSize(width: max(560, size.width), height: max(320, size.height))
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.titled, .closable, .resizable, .miniaturizable],
-                              backing: .buffered, defer: false)
+        let window = SessionWindow(contentRect: NSRect(origin: .zero, size: size),
+                                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                                   backing: .buffered, defer: false)
+        sessionWindow = window
         window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 400, height: 240)
         super.init(window: window)
@@ -56,12 +58,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func dismiss() {
+        sessionWindow.isDismissed = true
         window?.delegate = nil
+        window?.animationBehavior = .none
         if workspace.focusedSessionWindow == id {
             workspace.focusedSessionWindow = nil
             workspace.selection = workspace.currentTab.map { $0.linked ?? $0.key }
         }
         pane.sync()
+        window?.contentViewController = nil
         close()
     }
 
@@ -95,6 +100,15 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
         tab.shownAt = Date()
         workspace.selection = tab.linked ?? tab.key
         tab.content.focus()
+    }
+}
+
+private final class SessionWindow: NSWindow {
+    var isDismissed = false
+
+    override func order(_ place: NSWindow.OrderingMode, relativeTo otherWin: Int) {
+        if isDismissed, place != .out { return }
+        super.order(place, relativeTo: otherWin)
     }
 }
 

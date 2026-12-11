@@ -129,7 +129,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func layout() {
-        for (id, controller) in sessionWindows where workspace.sessionWindows[id] == nil {
+        let dismissed = sessionWindows.filter { workspace.sessionWindows[$0.key] == nil }
+        if !dismissed.isEmpty, workspace.sessionWindows.isEmpty, !workspace.tabs.isEmpty, window?.isVisible == false {
+            window?.makeKeyAndOrderFront(nil)
+        }
+        for (id, controller) in dismissed {
             sessionWindows.removeValue(forKey: id)
             controller.dismiss()
         }
@@ -709,7 +713,7 @@ final class PaneViewController: NSViewController {
         }
         if !layout.isSplit {
             let same = workspace.tab(in: windowID)?.shows(key) == true
-            return same || workspace.isDetached(key) ? nil : (r, .open)
+            return same ? nil : (r, .open)
         }
         guard workspace.canOpenInSplit(key, beside: i, in: windowID) else { return nil }
         return (r, .pane(i))
@@ -720,8 +724,12 @@ final class PaneViewController: NSViewController {
         let key = drag.key
         switch target.place {
         case .open:
-            workspace.selection = key
-            workspace.open(key)
+            if windowID == nil, workspace.isDetached(key) {
+                workspace.dock(key)
+            } else {
+                workspace.selection = key
+                workspace.open(key)
+            }
         case let .pane(i):
             workspace.openInPane(key, i, in: windowID)
         case let .edge(i, direction, before):
@@ -935,7 +943,7 @@ final class PaneViewController: NSViewController {
 
     @objc private func openEditor(_ sender: NSButton) {
         workspace.focusPane(sender.tag, in: windowID)
-        let folder = URL(fileURLWithPath: workspace.shownFolder)
+        let folder = URL(fileURLWithPath: paneFolder(sender.tag))
         Task { [weak workspace] in
             do { try await EditorLauncher().openRepository(at: folder) }
             catch { workspace?.setStatus(error.localizedDescription) }
@@ -944,7 +952,12 @@ final class PaneViewController: NSViewController {
 
     @objc private func openGit(_ sender: NSButton) {
         workspace.focusPane(sender.tag, in: windowID)
-        workspace.openGit(workspace.shownFolder)
+        workspace.openGit(paneFolder(sender.tag))
+    }
+
+    private func paneFolder(_ pane: Int) -> String {
+        guard layout.keys.indices.contains(pane), let key = layout.keys[pane] else { return workspace.shownFolder }
+        return workspace.folder(for: key)
     }
 
     /// Each pane's frame, in pane order, with the dividers' lines between
