@@ -10,6 +10,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let workspace: Workspace
     let look: Look
     let sidebarFocus: SidebarFocus
+    private var sessionWindows: [String: SessionWindowController] = [:]
     private let pane: PaneViewController
     private let split = NSSplitViewController()
     private let sidebar: NSHostingController<SidebarView>
@@ -77,24 +78,16 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         workspace.onLayout = { [weak self] in self?.layout() }
         workspace.onTick = { [weak self] in self?.updateTitle() }
         workspace.focusTerminal = { [weak self] in self?.focusTerminal() }
+        workspace.activateDetachedWindow = { [weak self] tab in self?.activateWindow(for: tab) }
         workspace.isUserPresent = { [weak window] in
-            NSApp.isActive && window?.isKeyWindow == true && userIdleTime() < Workspace.awayAfter
+            NSApp.isActive && (window?.isKeyWindow == true || NSApp.keyWindow?.windowController is SessionWindowController)
+                && userIdleTime() < Workspace.awayAfter
         }
         overlay.onHide = { [weak self] hadFocus in
             if hadFocus { self?.leaveList() }
         }
         // Dragging a session out of the list, to drop it on a pane.
         pane.onSessionDrag = { [weak self] in self?.overlay.hide() }
-        // Git tabs read nothing while the window can't be seen.
-        NotificationCenter.default.addObserver(
-            forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let window = self?.window else { return }
-                let visible = window.occlusionState.contains(.visible)
-                for tab in workspace.tabs { tab.git?.setWindowVisible(visible) }
-            }
-        }
         layout()
         restyle()
     }
@@ -104,6 +97,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         withObservationTracking { [weak self] in
             if let self, let window {
                 look.style(window)
+                for controller in sessionWindows.values {
+                    if let sessionWindow = controller.window { look.style(sessionWindow) }
+                }
                 overlay.panel.lineColor = NSColor(look.divider)
             }
         } onChange: { [weak self] in
@@ -114,15 +110,46 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
+    private func activateWindow(for tab: Tab) {
+        let controller: SessionWindowController
+        if let existing = sessionWindows[tab.tabId] {
+            controller = existing
+        } else {
+            controller = SessionWindowController(tab: tab, workspace: workspace)
+            sessionWindows[tab.tabId] = controller
+            updateTitle(controller.window, for: tab)
+        }
+        overlay.hide()
+        controller.activate()
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if let key = workspace.selection, workspace.isDetached(key) {
+            workspace.selection = workspace.currentTab.map { $0.linked ?? $0.key }
+        }
+    }
+
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        let visible = window?.occlusionState.contains(.visible) == true
+        for tab in workspace.tabs where !workspace.detachedTabIDs.contains(tab.tabId) {
+            tab.git?.setWindowVisible(visible)
+        }
+    }
+
     private func layout() {
+        for (id, controller) in sessionWindows where !workspace.detachedTabIDs.contains(id) {
+            sessionWindows.removeValue(forKey: id)
+            controller.dismiss()
+            controller.tab.git?.setWindowVisible(window?.occlusionState.contains(.visible) == true)
+        }
         pane.sync()
         updateTitle()
     }
 
-    private func updateTitle() {
+    private func updateTitle(_ window: NSWindow?, for tab: Tab?) {
         guard let window else { return }
         let title: String, subtitle: String
-        if let r = workspace.currentTab {
+        if let r = tab {
             // A shell running an agent shows that agent's session.
             let row = workspace.rows.first { r.shows($0.key) }
             title = row?.title ?? r.title
@@ -133,6 +160,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         if window.title != title { window.title = title }
         if window.subtitle != subtitle { window.subtitle = subtitle }
+    }
+
+    private func updateTitle() {
+        updateTitle(window, for: workspace.currentTab)
+        for controller in sessionWindows.values { updateTitle(controller.window, for: controller.tab) }
         // Sessions that finished, ask something or quit while the user was
         // away, also those the list's filters hide.
         let waiting = workspace.attentionKeys.count
@@ -146,6 +178,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func focusTerminal() {
+        if window?.isKeyWindow == false { window?.makeKeyAndOrderFront(nil) }
         pane.sync()
         if let tab = workspace.currentTab {
             // A list shown from the keyboard is done with.
@@ -177,6 +210,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func focusSidebar(_ target: SidebarFocus.Target) {
+        window?.makeKeyAndOrderFront(nil)
         if autoHide {
             overlay.show(held: true)
         } else if sidebarItem.isCollapsed {
@@ -419,15 +453,6 @@ final class PaneChrome {
     /// The headers' padding, for each pane.
     var leading: [CGFloat] = [8]
     var trailing: [CGFloat] = [8]
-    /// More room in a git tab's bar, which has its own padding. A git tab
-    /// is always on its own, in the first pane.
-    var gitBarLeading: CGFloat = 0
-    var gitBarTrailing: CGFloat = 0
-
-    func set(_ value: CGFloat, _ key: ReferenceWritableKeyPath<PaneChrome, CGFloat>) {
-        if self[keyPath: key] != value { self[keyPath: key] = value }
-    }
-
     func set(_ value: CGFloat, _ key: ReferenceWritableKeyPath<PaneChrome, [CGFloat]>, _ i: Int) {
         if self[keyPath: key].count <= i {
             self[keyPath: key] += Array(repeating: 8, count: i + 1 - self[keyPath: key].count)
@@ -459,14 +484,12 @@ final class PaneHeaderView: PaneHostingView<PaneHeader> {
     }
 }
 
-/// Holds every terminal view, so hidden ones keep their size and keep
+/// Holds the docked terminal views, so hidden ones keep their size and keep
 /// running. Only the ones in the panes are visible: one, or several after
 /// splitting, with a line between each two parts of a split.
 ///
-/// The terminal views never move to another parent view; a split only
-/// changes their frames. The views each pane has of its own, its header,
-/// buttons and the like, are made as more panes need them, and hidden while
-/// there are fewer.
+/// A split only changes the frames of the docked views. Headers and buttons
+/// are made as more panes need them, and hidden while there are fewer.
 @MainActor
 final class PaneViewController: NSViewController {
     private let workspace: Workspace
@@ -695,7 +718,7 @@ final class PaneViewController: NSViewController {
     /// panes.
     func sync() {
         _ = view
-        let tabs = workspace.tabs
+        let tabs = workspace.tabs.filter { !workspace.detachedTabIDs.contains($0.tabId) }
         let layout = workspace.panes
         let live = Set(tabs.map { ObjectIdentifier($0.content.paneView) })
         for sub in terminals.subviews where !live.contains(ObjectIdentifier(sub)) {
@@ -775,9 +798,12 @@ final class PaneViewController: NSViewController {
             }
         }
         // A git tab has the window's buttons in its bar.
-        let gitTab = !layout.isSplit && !hasHeader[0]
-        chrome.set(gitTab ? windowButtons?.frame.width ?? 0 : 0, \.gitBarTrailing)
-        chrome.set(rects.isEmpty ? 0 : max(windowControlsRoom(rects[0]) - 6, 0), \.gitBarLeading)
+        if let insets = workspace.currentTab?.git?.barInsets {
+            let leading = max(windowControlsRoom(rects[0]) - 6, 0)
+            let trailing = windowButtons?.frame.width ?? 0
+            if insets.leading != leading { insets.leading = leading }
+            if insets.trailing != trailing { insets.trailing = trailing }
+        }
         buttonsLine.isHidden = true
         var empty = Set(layout.keys.indices)
         for i in noteButtons.indices {

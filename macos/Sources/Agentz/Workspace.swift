@@ -284,7 +284,12 @@ final class Workspace {
     @ObservationIgnored private var visibleTabRows: [Row] = []
     /// The row the user picked in the list.
     var selection: SessionKey?
-    /// The tabs on screen.
+    /// A tab keeps its window when an agent acquires a new session key.
+    private(set) var detachedTabIDs = Set<String>()
+    var focusedDetachedTab: Tab?
+    @ObservationIgnored var activateDetachedWindow: ((Tab) -> Void)?
+
+    /// The tabs in the main window.
     private(set) var panes = PaneLayout() {
         didSet {
             for r in tabs where panes.keys.contains(r.key) {
@@ -362,6 +367,7 @@ final class Workspace {
             // However a tab goes away, its terminal goes with it, and a
             // hidden split it was in ends.
             for old in oldValue where !tabs.contains(where: { $0 === old }) {
+                detachedTabIDs.remove(old.tabId)
                 old.content.close()
                 waiting[ObjectIdentifier(old)] = nil
                 quit.remove(ObjectIdentifier(old))
@@ -569,6 +575,36 @@ final class Workspace {
 
     var currentTab: Tab? {
         tabs.first { $0.key == current }
+    }
+
+    var activeTab: Tab? { focusedDetachedTab ?? currentTab }
+
+    func isDetached(_ key: SessionKey) -> Bool {
+        !detachedTabIDs.isEmpty && tabs.contains { $0.shows(key) && detachedTabIDs.contains($0.tabId) }
+    }
+
+    func popOut(_ key: SessionKey) {
+        guard let tab = tabs.first(where: { $0.shows(key) && $0.isRunning }) else { return }
+        if detachedTabIDs.insert(tab.tabId).inserted {
+            tab.placeholder = false
+            endHiddenSplit(with: tab.key)
+            if let pane = panes.keys.firstIndex(of: tab.key) {
+                if panes.isSplit { panes.remove(pane) } else { current = nil }
+            }
+        }
+        activateDetachedWindow?(tab)
+    }
+
+    func dock(_ key: SessionKey) {
+        guard let tab = tabs.first(where: { $0.shows(key) }), detachedTabIDs.remove(tab.tabId) != nil else { return }
+        show(tab)
+        selection = tab.linked ?? tab.key
+        focusTerminal?()
+    }
+
+    private func isInFocusedWindow(_ tab: Tab) -> Bool {
+        if let focusedDetachedTab { return tab === focusedDetachedTab }
+        return panes.keys.contains(tab.key)
     }
 
     /// The tabs in the panes the user does not work in, while split.
@@ -796,7 +832,7 @@ final class Workspace {
     }
 
     private func updateTurn(_ tab: Tab, present: Bool) -> Bool {
-        let looking = present && panes.keys.contains(tab.key)
+        let looking = present && isInFocusedWindow(tab)
         let update = tab.turns.update(tab.isRunning)
         tab.busy = update.busy
         if looking {
@@ -1253,7 +1289,8 @@ final class Workspace {
     }
 
     func isCurrent(_ key: SessionKey) -> Bool {
-        key == current || key == currentLinked
+        if let focusedDetachedTab { return focusedDetachedTab.shows(key) }
+        return key == current || key == currentLinked
     }
 
     /// True if the session shows in a pane on screen the user does not
@@ -1269,8 +1306,7 @@ final class Workspace {
     /// as it is, unless the session goes into its empty pane.
     func open(_ key: SessionKey) {
         if let r = tabs.first(where: { $0.shows(key) && $0.isRunning }) {
-            show(r, for: key)
-            focusTerminal?()
+            show(r, focus: true)
             return
         }
         if rows.first(where: { $0.key == key })?.missing == true {
@@ -1343,20 +1379,27 @@ final class Workspace {
     /// others wait for `open`, since resuming starts a process. Until then
     /// the pane offers to resume them.
     func select(_ key: SessionKey?) {
+        selection = key
         guard let key else { return }
         guard let r = tabs.first(where: { $0.shows(key) && $0.isRunning }) else {
             makeRoom()
             current = nil
             return
         }
-        show(r, for: key)
+        show(r)
     }
 
-    /// Shows the running tab `r`, for the session `key`. One already on
+    /// Shows a detached tab in its window. A docked tab already on
     /// screen stays in its pane, which gets the focus, and one in a hidden
     /// split brings that split back. Any other is shown on its own; a git
     /// tab also when the split on screen has an empty pane.
-    private func show(_ r: Tab, for key: SessionKey) {
+    private func show(_ r: Tab, focus: Bool = false) {
+        if detachedTabIDs.contains(r.tabId) {
+            activateDetachedWindow?(r)
+            return
+        }
+        defer { if focus { focusTerminal?() } }
+
         if let pane = panes.keys.firstIndex(of: r.key) {
             panes.focused = pane
             return
@@ -1547,13 +1590,13 @@ final class Workspace {
     /// The folder of the session in the focused pane: where a shell is now,
     /// or where an agent started. Without one, where the project is.
     var shownFolder: String {
-        currentTab.map(folder(of:)) ?? root
+        activeTab.map(folder(of:)) ?? root
     }
 
     /// The folder whose repository Open Git opens: the shown session's, or
     /// with none shown, the one picked in the list. Nil with neither.
     var gitFolder: String? {
-        if let r = currentTab { return folder(of: r) }
+        if let r = activeTab { return folder(of: r) }
         guard let key = selection else { return nil }
         return rows.first { $0.key == key }?.cwd
     }
@@ -1603,7 +1646,7 @@ final class Workspace {
     /// The shell shown in the pane can be replaced only when it is at its
     /// prompt.
     private func activeIdleShell() -> SessionKey? {
-        guard let r = currentTab, r.key.agent == .shell, r.isRunning, r.linked == nil,
+        guard focusedDetachedTab == nil, let r = currentTab, r.key.agent == .shell, r.isRunning, r.linked == nil,
               r.terminal?.hasForegroundJob == false
         else { return nil }
         return r.key
@@ -1709,7 +1752,7 @@ final class Workspace {
     /// while one shows, nor the session in that pane, which can't be split
     /// off from itself.
     func canOpenInSplit(_ key: SessionKey, beside pane: Int? = nil) -> Bool {
-        guard key.agent != .git, !showsGitTab else { return false }
+        guard key.agent != .git, !showsGitTab, !isDetached(key) else { return false }
         let pane = pane ?? panes.focused
         guard panes.keys.indices.contains(pane) else { return false }
         return !shows(pane: pane, key)
@@ -1945,8 +1988,7 @@ final class Workspace {
         let root = projectRoot(cwd)
         if let r = tabs.first(where: { $0.key == SessionKey(.git, root) && $0.isRunning }) {
             selection = r.key
-            show(r, for: r.key)
-            focusTerminal?()
+            open(r.key)
             return true
         }
         guard isGitWorktree(root) else {
@@ -2000,14 +2042,14 @@ final class Workspace {
         guard let i = tabs.firstIndex(where: { $0 === tab }) else { return }
         let key = tab.key
         let pane = panes.keys.firstIndex(of: key)
-        let hadFocus = tab.content.isFocused
+        let hadFocus = tab.content.isFocused && tab.content.paneView.window?.isKeyWindow == true
         let early = Date().timeIntervalSince(tab.spawnedAt) < 3
         if key.agent != .shell, early {
             setStatus("\(key.agent.name) quit right after starting. Is it installed and in your login shell's PATH?")
         }
         // An agent only quits when told to, in its own tab. Quitting while
         // nobody looks means it crashed or something killed it.
-        let unexpected = key.agent != .shell && !early && !(isUserPresent() && pane != nil)
+        let unexpected = key.agent != .shell && !early && !(isUserPresent() && isInFocusedWindow(tab))
         // A hidden split ends, as it would on screen. The other tab runs on.
         if pane == nil { endHiddenSplit(with: key) }
         if unexpected {
@@ -2034,6 +2076,7 @@ final class Workspace {
                 }
             }
         } else if unexpected {
+            if detachedTabIDs.remove(tab.tabId) != nil { onLayout?() }
             quit.insert(ObjectIdentifier(tab))
         } else {
             tabs.remove(at: i)
@@ -2046,7 +2089,7 @@ final class Workspace {
     /// terminal config's `notify-on-command-finish` settings say.
     private func commandFinished(_ tab: Tab, exitCode: Int?, seconds: TimeInterval) {
         let settings = GhosttyApp.commandFinish
-        let looking = isUserPresent() && panes.keys.contains(tab.key)
+        let looking = isUserPresent() && isInFocusedWindow(tab)
         guard settings.applies(seconds: seconds, looking: looking), settings.bell || settings.notify else { return }
         // The scan saw the command if it ran for a few seconds.
         let command = tab.foreground?.name
@@ -2090,9 +2133,11 @@ final class Workspace {
         rebuildRows()
         if wasShown {
             let next = rows.lazy.compactMap { row in
-                self.tabs.first { $0.shows(row.key) && $0.isRunning }.map { (row: row.key, tab: $0) }
+                self.tabs.first { tab in
+                    tab.shows(row.key) && tab.isRunning && !self.detachedTabIDs.contains(tab.tabId)
+                }.map { (row: row.key, tab: $0) }
             }.first
-            if let next { show(next.tab, for: next.row) } else { current = nil }
+            if let next { show(next.tab) } else { current = nil }
             selection = next?.row
             if next != nil { focusTerminal?() }
         }

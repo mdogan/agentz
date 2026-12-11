@@ -359,7 +359,6 @@ struct SidebarView: View {
                 return .handled
             }
             .onChange(of: workspace.selection) { _, key in
-                workspace.select(key)
                 if let key { proxy.scrollTo(key) }
             }
         }
@@ -418,8 +417,8 @@ struct SidebarView: View {
         .onDrop(of: [SessionDrag.utType], delegate: RowDrop(target: row.key, workspace: workspace, dragged: $dragged))
         .onTapGesture(count: 2) { workspace.open(row.key) }
         .simultaneousGesture(TapGesture().onEnded {
-            workspace.selection = row.key
             listFocused = true
+            workspace.select(row.key)
         })
         .contextMenu { rowMenu(row) }
         // After the row's gestures, so a click on it does not also select
@@ -453,7 +452,7 @@ struct SidebarView: View {
         let rows = workspace.rows
         guard !rows.isEmpty else { return .ignored }
         let at = rows.firstIndex { $0.key == workspace.selection } ?? (delta > 0 ? -1 : rows.count)
-        workspace.selection = rows[min(max(at + delta, 0), rows.count - 1)].key
+        workspace.select(rows[min(max(at + delta, 0), rows.count - 1)].key)
         return .handled
     }
 
@@ -474,6 +473,13 @@ struct SidebarView: View {
         let key = row.key
         let running = workspace.runningKeys.contains(key)
         Button(running ? "Show" : workspace.elsewhere[key] != nil ? "Fork…" : "Resume") { workspace.open(key) }
+        if running {
+            if workspace.isDetached(key) {
+                Button("Dock in Main Window") { workspace.dock(key) }
+            } else {
+                Button("Pop Out Session") { workspace.popOut(key) }
+            }
+        }
         if let key = workspace.agentKey(key) {
             Button(workspace.notes.note(for: key) == nil ? "Add Note" : "Edit Note") { actions.editNote(key) }
             Button(workspace.bookmarks.contains(key) ? "Remove Bookmark" : "Bookmark") { workspace.toggleBookmark(key) }
@@ -774,6 +780,12 @@ private struct RowView: View {
                     if let pane = row.pane {
                         SplitPaneIcon(pane: pane, color: pane.shown ? look.accent : look.secondary)
                             .help(pane.help)
+                    }
+                    if workspace.isDetached(row.key) {
+                        Image(systemName: "macwindow.on.rectangle")
+                            .foregroundStyle(look.secondary)
+                            .help("Open in a separate window")
+                            .accessibilityLabel("Open in a separate window")
                     }
                     if row.bookmarked {
                         Image(systemName: "bookmark.fill")

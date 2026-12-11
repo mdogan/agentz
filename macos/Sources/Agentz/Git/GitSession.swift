@@ -10,6 +10,7 @@ import SwiftUI
 final class GitSession: PaneContent {
     let root: URL
     let store = RepositoryStore()
+    let barInsets = GitBarInsets()
     /// Takes no clicks meant for the terminals while hidden.
     private let host: PaneHostingView<GitSessionView>
     private(set) var isRunning = true
@@ -18,7 +19,7 @@ final class GitSession: PaneContent {
 
     init(root: URL) {
         self.root = root
-        host = PaneHostingView(rootView: GitSessionView(store: store, look: Look.shared))
+        host = PaneHostingView(rootView: GitSessionView(store: store, look: Look.shared, barInsets: barInsets))
         // Read once now; watch only while shown.
         store.setMonitoringActive(false)
         store.openRepository(root)
@@ -76,6 +77,13 @@ final class GitSession: PaneContent {
     }
 }
 
+/// Space for controls that overlap this Git tab in the main window.
+@Observable
+final class GitBarInsets {
+    var leading: CGFloat = 0
+    var trailing: CGFloat = 0
+}
+
 extension EnvironmentValues {
     @Entry var compactGitDetail: Binding<Bool>?
 }
@@ -87,6 +95,7 @@ extension EnvironmentValues {
 struct GitSessionView: View {
     @ObservedObject var store: RepositoryStore
     let look: Look
+    let barInsets: GitBarInsets
     @State private var showingStashSheet = false
     @State private var stashScope = StashScope.all
     @AppStorage("gitReferencesShown") private var referencesShown = true
@@ -106,7 +115,7 @@ struct GitSessionView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            GitSessionBar(compact: compact)
+            GitSessionBar(compact: compact, insets: barInsets)
             Rectangle().fill(look.divider).frame(height: 1)
             GitOperationBar()
             // Not a split view: it shares out new room between its columns,
@@ -198,6 +207,7 @@ private struct ColumnResizer: View {
 /// repository's actions and the repository.
 private struct GitSessionBar: View {
     let compact: Bool
+    let insets: GitBarInsets
     @EnvironmentObject private var store: RepositoryStore
 
     var body: some View {
@@ -246,8 +256,8 @@ private struct GitSessionBar: View {
             }
         }
         // Room for the window's buttons, which lie over the bar's ends.
-        .padding(.leading, 6 + PaneChrome.shared.gitBarLeading)
-        .padding(.trailing, 10 + PaneChrome.shared.gitBarTrailing)
+        .padding(.leading, 6 + insets.leading)
+        .padding(.trailing, 10 + insets.trailing)
         .frame(height: PaneViewController.headerHeight)
     }
 

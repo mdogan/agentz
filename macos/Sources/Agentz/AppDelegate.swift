@@ -494,6 +494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let workspace, let windowController else { return }
         let root = projectsRootDir
         let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders, projectsRoot: root)
+        let replaceShell = workspace.focusedDetachedTab == nil
+        if !replaceShell { windowController.showWindow(nil) }
         windowController.showSheet { close in
             StartPicker(
                 agent: agent, places: places, picked: picked, projectsRoot: root,
@@ -502,15 +504,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             ) { [weak self] choice in
                 close()
                 // Once the sheet is gone: what comes next may ask more.
-                DispatchQueue.main.async { self?.start(agent, at: choice) }
+                DispatchQueue.main.async { self?.start(agent, at: choice, inPlaceOfShell: replaceShell) }
             }
         }
     }
 
-    private func start(_ agent: Agent, at choice: StartChoice) {
+    private func start(_ agent: Agent, at choice: StartChoice, inPlaceOfShell: Bool) {
         switch choice {
         case let .folder(dir, repo):
-            start(agent, in: dir, repo: repo, inPlaceOfShell: true)
+            start(agent, in: dir, repo: repo, inPlaceOfShell: inPlaceOfShell)
         case let .newWorktree(repo):
             newWorktree(agent, in: repo)
         case .openFolder:
@@ -587,7 +589,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if noteWindow?.window?.isKeyWindow == true { noteWindow?.close(); return }
         if notesWindow?.window?.isKeyWindow == true { notesWindow?.close(); return }
         if let quick = quickTerminal, quick.isKey { return quick.closeShell() }
-        guard let key = workspace?.currentTab?.key else { return }
+        guard let key = workspace?.activeTab?.key else { return }
         closeSession(key)
     }
 
@@ -638,7 +640,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 return
             }
             Task { await perform(contents, workspace) }
-        } else if let tab = workspace.currentTab {
+        } else if let tab = workspace.activeTab {
             let key = tab.linked ?? tab.key
             Task {
                 if let contents = await workspace.contents(of: key) { await perform(contents, workspace) }
@@ -672,7 +674,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func focusList(_: Any?) { windowController?.focusSidebar(.list) }
     @objc func focusFilter(_: Any?) { windowController?.focusSidebar(.filter) }
-    @objc func focusTerminal(_: Any?) { windowController?.focusTerminal() }
+    @objc func focusTerminal(_: Any?) {
+        if let tab = workspace?.focusedDetachedTab { tab.content.focus() } else { windowController?.focusTerminal() }
+    }
+
+    @objc func toggleSessionWindow(_: Any?) {
+        guard let workspace, let tab = workspace.activeTab else { return }
+        if workspace.isDetached(tab.key) { workspace.dock(tab.key) } else { workspace.popOut(tab.key) }
+    }
     @objc func nextSession(_: Any?) { workspace?.cycle(1) }
     @objc func previousSession(_: Any?) { workspace?.cycle(-1) }
     @objc func nextAttention(_: Any?) { workspace?.showNextAttention() }
@@ -688,12 +697,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// the keyboard, or else the shown session's.
     private var activeTerminal: Terminal? {
         if let quick = quickTerminal, quick.isKey { return quick.terminal }
-        return workspace?.currentTab?.terminal
+        return workspace?.activeTab?.terminal
     }
 
     @objc func find(_: Any?) {
         if let quick = quickTerminal, quick.isKey {
             quick.terminal?.showFind()
+        } else if let tab = workspace?.focusedDetachedTab {
+            tab.terminal?.showFind()
         } else {
             windowController?.showFind()
         }
@@ -723,7 +734,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     // MARK: - Git
 
     /// The git tab in the focused pane.
-    private var gitTab: GitSession? { workspace?.currentTab?.git }
+    private var gitTab: GitSession? { workspace?.activeTab?.git }
 
 
     /// The git tab of the shown session's repository, or of the one picked
@@ -773,8 +784,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Searches every session, also the ones the list's range and filters
     /// hide, and shows or resumes the picked one.
     @objc func showSessionSwitcher(_: Any?) {
-        guard let workspace, let parent = windowController?.window else { return }
-        windowController?.showWindow(nil)
+        guard let workspace, let parent = workspace.focusedDetachedTab?.content.paneView.window ?? windowController?.window else { return }
+        parent.makeKeyAndOrderFront(nil)
         palette.showSessions(in: parent, workspace: workspace)
     }
 
@@ -951,12 +962,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let inNotes = inNotesWindow
         let editingNote = inNotes || NSApp.keyWindow?.firstResponder is NoteSourceTextView
         if inQuickTerminal || inNotes, let action = item.action, Self.sessionActions.contains(action) { return false }
+        let detached = workspace.focusedDetachedTab != nil
         switch item.action {
+        case #selector(toggleSessionWindow(_:)):
+            item.title = detached ? "Dock in Main Window" : "Pop Out Session"
+            return (detached || windowController?.window?.isKeyWindow == true) && workspace.activeTab?.isRunning == true
         case #selector(showCommandPalette(_:)):
             return !palette.isShown && NSApp.keyWindow?.sheetParent == nil
                 && (NSApp.keyWindow ?? windowController?.window)?.attachedSheet == nil
         case #selector(showSessionSwitcher(_:)):
-            return !palette.isShown && windowController?.window?.attachedSheet == nil
+            return !palette.isShown && NSApp.keyWindow?.sheetParent == nil
+                && (workspace.focusedDetachedTab?.content.paneView.window ?? windowController?.window)?.attachedSheet == nil
         case #selector(newClaude(_:)), #selector(newCodex(_:)), #selector(newAntigravity(_:)), #selector(newShell(_:)):
             // One asks already, or something else does.
             return windowController?.window?.attachedSheet == nil
@@ -973,9 +989,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             if inNotes { item.title = "Close Notes"; return true }
             // ⌘W in the quick terminal ends its shell.
             item.title = inQuickTerminal ? "Close Quick Terminal" : "Close Session"
-            return inQuickTerminal || workspace.currentTab != nil
+            return inQuickTerminal || workspace.activeTab != nil
         case #selector(focusTerminal(_:)):
-            return workspace.currentTab != nil
+            return workspace.activeTab != nil
         case #selector(editSessionNote(_:)):
             return workspace.selectedAgentKey != nil && !workspace.notes.isReadOnly
         case #selector(toggleBookmark(_:)):
@@ -992,14 +1008,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(findNext(_:)), #selector(findPrevious(_:)):
             return !editingNote && activeTerminal?.isFinding == true
         case #selector(splitRight(_:)):
-            return workspace.canSplit(.right)
+            return !detached && workspace.canSplit(.right)
         case #selector(splitDown(_:)):
-            return workspace.canSplit(.down)
+            return !detached && workspace.canSplit(.down)
         case #selector(unsplit(_:)), #selector(evenPanes(_:)), #selector(focusOtherPane(_:)), #selector(focusPreviousPane(_:)):
-            return workspace.panes.isSplit
+            return !detached && workspace.panes.isSplit
         case #selector(focusPaneSide(_:)):
             guard PaneSide.allCases.indices.contains(item.tag) else { return false }
-            return workspace.panes.neighbor(of: workspace.panes.focused, PaneSide.allCases[item.tag]) != nil
+            return !detached && workspace.panes.neighbor(of: workspace.panes.focused, PaneSide.allCases[item.tag]) != nil
         case #selector(nextAttention(_:)):
             return !workspace.attentionKeys.isEmpty
         case #selector(toggleAutoHide(_:)):
@@ -1158,6 +1174,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         add(git, "Git Command Log", #selector(gitCommandLog(_:)), "L")
 
         let window = submenu(main, "Window")
+        add(window, "Pop Out Session", #selector(toggleSessionWindow(_:)))
+        window.addItem(.separator())
         window.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         window.addItem(withTitle: "Zoom", action: #selector(NSWindow.performZoom(_:)), keyEquivalent: "")
         NSApp.windowsMenu = window

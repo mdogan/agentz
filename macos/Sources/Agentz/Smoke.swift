@@ -341,6 +341,8 @@ final class SmokeTest {
             ws.close(tab.key)
         }
 
+        await sessionWindows(in: tmp)
+
         // A split shows two tabs. The new pane gets the focus and a shell in
         // the shown tab's folder.
         ws.newSession(.shell, cwd: tmp)
@@ -1316,6 +1318,62 @@ final class SmokeTest {
         ws.close(shell.key)
     }
 
+    private func sessionWindows(in folder: String) async {
+        let ws = workspace
+        let app = NSApp.delegate as! AppDelegate
+        ws.newSession(.codex, cwd: folder)
+        guard let agent = ws.currentTab else { return check("start agent for pop-out", false) }
+        ws.split(.right)
+        guard let shell = ws.currentTab, let terminal = shell.terminal else { return check("split for pop-out", false) }
+        defer {
+            ws.close(shell.key)
+            ws.close(agent.key)
+        }
+        let output = folder + "/pop-out-shell"
+        func fileText(_ path: String) -> String {
+            (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
+        }
+        let before = output + "-before"
+        let command = "sh -c 'echo \"$PPID\"' > "
+        _ = await wait(5) { terminal.pid != nil }
+        terminal.run(command + shellQuote(before))
+        check("shell records its process ID before pop-out", await wait(5) {
+            Int32(fileText(before).trimmingCharacters(in: .whitespacesAndNewlines)) != nil
+        })
+        app.toggleSessionWindow(nil)
+        guard let floating = terminal.view.window, floating !== window.window else {
+            return check("shell opens in its own window", false)
+        }
+        check("pop-out keeps the split neighbor and the session row", ws.currentTab === agent
+            && !ws.panes.isSplit && ws.rows.contains { $0.key == shell.key } && ws.isDetached(shell.key))
+        ws.popOut(agent.key)
+        let agentWindow = agent.content.paneView.window
+        check("agent and shell have separate windows", agentWindow !== floating && agentWindow !== window.window
+            && ws.activeTab === agent)
+        floating.miniaturize(nil)
+        window.showWindow(nil)
+        ws.select(shell.key)
+        check("selecting the detached shell restores its existing window", await wait(3) {
+            floating.isKeyWindow && !floating.isMiniaturized && terminal.view.window === floating
+        })
+        app.find(nil)
+        check("Find targets the detached terminal", terminal.isFinding && agent.terminal?.isFinding == false)
+        terminal.hideFind()
+        app.toggleSessionWindow(nil)
+        check("docking returns focus and the same terminal to the main window", await wait(3) {
+            window.window?.isKeyWindow == true && ws.currentTab === shell && terminal.view.window === window.window
+                && !floating.isVisible
+        })
+        terminal.run(command + shellQuote(output))
+        check("the same shell accepts input after both moves", await wait(5) {
+            !fileText(output).isEmpty && fileText(output) == fileText(before)
+        })
+        ws.open(agent.key)
+        agentWindow?.performClose(nil)
+        check("closing the detached window docks the live agent", ws.currentTab === agent
+            && agent.isRunning && agent.content.paneView.window === window.window && ws.detachedTabIDs.isEmpty)
+    }
+
     /// A git tab: GitFork's whole client for a worktree, in a pane like a
     /// terminal, one per worktree, kept across launches.
     private func gitTab(_ tmp: String) async {
@@ -1353,6 +1411,16 @@ final class SmokeTest {
         }, "\(git.store.branch) \(ws.rows.map(\.title))")
         check("its view shows, and it reads while it shows", !git.paneView.isHidden && git.paneView.window != nil)
         _ = await wait(5) { git.store.operationLabel == nil && !git.store.commits.isEmpty }
+        ws.popOut(key)
+        app.showGitHistory(nil)
+        check("Git commands target the detached repository", ws.activeTab === tab
+            && git.store.selectedSection == .history && git.paneView.window !== window.window)
+        ws.openGit(repo)
+        check("opening the same worktree activates its window", ws.activeTab === tab && ws.current != key)
+        ws.dock(key)
+        check("docking preserves Git history selection", ws.currentTab === tab && git.paneView.window === window.window
+            && git.store.selectedSection == .history)
+        git.store.selectChanges()
         snapshot("git-tab")
 
         // The history keeps its branch while the changes show.
