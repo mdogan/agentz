@@ -139,9 +139,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         }
         pane.sync()
         for id in workspace.sessionWindows.keys {
-            if sessionWindows[id] == nil, let tab = workspace.tab(in: id) {
+            if sessionWindows[id] == nil, workspace.tab(in: id) != nil, let window {
                 sessionWindows[id] = SessionWindowController(
-                    id: id, workspace: workspace, look: look, size: tab.content.paneView.frame.size, editNote: pane.editNote
+                    id: id, workspace: workspace, look: look, mainWindowSize: window.frame.size, editNote: pane.editNote
                 )
             }
             sessionWindows[id]?.sync()

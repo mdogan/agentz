@@ -10,12 +10,11 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
     private let pane: PaneViewController
     private let sessionWindow: SessionWindow
 
-    init(id: UUID, workspace: Workspace, look: Look, size: NSSize, editNote: @escaping (SessionKey) -> Void) {
+    init(id: UUID, workspace: Workspace, look: Look, mainWindowSize: NSSize, editNote: @escaping (SessionKey) -> Void) {
         self.id = id
         self.workspace = workspace
         pane = PaneViewController(workspace: workspace, look: look, windowID: id, editNote: editNote)
-        let size = NSSize(width: max(560, size.width), height: max(320, size.height))
-        let window = SessionWindow(contentRect: NSRect(origin: .zero, size: size),
+        let window = SessionWindow(contentRect: .zero,
                                    styleMask: [.titled, .closable, .resizable, .miniaturizable],
                                    backing: .buffered, defer: false)
         sessionWindow = window
@@ -43,6 +42,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
         window.addTitlebarAccessoryViewController(accessory)
 
         look.style(window)
+        let size = NSSize(width: (mainWindowSize.width * 0.75).rounded(),
+                          height: (mainWindowSize.height * 0.75).rounded())
+        window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
         window.center()
     }
 

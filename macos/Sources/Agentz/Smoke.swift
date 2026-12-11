@@ -1368,6 +1368,12 @@ final class SmokeTest {
         guard let floating = terminal.view.window, floating !== window.window else {
             return check("shell opens in its own window", false)
         }
+        if let main = window.window {
+            check("pop-out from a split uses 75% of the main window's width and height",
+                  abs(floating.frame.width - main.frame.width * 0.75) <= 1
+                  && abs(floating.frame.height - main.frame.height * 0.75) <= 1,
+                  "main \(main.frame.size), pop-out \(floating.frame.size)")
+        }
         check("pop-out keeps the split neighbor and the session row", ws.currentTab === agent
             && !ws.panes.isSplit && ws.rows.contains { $0.key == shell.key } && ws.isDetached(shell.key))
         ws.popOut(agent.key)
