@@ -277,11 +277,6 @@ struct MailboxView: View {
                 MailboxMessageStatusLabel(message: message)
             }
             .width(min: 60, ideal: 80, max: 100)
-            TableColumn("Delivery") { message in
-                Text(message.deliver == .wake ? "Wake" : "Inbox")
-                    .foregroundStyle(look.secondary)
-            }
-            .width(min: 50, ideal: 60, max: 80)
             TableColumn("Hops") { message in
                 Text("\(message.hopCount)")
                     .font(.callout.monospacedDigit())

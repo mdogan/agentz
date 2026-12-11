@@ -4,7 +4,7 @@ import Foundation
 private let msgUsage = """
 usage: agentz msg peers [--split] [--all] [--json]
        agentz msg read <peer> [--turns N] [--json]
-       agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS] [--json]
+       agentz msg send <peer> [message...] [--reply-to ID] [--wait SECS] [--json]
        agentz msg inbox [--all] [--thread ID] [--tab ID] [--peek] [--json]
        agentz msg board [read [--limit N] | post [message...]] [--channel NAME] [--json]
        agentz msg install | uninstall
@@ -195,7 +195,6 @@ private func cmdSend(_ args: [String]) throws {
     var target: String?
     var messageParts: [String] = []
     var replyTo: Int64?
-    var noWake = false
     var waitSecs: UInt64?
     var asJSON = false
     var i = 0
@@ -207,8 +206,6 @@ private func cmdSend(_ args: [String]) throws {
                 throw MsgCLIError("--reply-to requires a message ID")
             }
             replyTo = id
-        case "--no-wake":
-            noWake = true
         case "--wait", "-w":
             i += 1
             guard i < args.count, let secs = UInt64(args[i]), secs > 0 else {
@@ -218,7 +215,7 @@ private func cmdSend(_ args: [String]) throws {
         case "--json":
             asJSON = true
         case "-h", "--help":
-            print("usage: agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS] [--json]")
+            print("usage: agentz msg send <peer> [message...] [--reply-to ID] [--wait SECS] [--json]")
             return
         case "--":
             messageParts.append(contentsOf: args[(i + 1)...])
@@ -237,7 +234,7 @@ private func cmdSend(_ args: [String]) throws {
         i += 1
     }
     guard let target else {
-        throw MsgCLIError("usage: agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS]")
+        throw MsgCLIError("usage: agentz msg send <peer> [message...] [--reply-to ID] [--wait SECS]")
     }
     let body = try readMessageBody(messageParts)
     let cwd = FileManager.default.currentDirectoryPath
@@ -249,7 +246,6 @@ private func cmdSend(_ args: [String]) throws {
         nil,
         repoKey(cwd),
         replyTo,
-        noWake ? .inbox : .wake,
         mailboxMaxHops()
     )
 
@@ -279,8 +275,6 @@ private func cmdSend(_ args: [String]) throws {
     let statusNote: String
     if result.hopLimitReached {
         statusNote = "paused (hop limit \(mailboxMaxHops()) reached; human input needed)"
-    } else if noWake {
-        statusNote = "queued in inbox (no wake)"
     } else {
         statusNote = "queued for wake"
     }
@@ -454,13 +448,6 @@ private func messageStatusLabel(_ status: MessageStatus) -> String {
     }
 }
 
-private func deliveryLabel(_ mode: DeliveryMode) -> String {
-    switch mode {
-    case .wake: "wake"
-    case .inbox: "inbox"
-    }
-}
-
 private func peerDict(_ p: Peer, callerSplit: String? = nil) -> [String: Any] {
     var d: [String: Any] = [
         "tab_id": p.tabId,
@@ -486,7 +473,6 @@ private func messageDict(_ m: MailboxMessage) -> [String: Any] {
         "thread_id": m.threadId,
         "from_label": m.fromLabel,
         "body": m.body,
-        "deliver": deliveryLabel(m.deliver),
         "status": messageStatusLabel(m.status),
         "hop_count": m.hopCount,
         "created_at": m.createdAt,

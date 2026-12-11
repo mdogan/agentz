@@ -118,9 +118,9 @@ The **Git** menu works on the git tab in the focused pane, with GitFork's keys w
 - Run `agentz msg install` once (after `make link`) to install the `agentz-messaging` skill for Claude Code, Codex and Antigravity (`agentz msg uninstall` removes it).
 - `agentz msg peers [--split] [--all]` lists running peers (scoped to the current repository and its worktrees by default, plus any peers sharing your split screen; `--split` shows only split-mates). Peers in the same split are marked `same` in the `SPLIT` column and preferred when resolving names. Right-click a running agent in the sidebar and pick **Copy Peer ID** to copy its short ID.
 - `agentz msg read <peer> [--turns N]` reads a peer's recent turns from its transcript without interrupting it.
-- `agentz msg send <peer> [message...] [--reply-to ID] [--no-wake] [--wait SECS]` sends a message (or reads from stdin). `<peer>` matches a tab ID prefix, session ID prefix, agent name (`claude`, `codex`, `antigravity`/`agy`), branch, or title substring.
+- `agentz msg send <peer> [message...] [--reply-to ID] [--wait SECS]` sends a message (or reads from stdin). `<peer>` matches a tab ID prefix, session ID prefix, agent name (`claude`, `codex`, `antigravity`/`agy`), branch, or title substring.
 - `agentz msg inbox` reads unread messages addressed to the current tab; `agentz msg board post|read` shares notes on a per-repo board without waking peers.
-- By default (`wake` mode), agentz wakes the target tab once it has been idle for a second and its input box is empty (never overwriting a draft or answering a permission prompt). Short single-line messages are inlined directly; longer or batched messages prompt the peer to run `agentz msg inbox`.
+- agentz wakes the target tab once it has been idle for a second and its input box is empty (never overwriting a draft or answering a permission prompt). Short single-line messages are inlined directly; longer or batched messages prompt the peer to run `agentz msg inbox`.
 - Autonomous reply chains pause after 8 hops without human input. Rows with unread messages show an envelope badge; rows with paused messages show a yellow badge—click it or right-click and pick **Resume Paused Messages** to deliver them. Use **Sessions › Pause Agent Messaging** to pause or resume all auto-wake delivery.
 
 | Shortcut | Action |

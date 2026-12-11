@@ -30,7 +30,7 @@ mod turns;
 mod usage;
 mod worktree;
 
-use mailbox::{DeliveryMode, MailboxMessage, Peer, SendResult, TabMessageCounts};
+use mailbox::{MailboxMessage, Peer, SendResult, TabMessageCounts};
 use models::ModelChoice;
 use procs::{Leftover, RunningElsewhere};
 use sessions::{Agent, Session, SessionKey};
@@ -728,7 +728,6 @@ pub fn mailbox_send(
     from_label: Option<String>,
     repo_root: Option<PathBuf>,
     reply_to: Option<i64>,
-    deliver: DeliveryMode,
     max_hops: u32,
 ) -> Result<SendResult, CoreError> {
     Ok(mailbox::send_message(
@@ -739,7 +738,6 @@ pub fn mailbox_send(
         from_label.as_deref(),
         repo_root.as_deref(),
         reply_to,
-        deliver,
         max_hops,
     )?)
 }

@@ -58,29 +58,6 @@ impl PeerStatus {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 #[serde(rename_all = "snake_case")]
-pub enum DeliveryMode {
-    Wake,
-    Inbox,
-}
-
-impl DeliveryMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            DeliveryMode::Wake => "wake",
-            DeliveryMode::Inbox => "inbox",
-        }
-    }
-
-    fn parse(s: &str) -> Self {
-        match s {
-            "inbox" => DeliveryMode::Inbox,
-            _ => DeliveryMode::Wake,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
-#[serde(rename_all = "snake_case")]
 pub enum MessageStatus {
     Queued,
     Injected,
@@ -137,7 +114,6 @@ pub struct MailboxMessage {
     pub to_tab_id: Option<String>,
     pub channel: Option<String>,
     pub body: String,
-    pub deliver: DeliveryMode,
     pub status: MessageStatus,
     pub hop_count: u32,
     pub created_at: i64,
@@ -457,8 +433,7 @@ fn peer_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Peer> {
 }
 
 fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxMessage> {
-    let deliver: String = row.get(8)?;
-    let status: String = row.get(9)?;
+    let status: String = row.get(8)?;
     Ok(MailboxMessage {
         id: row.get(0)?,
         thread_id: row.get(1)?,
@@ -468,12 +443,11 @@ fn message_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MailboxMessage>
         to_tab_id: row.get(5)?,
         channel: row.get(6)?,
         body: row.get(7)?,
-        deliver: DeliveryMode::parse(&deliver),
         status: MessageStatus::parse(&status),
-        hop_count: u32::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
-        created_at: row.get(11)?,
-        delivered_at: row.get(12)?,
-        read_at: row.get(13)?,
+        hop_count: u32::try_from(row.get::<_, i64>(9)?).unwrap_or(0),
+        created_at: row.get(10)?,
+        delivered_at: row.get(11)?,
+        read_at: row.get(12)?,
     })
 }
 
@@ -705,7 +679,6 @@ pub fn send_message(
     from_label_override: Option<&str>,
     repo_root: Option<&Path>,
     reply_to: Option<i64>,
-    deliver: DeliveryMode,
     max_hops: u32,
 ) -> Result<SendResult> {
     let body = body.trim();
@@ -751,8 +724,7 @@ pub fn send_message(
 
     // Enforce hop limit across fresh sends between the same pair of tabs too
     // (not just `--reply-to` chains), reset when a human types in either tab.
-    let pair_wakes = if deliver == DeliveryMode::Wake
-        && max_hops > 0
+    let pair_wakes = if max_hops > 0
         && let Some(from_id) = from_tab_id
     {
         let reset_after: i64 = tx.query_row(
@@ -779,7 +751,7 @@ pub fn send_message(
     };
 
     let hop_count = reply_hops.max(pair_wakes);
-    let hop_limit_reached = deliver == DeliveryMode::Wake && max_hops > 0 && hop_count >= max_hops;
+    let hop_limit_reached = max_hops > 0 && hop_count >= max_hops;
     let status = if hop_limit_reached {
         MessageStatus::Paused
     } else {
@@ -790,7 +762,7 @@ pub fn send_message(
     tx.execute(
         "INSERT INTO messages
             (thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body, deliver, status, hop_count, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10)",
+         VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, 'wake', ?7, ?8, ?9)",
         params![
             thread_id,
             reply_to,
@@ -798,7 +770,6 @@ pub fn send_message(
             from_label,
             peer.tab_id,
             body,
-            deliver.as_str(),
             status.as_str(),
             i64::from(hop_count),
             created_at,
@@ -807,7 +778,7 @@ pub fn send_message(
     let id = tx.last_insert_rowid();
     let message = tx.query_row(
         "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
-                deliver, status, hop_count, created_at, delivered_at, read_at
+                status, hop_count, created_at, delivered_at, read_at
          FROM messages WHERE id = ?1",
         [id],
         message_from_row,
@@ -834,7 +805,7 @@ pub fn read_inbox(
     let mut conn = open_db(db_path)?;
     let mut sql = String::from(
         "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
-                deliver, status, hop_count, created_at, delivered_at, read_at
+                status, hop_count, created_at, delivered_at, read_at
          FROM messages
          WHERE to_tab_id = ?1",
     );
@@ -904,7 +875,7 @@ pub fn wait_for_reply(
         let reply: Option<MailboxMessage> = conn
             .query_row(
                 "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
-                        deliver, status, hop_count, created_at, delivered_at, read_at
+                        status, hop_count, created_at, delivered_at, read_at
                  FROM messages
                  WHERE id > ?1
                    AND (reply_to = ?1 OR (thread_id = ?2 AND from_tab_id = ?3))
@@ -961,7 +932,7 @@ pub fn post_board(
     let id = conn.last_insert_rowid();
     conn.query_row(
         "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
-                deliver, status, hop_count, created_at, delivered_at, read_at
+                status, hop_count, created_at, delivered_at, read_at
          FROM messages WHERE id = ?1",
         [id],
         message_from_row,
@@ -979,7 +950,7 @@ pub fn read_board(
     let limit = i64::from(limit.clamp(1, 200));
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
-                deliver, status, hop_count, created_at, delivered_at, read_at
+                status, hop_count, created_at, delivered_at, read_at
          FROM (
              SELECT * FROM messages
              WHERE channel = ?1
@@ -1003,7 +974,7 @@ pub fn list_messages(db_path: Option<&Path>, limit: u32) -> Result<Vec<MailboxMe
     let limit = i64::from(limit.clamp(1, 5000));
     let mut stmt = conn.prepare(
         "SELECT id, thread_id, reply_to, from_tab_id, from_label, to_tab_id, channel, body,
-                deliver, status, hop_count, created_at, delivered_at, read_at
+                status, hop_count, created_at, delivered_at, read_at
          FROM messages
          ORDER BY id DESC
          LIMIT ?1",
@@ -1027,7 +998,7 @@ pub fn pending_wakes(db_path: Option<&Path>, app_pid: u32) -> Result<Vec<Mailbox
     let conn = open_db(Some(&resolved))?;
     let mut stmt = conn.prepare(
         "SELECT m.id, m.thread_id, m.reply_to, m.from_tab_id, m.from_label, m.to_tab_id,
-                m.channel, m.body, m.deliver, m.status, m.hop_count, m.created_at,
+                m.channel, m.body, m.status, m.hop_count, m.created_at,
                 m.delivered_at, m.read_at
          FROM messages m
          JOIN peers p ON p.tab_id = m.to_tab_id
@@ -1255,7 +1226,6 @@ When running inside `agentz`, your session has `$AGENTZ_TAB_ID` set and can talk
   Multi-line reply here.
   EOF
   ```
-  - Use `--no-wake` to leave a passive inbox note without waking the peer.
   - Use `--wait 60` to wait up to 60s for a reply.
 - **Check your inbox** (marks unread messages as read):
   ```sh
@@ -1457,7 +1427,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1491,7 +1460,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             Some(first.message.id),
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1508,7 +1476,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             Some(hop1.message.id),
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1525,7 +1492,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             Some(hop2.message.id),
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1580,7 +1546,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             1,
         )
         .unwrap();
@@ -1601,7 +1566,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             Some(m1.message.id),
-            DeliveryMode::Wake,
             1,
         )
         .unwrap();
@@ -1667,7 +1631,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             8,
         )
         .unwrap_err();
@@ -1695,7 +1658,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1709,7 +1671,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1723,7 +1684,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();
@@ -1740,7 +1700,6 @@ mod tests {
             None,
             Some(Path::new("/repo/a")),
             None,
-            DeliveryMode::Wake,
             2,
         )
         .unwrap();

@@ -71,7 +71,6 @@ final class MailboxTests: XCTestCase {
             nil,
             repo,
             nil,
-            .wake,
             mailboxMaxHops()
         )
         XCTAssertFalse(sent.hopLimitReached)
@@ -99,7 +98,6 @@ final class MailboxTests: XCTestCase {
             nil,
             repo,
             sent.message.id,
-            .wake,
             1
         )
         XCTAssertTrue(paused.hopLimitReached)

@@ -19,7 +19,6 @@ struct MailboxBridgeTests {
             toTabId: "ffff9999-0000",
             channel: nil,
             body: "Review\u{001B}[201~ ready",
-            deliver: .wake,
             status: .queued,
             hopCount: 0,
             createdAt: 0,
