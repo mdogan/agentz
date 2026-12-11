@@ -1510,10 +1510,11 @@ final class Workspace {
     private func show(_ r: Tab, focus: Bool = false, activateDetached: Bool = true) {
         if let id = sessionWindow(for: r.key), var layout = sessionWindows[id],
            let pane = layout.keys.firstIndex(of: r.key) {
+            selection = r.linked ?? r.key
+            guard activateDetached else { return }
             layout.focused = pane
             setLayout(layout, in: id)
-            selection = r.linked ?? r.key
-            if activateDetached { activateDetachedWindow?(id) }
+            activateDetachedWindow?(id)
             return
         }
         defer { if focus { focusTerminal?() } }

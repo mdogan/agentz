@@ -1466,8 +1466,21 @@ final class SmokeTest {
               layout.split == .right && layout.keys == [destination.key, source.key, lower.key]
               && layout.current == source.key && terminal.view.window === target
               && source.content.paneView.window === target && ws.rows.contains { $0.key == lower.key && $0.pane?.count == 3 })
+        let targetID = ws.sessionWindow(for: source.key)
+        window.showWindow(nil)
+        _ = await wait(3) { window.window?.isKeyWindow == true }
+        ws.select(lower.key, activateDetached: false)
+        check("keyboard selection over a split pop-out keeps its focused pane unchanged",
+              ws.selection == lower.key && window.window?.isKeyWindow == true && ws.tab(in: targetID) === source)
+        target.makeKeyAndOrderFront(nil)
+        check("bringing the split pop-out forward keeps its focused pane and first responder aligned", await wait(3) {
+            target.isKeyWindow && ws.activeTab === source && source.content.isFocused
+        })
         ws.select(lower.key)
         check("selecting a merged row focuses its pane", ws.activeTab === lower)
+        // Wait for the fresh shell's startup/prompt command to finish so ⌘W
+        // does not pop up the "running a command" confirmation alert.
+        _ = await wait(5) { terminal.pid != nil && !terminal.hasForegroundJob }
         app.closeCurrent(nil)
         check("Close Session removes only the selected pop-out pane", ws.sessionWindows.count == 1
               && ws.activeLayout.keys == [destination.key, source.key] && !lower.isRunning)
