@@ -9,37 +9,28 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
     private let workspace: Workspace
     private let pane: PaneViewController
     private let sessionWindow: SessionWindow
+    private let closeSession: (SessionKey) -> Void
 
-    init(id: UUID, workspace: Workspace, look: Look, mainWindowSize: NSSize, editNote: @escaping (SessionKey) -> Void) {
+    init(id: UUID, workspace: Workspace, look: Look, mainWindowSize: NSSize, actions: SidebarActions) {
         self.id = id
         self.workspace = workspace
-        pane = PaneViewController(workspace: workspace, look: look, windowID: id, editNote: editNote)
+        closeSession = actions.close
+        pane = PaneViewController(workspace: workspace, look: look, windowID: id, editNote: actions.editNote)
         let window = SessionWindow(contentRect: .zero,
-                                   styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                                   styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
                                    backing: .buffered, defer: false)
         sessionWindow = window
         window.tabbingMode = .disallowed
         window.minSize = NSSize(width: 400, height: 240)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.titlebarSeparatorStyle = .none
         super.init(window: window)
         window.delegate = self
         window.contentViewController = pane
         let buttons = NSHostingView(rootView: SplitButtons(workspace: workspace, look: look, windowID: id))
         buttons.safeAreaRegions = []
         pane.windowButtons = buttons
-
-        let dockButton = NSButton(title: "Dock in Main Window", target: self, action: #selector(dock))
-        dockButton.bezelStyle = .accessoryBarAction
-        let controls = NSStackView(views: [dockButton])
-        if !workspace.showsGit(in: id) {
-            let grip = NSHostingView(rootView: WindowDragHandle(workspace: workspace, windowID: id))
-            controls.insertArrangedSubview(grip, at: 0)
-        }
-        controls.spacing = 8
-        controls.frame.size = controls.fittingSize
-        let accessory = NSTitlebarAccessoryViewController()
-        accessory.view = controls
-        accessory.layoutAttribute = .right
-        window.addTitlebarAccessoryViewController(accessory)
 
         look.style(window)
         let size = NSSize(width: (mainWindowSize.width * 0.75).rounded(),
@@ -72,12 +63,8 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
         close()
     }
 
-    @objc private func dock() {
-        workspace.dockWindow(id)
-    }
-
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        dock()
+        if let tab = workspace.tab(in: id) { closeSession(tab.key) }
         return false
     }
 
@@ -114,7 +101,7 @@ private final class SessionWindow: NSWindow {
     }
 }
 
-private struct WindowDragHandle: View {
+struct WindowDragHandle: View {
     let workspace: Workspace
     let windowID: UUID
 

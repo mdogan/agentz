@@ -10,6 +10,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let workspace: Workspace
     let look: Look
     let sidebarFocus: SidebarFocus
+    private let actions: SidebarActions
     private var sessionWindows: [UUID: SessionWindowController] = [:]
     private let pane: PaneViewController
     private let split = NSSplitViewController()
@@ -28,6 +29,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     init(workspace: Workspace, look: Look, actions: SidebarActions, autoHide: Bool) {
         self.workspace = workspace
         self.look = look
+        self.actions = actions
         let focus = SidebarFocus()
         sidebarFocus = focus
         pane = PaneViewController(workspace: workspace, look: look, editNote: actions.editNote)
@@ -141,7 +143,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
         for id in workspace.sessionWindows.keys {
             if sessionWindows[id] == nil, workspace.tab(in: id) != nil, let window {
                 sessionWindows[id] = SessionWindowController(
-                    id: id, workspace: workspace, look: look, mainWindowSize: window.frame.size, editNote: pane.editNote
+                    id: id, workspace: workspace, look: look, mainWindowSize: window.frame.size, actions: actions
                 )
             }
             sessionWindows[id]?.sync()
@@ -314,6 +316,10 @@ struct SplitButtons: View {
 
     var body: some View {
         HStack(spacing: PaneViewController.buttonGap) {
+            if let windowID, !workspace.showsGit(in: windowID) {
+                WindowDragHandle(workspace: workspace, windowID: windowID)
+                    .foregroundStyle(look.secondary)
+            }
             if windowID == nil, !workspace.attentionKeys.isEmpty {
                 AttentionButton(workspace: workspace, look: look)
                     .padding(.trailing, 6)
@@ -504,7 +510,7 @@ final class PaneViewController: NSViewController {
     private let container = PaneContainer()
     /// The terminal views, under everything else.
     private let terminals = NSView()
-    let editNote: (SessionKey) -> Void
+    private let editNote: (SessionKey) -> Void
     private let windowID: UUID?
     private let chrome: PaneChrome
     private var layout: PaneLayout { workspace.layout(in: windowID) }
@@ -834,13 +840,6 @@ final class PaneViewController: NSViewController {
                 windowButtonsMinX = windowButtons.frame.minX
             }
         }
-        // A git tab has the window's buttons in its bar.
-        if let insets = workspace.tab(in: windowID)?.git?.barInsets {
-            let leading = max(windowControlsRoom(rects[0]) - 6, 0)
-            let trailing = windowButtons?.frame.width ?? 0
-            if insets.leading != leading { insets.leading = leading }
-            if insets.trailing != trailing { insets.trailing = trailing }
-        }
         buttonsLine.isHidden = true
         var empty = Set(layout.keys.indices)
         for i in noteButtons.indices {
@@ -862,9 +861,7 @@ final class PaneViewController: NSViewController {
             remind.toolTip = remindLabel
             remind.setAccessibilityLabel(remindLabel)
             remind.contentTintColor = reminder == nil ? NSColor(look.secondary) : NSColor(look.accent)
-            // Any running session pops out, a shell too. In a pop-out,
-            // each pane of a split docks on its own; the title bar's
-            // button docks the whole window.
+            // In a pop-out, the same button docks this pane.
             let popOut = popOutButtons[i]
             let docks = windowID != nil
             popOut.image = NSImage(systemSymbolName: docks ? "arrow.down.left.square" : "arrow.up.right.square",
@@ -872,7 +869,6 @@ final class PaneViewController: NSViewController {
             let popOutLabel = docks ? "Dock in Main Window" : "Pop Out Session"
             popOut.toolTip = popOutLabel
             popOut.setAccessibilityLabel(popOutLabel)
-            let canPopOut = tab?.isRunning == true && (!docks || layout.isSplit)
             // On the right of the pane's header, Pop Out last, then a line
             // and the window's buttons in the top right pane.
             let width = Self.buttonWidth, height = Self.buttonHeight, step = width + Self.buttonGap
@@ -880,16 +876,24 @@ final class PaneViewController: NSViewController {
                 for control in [popOut, gitButtons[i], editorButtons[i], button, remind, pickers[i]] { control.isHidden = true }
                 continue
             }
-            let controls = (canPopOut ? [popOut] : []) + (tab == nil ? [] : [gitButtons[i], editorButtons[i]])
-                + (key == nil ? [] : [button]) + (tab == nil ? [] : [remind])
-            let y = contentRects[i].maxY + (Self.headerHeight - height) / 2
+            var controls: [NSButton] = []
+            if let tab {
+                if docks || tab.isRunning { controls.append(popOut) }
+                if hasHeader[i] {
+                    controls += [gitButtons[i], editorButtons[i]]
+                    if key != nil { controls.append(button) }
+                    controls.append(remind)
+                }
+            }
+            let headerMidY = rects[i].maxY - Self.headerHeight / 2
+            let y = headerMidY - height / 2
             var right = rects[i].maxX - Self.buttonsInset
             if i == corner, let minX = windowButtonsMinX {
                 right = minX
                 if !controls.isEmpty {
                     let lineHeight: CGFloat = 16
                     buttonsLine.frame = NSRect(
-                        x: right - Self.buttonsLineGap - 1, y: contentRects[i].maxY + (Self.headerHeight - lineHeight) / 2,
+                        x: right - Self.buttonsLineGap - 1, y: headerMidY - lineHeight / 2,
                         width: 1, height: lineHeight
                     )
                     buttonsLine.isHidden = false
@@ -906,7 +910,14 @@ final class PaneViewController: NSViewController {
                 control.frame = NSRect(x: right - width - CGFloat(offset) * step, y: y, width: width, height: height)
             }
             let buttonsMinX = controls.isEmpty || !fits ? right : right - count * width - (count - 1) * Self.buttonGap
-            let leading = 8 + windowControlsRoom(rects[i])
+            let windowControlsWidth = windowControlsRoom(rects[i])
+            let leading = 8 + windowControlsWidth
+            if let insets = tab?.git?.barInsets {
+                let gitLeading = max(windowControlsWidth - 6, 0)
+                let gitTrailing = rects[i].maxX - buttonsMinX
+                if insets.leading != gitLeading { insets.leading = gitLeading }
+                if insets.trailing != gitTrailing { insets.trailing = gitTrailing }
+            }
             // In the middle of the header, if there is room for it and some
             // of the text on its left.
             let picker = pickers[i]

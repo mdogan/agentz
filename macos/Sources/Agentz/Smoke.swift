@@ -1394,7 +1394,7 @@ final class SmokeTest {
         app.find(nil)
         check("Find targets the detached terminal", terminal.isFinding && agent.terminal?.isFinding == false)
         terminal.hideFind()
-        app.toggleSessionWindow(nil)
+        paneButtons("popout", in: floating.contentView).first?.performClick(nil)
         check("docking returns focus and the same terminal to the main window", await wait(3) {
             window.window?.isKeyWindow == true && ws.currentTab === shell && terminal.view.window === window.window
                 && !floating.isVisible
@@ -1404,8 +1404,8 @@ final class SmokeTest {
             !fileText(output).isEmpty && fileText(output) == fileText(before)
         })
         ws.open(agent.key)
-        agentWindow?.performClose(nil)
-        check("closing the detached window docks the live agent", ws.currentTab === agent
+        paneButtons("popout", in: agentWindow?.contentView).first?.performClick(nil)
+        check("the dock icon returns the live agent to the main window", ws.currentTab === agent
             && agent.isRunning && agent.content.paneView.window === window.window && ws.sessionWindows.isEmpty)
 
         // Dropping a detached row onto an empty main pane docks it there.
@@ -1444,6 +1444,25 @@ final class SmokeTest {
         check("docking the last pop-out restores a closed main window",
               window.window?.isVisible == true && ws.currentTab === agent
               && agent.content.paneView.window === window.window && ws.sessionWindows.isEmpty)
+        ws.popOut(agent.key)
+        guard let busyWindow = agent.content.paneView.window else { return check("pop out busy agent", false) }
+        for response in [NSApplication.ModalResponse.alertSecondButtonReturn, .alertFirstButtonReturn] {
+            agent.busy = true
+            let answer = Timer(timeInterval: 0.1, repeats: false) { _ in
+                MainActor.assumeIsolated { NSApp.stopModal(withCode: response) }
+            }
+            RunLoop.main.add(answer, forMode: .modalPanel)
+            busyWindow.performClose(nil)
+            let prompted = !answer.isValid
+            answer.invalidate()
+            if response == .alertSecondButtonReturn {
+                check("canceling the close prompt keeps the busy agent in its pop-out",
+                      prompted && ws.isDetached(agent.key) && busyWindow.isVisible && agent.isRunning)
+            } else {
+                check("confirming closes the busy agent and its pop-out",
+                      prompted && !busyWindow.isVisible && !ws.tabs.contains { $0 === agent })
+            }
+        }
         let extra = NSApp.windows.filter { $0.isVisible && $0 !== window.window }
         check("no pop-out windows remain visible after sessionWindows", extra.isEmpty,
               extra.map { "\($0.title) mini=\($0.isMiniaturized) ctrl=\(String(describing: $0.windowController))" }.joined(separator: "; "))
@@ -1458,10 +1477,13 @@ final class SmokeTest {
         _ = await wait(5) { destination.terminal?.pid != nil }
         paneButtons("popout", in: window.window?.contentView).first { $0.tag == ws.panes.focused }?.performClick(nil)
         check("a shell's Pop Out button pops it out", ws.isDetached(destination.key))
-        check("a pop-out of one pane has no Dock button in its header",
-              paneButtons("popout", in: destination.content.paneView.window?.contentView).isEmpty)
         guard let target = destination.content.paneView.window, let content = target.contentView,
               let container = paneContainer(in: content) else { return check("destination has a pane area", false) }
+        let dock = paneButtons("popout", in: content).first
+        check("a single pane shows the dock icon at the top of the pop-out",
+              dock?.toolTip == "Dock in Main Window" && dock?.imagePosition == .imageOnly
+              && dock.map { target.frame.height - $0.convert($0.bounds, to: nil).midY <= PaneViewController.headerHeight } == true
+              && target.titlebarAccessoryViewControllers.isEmpty)
         target.setContentSize(NSSize(width: 840, height: 560))
 
         ws.newSession(.shell, cwd: folder)
@@ -1517,10 +1539,10 @@ final class SmokeTest {
         // Wait for the fresh shell's startup/prompt command to finish so ⌘W
         // does not pop up the "running a command" confirmation alert.
         _ = await wait(5) { terminal.pid != nil && !terminal.hasForegroundJob }
-        app.closeCurrent(nil)
-        check("Close Session removes only the selected pop-out pane", ws.sessionWindows.count == 1
-              && ws.activeLayout.keys == [destination.key, source.key] && !lower.isRunning)
         target.performClose(nil)
+        check("the red close button closes only the focused pop-out pane", ws.sessionWindows.count == 1
+              && ws.activeLayout.keys == [destination.key, source.key] && !lower.isRunning)
+        app.toggleSessionWindow(nil)
         check("docking a split window keeps both live panes", ws.sessionWindows.isEmpty
               && ws.panes.keys == [destination.key, source.key] && source.content.paneView.window === window.window)
         let extra = NSApp.windows.filter { $0.isVisible && $0 !== window.window }
@@ -1571,7 +1593,7 @@ final class SmokeTest {
             && git.store.selectedSection == .history && git.paneView.window !== window.window)
         ws.openGit(repo)
         check("opening the same worktree activates its window", ws.activeTab === tab && ws.current != key)
-        ws.dock(key)
+        paneButtons("popout", in: git.paneView.window?.contentView).first?.performClick(nil)
         check("docking preserves Git history selection", ws.currentTab === tab && git.paneView.window === window.window
             && git.store.selectedSection == .history)
         git.store.selectChanges()
@@ -1624,8 +1646,7 @@ final class SmokeTest {
         // The button in the bar opens the log, showing this repository. It
         // comes third from the right, before Zed, Finder and the name "tab",
         // and the window's buttons at the bar's end.
-        let windowButtonsWidth = window.windowButtons?.frame.width ?? 0
-        click(git.paneView, at: NSPoint(x: git.paneView.bounds.width - windowButtonsWidth - 102, y: 18))
+        click(git.paneView, at: NSPoint(x: git.paneView.bounds.width - git.barInsets.trailing - 102, y: 18))
         check("the bar's button opens the git command log", await wait(3) {
             NSApp.windows.contains { $0.title == "Git Command Log" && $0.isVisible }
         })
