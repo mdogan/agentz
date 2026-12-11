@@ -339,6 +339,7 @@ final class ModelSwitcher {
 struct ModelPicker: View {
     let workspace: Workspace
     let pane: Int
+    var windowID: UUID? = nil
     /// Called when its size changes, so the header lays out again.
     var onSize: (CGSize) -> Void = { _ in }
     @State private var shown = false
@@ -387,7 +388,8 @@ struct ModelPicker: View {
 
     /// The session the pane runs, and its terminal.
     private var target: ModelTarget? {
-        guard workspace.panes.keys.indices.contains(pane), let key = workspace.panes.keys[pane],
+        let layout = workspace.layout(in: windowID)
+        guard layout.keys.indices.contains(pane), let key = layout.keys[pane],
               let tab = workspace.tabs.first(where: { $0.key == key }),
               tab.isRunning, let terminal = tab.terminal,
               let agentKey = workspace.agentKey(key), agentKey.agent.isAgent

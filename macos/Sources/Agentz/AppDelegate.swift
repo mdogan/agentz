@@ -223,11 +223,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Starts a session in `dir`, and makes `repo`, the folder picked from
     /// the recent folders, the most recent one. With `inPlaceOfShell`, an
     /// agent takes the place of the shown shell if it is idle.
-    private func start(_ agent: Agent, in dir: String, repo: String, inPlaceOfShell: Bool = false) {
+    private func start(_ agent: Agent, in dir: String, repo: String, inPlaceOfShell: Bool = false, in windowID: UUID? = nil) {
         guard let workspace else { return }
         open(dir, recent: false)
         remember(repo)
-        workspace.newSession(agent, cwd: dir, inPlaceOfShell: inPlaceOfShell)
+        workspace.newSession(agent, cwd: dir, inPlaceOfShell: inPlaceOfShell, in: windowID)
     }
 
     private var recentFolders: [String] {
@@ -494,9 +494,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         guard let workspace, let windowController else { return }
         let root = projectsRootDir
         let (places, picked) = startPlaces(here: workspace.shownFolder, recents: recentFolders, projectsRoot: root)
-        let replaceShell = workspace.focusedDetachedTab == nil
-        if !replaceShell { windowController.showWindow(nil) }
-        windowController.showSheet { close in
+        let windowID = workspace.focusedSessionWindow
+        windowController.showSheet(in: activeSessionWindow) { close in
             StartPicker(
                 agent: agent, places: places, picked: picked, projectsRoot: root,
                 forget: { [weak self] repo in self?.forgetRecent(repo) },
@@ -504,24 +503,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             ) { [weak self] choice in
                 close()
                 // Once the sheet is gone: what comes next may ask more.
-                DispatchQueue.main.async { self?.start(agent, at: choice, inPlaceOfShell: replaceShell) }
+                DispatchQueue.main.async { self?.start(agent, at: choice, in: windowID) }
             }
         }
     }
 
-    private func start(_ agent: Agent, at choice: StartChoice, inPlaceOfShell: Bool) {
+    private func start(_ agent: Agent, at choice: StartChoice, in windowID: UUID?) {
         switch choice {
         case let .folder(dir, repo):
-            start(agent, in: dir, repo: repo, inPlaceOfShell: inPlaceOfShell)
+            start(agent, in: dir, repo: repo, inPlaceOfShell: true, in: windowID)
         case let .newWorktree(repo):
             newWorktree(agent, in: repo)
         case .openFolder:
             if let dir = chooseFolder("Start a new \(agent.displayName) session in this folder.", prompt: "Start") {
-                start(agent, in: dir, repo: dir, inPlaceOfShell: true)
+                start(agent, in: dir, repo: dir, inPlaceOfShell: true, in: windowID)
             }
         case .createFolder:
             if let dir = createFolder("Start a new \(agent.displayName) session in a new folder.") {
-                start(agent, in: dir, repo: dir, inPlaceOfShell: true)
+                start(agent, in: dir, repo: dir, inPlaceOfShell: true, in: windowID)
             }
         }
     }
@@ -674,13 +673,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     @objc func focusList(_: Any?) { windowController?.focusSidebar(.list) }
     @objc func focusFilter(_: Any?) { windowController?.focusSidebar(.filter) }
+    private var activeSessionWindow: NSWindow? {
+        if let workspace, workspace.focusedSessionWindow != nil {
+            return workspace.activeTab?.content.paneView.window
+        }
+        return windowController?.window
+    }
+
     @objc func focusTerminal(_: Any?) {
-        if let tab = workspace?.focusedDetachedTab { tab.content.focus() } else { windowController?.focusTerminal() }
+        if workspace?.focusedSessionWindow != nil {
+            workspace?.activeTab?.content.focus()
+        } else {
+            windowController?.focusTerminal()
+        }
     }
 
     @objc func toggleSessionWindow(_: Any?) {
         guard let workspace, let tab = workspace.activeTab else { return }
-        if workspace.isDetached(tab.key) { workspace.dock(tab.key) } else { workspace.popOut(tab.key) }
+        if let id = workspace.focusedSessionWindow {
+            workspace.dockWindow(id)
+        } else {
+            workspace.popOut(tab.key)
+        }
     }
     @objc func nextSession(_: Any?) { workspace?.cycle(1) }
     @objc func previousSession(_: Any?) { workspace?.cycle(-1) }
@@ -703,8 +717,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func find(_: Any?) {
         if let quick = quickTerminal, quick.isKey {
             quick.terminal?.showFind()
-        } else if let tab = workspace?.focusedDetachedTab {
-            tab.terminal?.showFind()
+        } else if workspace?.focusedSessionWindow != nil {
+            workspace?.activeTab?.terminal?.showFind()
         } else {
             windowController?.showFind()
         }
@@ -717,17 +731,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func findNext(_: Any?) { activeTerminal?.findNext() }
     @objc func findPrevious(_: Any?) { activeTerminal?.findPrevious() }
 
-    @objc func splitRight(_: Any?) { workspace?.split(.right) }
-    @objc func splitDown(_: Any?) { workspace?.split(.down) }
-    @objc func unsplit(_: Any?) { workspace?.unsplit() }
-    @objc func evenPanes(_: Any?) { workspace?.evenPanes() }
+    @objc func splitRight(_: Any?) { workspace?.split(.right, in: workspace?.focusedSessionWindow) }
+    @objc func splitDown(_: Any?) { workspace?.split(.down, in: workspace?.focusedSessionWindow) }
+    @objc func unsplit(_: Any?) { workspace?.unsplit(in: workspace?.focusedSessionWindow) }
+    @objc func evenPanes(_: Any?) { workspace?.evenPanes(in: workspace?.focusedSessionWindow) }
     /// Go to Next Pane. Its old name keeps a shortcut the user set for it.
-    @objc func focusOtherPane(_: Any?) { workspace?.focusNextPane() }
-    @objc func focusPreviousPane(_: Any?) { workspace?.focusNextPane(-1) }
+    @objc func focusOtherPane(_: Any?) { workspace?.focusNextPane(in: workspace?.focusedSessionWindow) }
+    @objc func focusPreviousPane(_: Any?) { workspace?.focusNextPane(-1, in: workspace?.focusedSessionWindow) }
     /// The tag is the side, in `PaneSide.allCases`.
     @objc func focusPaneSide(_ sender: NSMenuItem) {
         guard PaneSide.allCases.indices.contains(sender.tag) else { return }
-        workspace?.focusPane(PaneSide.allCases[sender.tag])
+        workspace?.focusPane(PaneSide.allCases[sender.tag], in: workspace?.focusedSessionWindow)
     }
     @objc func toggleQuickTerminal(_: Any?) { quickTerminal?.toggle() }
 
@@ -784,7 +798,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// Searches every session, also the ones the list's range and filters
     /// hide, and shows or resumes the picked one.
     @objc func showSessionSwitcher(_: Any?) {
-        guard let workspace, let parent = workspace.focusedDetachedTab?.content.paneView.window ?? windowController?.window else { return }
+        guard let workspace, let parent = activeSessionWindow else { return }
         parent.makeKeyAndOrderFront(nil)
         palette.showSessions(in: parent, workspace: workspace)
     }
@@ -962,7 +976,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let inNotes = inNotesWindow
         let editingNote = inNotes || NSApp.keyWindow?.firstResponder is NoteSourceTextView
         if inQuickTerminal || inNotes, let action = item.action, Self.sessionActions.contains(action) { return false }
-        let detached = workspace.focusedDetachedTab != nil
+        let detached = workspace.focusedSessionWindow != nil
         switch item.action {
         case #selector(toggleSessionWindow(_:)):
             item.title = detached ? "Dock in Main Window" : "Pop Out Session"
@@ -972,10 +986,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 && (NSApp.keyWindow ?? windowController?.window)?.attachedSheet == nil
         case #selector(showSessionSwitcher(_:)):
             return !palette.isShown && NSApp.keyWindow?.sheetParent == nil
-                && (workspace.focusedDetachedTab?.content.paneView.window ?? windowController?.window)?.attachedSheet == nil
+                && activeSessionWindow?.attachedSheet == nil
         case #selector(newClaude(_:)), #selector(newCodex(_:)), #selector(newAntigravity(_:)), #selector(newShell(_:)):
             // One asks already, or something else does.
-            return windowController?.window?.attachedSheet == nil
+            return NSApp.keyWindow?.sheetParent == nil && activeSessionWindow?.attachedSheet == nil
         case #selector(toggleAllSessions(_:)):
             item.state = workspace.range == .all ? .on : .off
         case #selector(selectRange(_:)):
@@ -1008,14 +1022,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         case #selector(findNext(_:)), #selector(findPrevious(_:)):
             return !editingNote && activeTerminal?.isFinding == true
         case #selector(splitRight(_:)):
-            return !detached && workspace.canSplit(.right)
+            return workspace.canSplit(.right, in: workspace.focusedSessionWindow)
         case #selector(splitDown(_:)):
-            return !detached && workspace.canSplit(.down)
+            return workspace.canSplit(.down, in: workspace.focusedSessionWindow)
         case #selector(unsplit(_:)), #selector(evenPanes(_:)), #selector(focusOtherPane(_:)), #selector(focusPreviousPane(_:)):
-            return !detached && workspace.panes.isSplit
+            return workspace.activeLayout.isSplit
         case #selector(focusPaneSide(_:)):
             guard PaneSide.allCases.indices.contains(item.tag) else { return false }
-            return !detached && workspace.panes.neighbor(of: workspace.panes.focused, PaneSide.allCases[item.tag]) != nil
+            return workspace.activeLayout.neighbor(of: workspace.activeLayout.focused, PaneSide.allCases[item.tag]) != nil
         case #selector(nextAttention(_:)):
             return !workspace.attentionKeys.isEmpty
         case #selector(toggleAutoHide(_:)):

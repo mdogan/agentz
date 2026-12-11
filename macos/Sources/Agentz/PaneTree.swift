@@ -46,14 +46,17 @@ indirect enum PaneNode: Equatable {
     /// Pane `i` split in two, evenly: the pane as it was, and a new one
     /// with `key`, after it or `before` it.
     func splitting(_ i: Int, _ direction: SplitDirection, before: Bool, key: SessionKey?) -> PaneNode {
+        inserting(.pane(key), beside: i, direction: direction, before: before)
+    }
+
+    func inserting(_ new: PaneNode, beside i: Int, direction: SplitDirection, before: Bool) -> PaneNode {
         switch self {
         case .pane:
-            let new = PaneNode.pane(key)
             return before ? .split(direction, ratio: 0.5, new, self) : .split(direction, ratio: 0.5, self, new)
         case let .split(d, r, a, b):
             return i < a.count
-                ? .split(d, ratio: r, a.splitting(i, direction, before: before, key: key), b)
-                : .split(d, ratio: r, a, b.splitting(i - a.count, direction, before: before, key: key))
+                ? .split(d, ratio: r, a.inserting(new, beside: i, direction: direction, before: before), b)
+                : .split(d, ratio: r, a, b.inserting(new, beside: i - a.count, direction: direction, before: before))
         }
     }
 

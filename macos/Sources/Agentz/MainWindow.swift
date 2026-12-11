@@ -10,7 +10,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     let workspace: Workspace
     let look: Look
     let sidebarFocus: SidebarFocus
-    private var sessionWindows: [String: SessionWindowController] = [:]
+    private var sessionWindows: [UUID: SessionWindowController] = [:]
     private let pane: PaneViewController
     private let split = NSSplitViewController()
     private let sidebar: NSHostingController<SidebarView>
@@ -110,17 +110,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
     @available(*, unavailable)
     required init?(coder _: NSCoder) { fatalError() }
 
-    private func activateWindow(for tab: Tab) {
-        let controller: SessionWindowController
-        if let existing = sessionWindows[tab.tabId] {
-            controller = existing
-        } else {
-            controller = SessionWindowController(tab: tab, workspace: workspace)
-            sessionWindows[tab.tabId] = controller
-            updateTitle(controller.window, for: tab)
-        }
+    private func activateWindow(for id: UUID) {
         overlay.hide()
-        controller.activate()
+        sessionWindows[id]?.activate()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -131,18 +123,25 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
         let visible = window?.occlusionState.contains(.visible) == true
-        for tab in workspace.tabs where !workspace.detachedTabIDs.contains(tab.tabId) {
+        for tab in workspace.tabs where workspace.sessionWindow(for: tab.key) == nil {
             tab.git?.setWindowVisible(visible)
         }
     }
 
     private func layout() {
-        for (id, controller) in sessionWindows where !workspace.detachedTabIDs.contains(id) {
+        for (id, controller) in sessionWindows where workspace.sessionWindows[id] == nil {
             sessionWindows.removeValue(forKey: id)
             controller.dismiss()
-            controller.tab.git?.setWindowVisible(window?.occlusionState.contains(.visible) == true)
         }
         pane.sync()
+        for id in workspace.sessionWindows.keys {
+            if sessionWindows[id] == nil, let tab = workspace.tab(in: id) {
+                sessionWindows[id] = SessionWindowController(
+                    id: id, workspace: workspace, look: look, size: tab.content.paneView.frame.size, editNote: pane.editNote
+                )
+            }
+            sessionWindows[id]?.sync()
+        }
         updateTitle()
     }
 
@@ -164,7 +163,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     private func updateTitle() {
         updateTitle(window, for: workspace.currentTab)
-        for controller in sessionWindows.values { updateTitle(controller.window, for: controller.tab) }
+        for (id, controller) in sessionWindows { updateTitle(controller.window, for: workspace.tab(in: id)) }
         // Sessions that finished, ask something or quit while the user was
         // away, also those the list's filters hide.
         let waiting = workspace.attentionKeys.count
@@ -200,8 +199,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate {
 
     /// Shows `content` in a sheet over the window, in the theme's colors. It
     /// gets a function that closes the sheet.
-    func showSheet<Content: View>(_ content: (_ close: @escaping () -> Void) -> Content) {
-        guard let parent = window?.contentViewController else { return }
+    func showSheet<Content: View>(in parentWindow: NSWindow? = nil, _ content: (_ close: @escaping () -> Void) -> Content) {
+        guard let parent = (parentWindow ?? window)?.contentViewController else { return }
         weak var sheet: NSViewController?
         let host = NSHostingController(rootView: content { sheet?.dismiss(nil) }.lookWindowStyle())
         host.sizingOptions = .preferredContentSize
@@ -304,18 +303,19 @@ private func userIdleTime() -> TimeInterval {
 /// The window's buttons, in the top right pane's header. The split buttons
 /// each do what their View menu item does: split the focused pane that
 /// way.
-private struct SplitButtons: View {
+struct SplitButtons: View {
     let workspace: Workspace
     let look: Look
+    var windowID: UUID? = nil
 
     var body: some View {
         HStack(spacing: PaneViewController.buttonGap) {
-            if !workspace.attentionKeys.isEmpty {
+            if windowID == nil, !workspace.attentionKeys.isEmpty {
                 AttentionButton(workspace: workspace, look: look)
                     .padding(.trailing, 6)
             }
-            SplitButton(workspace: workspace, look: look, direction: .right)
-            SplitButton(workspace: workspace, look: look, direction: .down)
+            SplitButton(workspace: workspace, look: look, windowID: windowID, direction: .right)
+            SplitButton(workspace: workspace, look: look, windowID: windowID, direction: .down)
         }
         .padding(.trailing, PaneViewController.buttonsInset)
         .frame(maxHeight: .infinity)
@@ -353,6 +353,7 @@ private struct AttentionButton: View {
 private struct SplitButton: View {
     let workspace: Workspace
     let look: Look
+    let windowID: UUID?
     let direction: SplitDirection
     @State private var hovered = false
 
@@ -362,8 +363,8 @@ private struct SplitButton: View {
 
     var body: some View {
         // The pane's size is not watched; one too small for two says so.
-        let enabled = !workspace.showsGitTab
-        Button { workspace.split(direction) } label: {
+        let enabled = !workspace.showsGit(in: windowID)
+        Button { workspace.split(direction, in: windowID) } label: {
             Image(systemName: icon)
                 .font(.system(size: 15))
                 .foregroundStyle(look.secondary)
@@ -382,6 +383,8 @@ private struct SplitButton: View {
 
 struct PaneHeader: View {
     let workspace: Workspace
+    let windowID: UUID?
+    let chrome: PaneChrome
     let pane: Int
     @State private var otherTree: Worktree?
     @State private var watcher: FolderWatcher?
@@ -393,7 +396,8 @@ struct PaneHeader: View {
     }
 
     var body: some View {
-        let key = workspace.panes.keys.indices.contains(pane) ? workspace.panes.keys[pane] : nil
+        let layout = workspace.layout(in: windowID)
+        let key = layout.keys.indices.contains(pane) ? layout.keys[pane] : nil
         let tab = key.flatMap { key in workspace.tabs.first { $0.key == key } }
         let row = tab.flatMap { workspace.row(for: $0.linked ?? $0.key) }
         let folder = row?.cwd ?? tab?.cwd
@@ -401,8 +405,7 @@ struct PaneHeader: View {
         let tree = known ?? otherTree
         let branch = tree.map { $0.branch ?? "Detached at " + $0.head.prefix(8) } ?? row?.branch
         // Only a split has a pane to pick, so only then is one marked.
-        let focused = workspace.panes.isSplit && pane == workspace.panes.focused
-        let chrome = PaneChrome.shared
+        let focused = layout.isSplit && pane == layout.focused
         // Not a button: the header is where the window is dragged from, as
         // a title bar is. `PaneHeaderView` takes its clicks.
         HStack(spacing: 6) {
@@ -424,7 +427,7 @@ struct PaneHeader: View {
         .foregroundStyle(Look.shared.text)
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(focused ? [.isButton, .isSelected] : .isButton)
-        .accessibilityAction { workspace.focusPane(pane) }
+        .accessibilityAction { workspace.focusPane(pane, in: windowID) }
         .task(id: BranchRequest(folder: known == nil ? folder : nil, change: headChanged)) {
             watcher = nil
             guard known == nil, let folder else { otherTree = nil; return }
@@ -497,7 +500,10 @@ final class PaneViewController: NSViewController {
     private let container = PaneContainer()
     /// The terminal views, under everything else.
     private let terminals = NSView()
-    private let editNote: (SessionKey) -> Void
+    let editNote: (SessionKey) -> Void
+    private let windowID: UUID?
+    private let chrome: PaneChrome
+    private var layout: PaneLayout { workspace.layout(in: windowID) }
     private var noteButtons: [NSButton] = []
     private var editorButtons: [NSButton] = []
     private var gitButtons: [NSButton] = []
@@ -534,10 +540,12 @@ final class PaneViewController: NSViewController {
     private var dividerColor = NSColor.separatorColor
     private var dividerThickColor = NSColor.separatorColor
 
-    init(workspace: Workspace, look: Look, editNote: @escaping (SessionKey) -> Void) {
+    init(workspace: Workspace, look: Look, windowID: UUID? = nil, editNote: @escaping (SessionKey) -> Void) {
         self.workspace = workspace
         self.look = look
         self.editNote = editNote
+        self.windowID = windowID
+        chrome = windowID == nil ? .shared : PaneChrome()
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -563,8 +571,8 @@ final class PaneViewController: NSViewController {
         buttonsLine.isHidden = true
         container.addSubview(buttonsLine)
         container.addSubview(container.highlight)
-        container.target = { [weak self] key, point in self?.dropTarget(key, at: point)?.frame }
-        container.drop = { [weak self] key, point in self?.drop(key, at: point) }
+        container.target = { [weak self] drag, point in self?.dropTarget(drag, at: point)?.frame }
+        container.drop = { [weak self] drag, point in self?.drop(drag, at: point) }
         container.entered = { [weak self] in self?.onSessionDrag?() }
         view = root
         makePaneViews(1)
@@ -577,19 +585,19 @@ final class PaneViewController: NSViewController {
     private func makePaneViews(_ count: Int) {
         while headers.count < count {
             let i = headers.count
-            let placeholder = PaneHostingView(rootView: EmptyPaneView(workspace: workspace, look: look, pane: i))
+            let placeholder = PaneHostingView(rootView: EmptyPaneView(workspace: workspace, look: look, pane: i, windowID: windowID))
             container.addSubview(placeholder, positioned: .above, relativeTo: terminals)
             placeholders.append(placeholder)
             let fade = FadeView()
             fade.color = fadeColor
             container.addSubview(fade, positioned: .below, relativeTo: headers.first ?? buttonsLine)
             fades.append(fade)
-            let header = PaneHeaderView(rootView: PaneHeader(workspace: workspace, pane: i))
-            header.onClick = { [weak workspace] in workspace?.focusPane(i) }
+            let header = PaneHeaderView(rootView: PaneHeader(workspace: workspace, windowID: windowID, chrome: chrome, pane: i))
+            header.onClick = { [weak workspace, windowID] in workspace?.focusPane(i, in: windowID) }
             container.addSubview(header, positioned: .below, relativeTo: pickers.first ?? buttonsLine)
             headers.append(header)
             // Not during a layout pass, which may have asked for the size.
-            let picker = ModelPickerView(rootView: ModelPicker(workspace: workspace, pane: i) { [weak self] _ in
+            let picker = ModelPickerView(rootView: ModelPicker(workspace: workspace, pane: i, windowID: windowID) { [weak self] _ in
                 DispatchQueue.main.async { self?.layoutPanes() }
             })
             container.addSubview(picker, positioned: .below, relativeTo: buttonsLine)
@@ -639,11 +647,11 @@ final class PaneViewController: NSViewController {
             divider.onDragEnd = { [weak self] in
                 guard let self, let dragged else { return }
                 self.dragged = nil
-                workspace.setRatio(dragged.ratio, at: dragged.path)
+                workspace.setRatio(dragged.ratio, at: dragged.path, in: windowID)
             }
             divider.onReset = { [weak self, weak divider] in
                 guard let self, let divider else { return }
-                workspace.setRatio(0.5, at: divider.path)
+                workspace.setRatio(0.5, at: divider.path, in: windowID)
             }
             container.addSubview(divider, positioned: .below, relativeTo: container.highlight)
             dividers.append(divider)
@@ -667,11 +675,15 @@ final class PaneViewController: NSViewController {
     /// pane's edge, into a new pane on that side of it; in its middle, into
     /// the pane. On an empty single pane, there. Nil where it would not
     /// change anything.
-    private func dropTarget(_ key: SessionKey, at point: NSPoint) -> (frame: NSRect, place: DropPlace)? {
-        let layout = workspace.panes
+    private func dropTarget(_ drag: SessionDrag, at point: NSPoint) -> (frame: NSRect, place: DropPlace)? {
+        let key = drag.key
+        if let source = drag.windowID {
+            guard let windowID, source != windowID, workspace.sessionWindow(for: key) == source else { return nil }
+        }
+        let layout = self.layout
         let b = container.bounds
         guard b.width > 0, b.height > 0 else { return nil }
-        if !layout.isSplit, workspace.current == nil { return (b, .open) }
+        if windowID == nil, !layout.isSplit, layout.current == nil { return (b, .open) }
         let rects = paneRects(layout)
         guard let i = rects.firstIndex(where: { $0.contains(point) }) else { return nil }
         let r = rects[i]
@@ -681,31 +693,39 @@ final class PaneViewController: NSViewController {
             (fromLeft, .right, true), (1 - fromLeft, .right, false), (fromTop, .down, true), (1 - fromTop, .down, false),
         ]
         let edge = edges.min { $0.distance < $1.distance }!
-        if edge.distance < Self.dropEdge, workspace.hasRoom(toSplit: i, edge.direction) {
-            // Not the pane's own session, a git tab, or any next to one.
-            guard workspace.canOpenInSplit(key, beside: i) else { return nil }
-            // A new split starts even.
-            let halves = PaneNode.pane(nil).splitting(0, edge.direction, before: edge.before, key: nil)
-                .frames(in: r, line: PaneDivider.thickness)
-            return (halves[edge.before ? 0 : 1], .edge(i, edge.direction, before: edge.before))
+        if edge.distance < Self.dropEdge {
+            let incoming = workspace.splitInsertion(for: key, merging: drag.windowID)
+            if workspace.hasRoom(toSplit: i, edge.direction, in: windowID, inserting: incoming.node) {
+                guard workspace.canOpenInSplit(key, beside: i, in: windowID) else { return nil }
+                let halves = PaneNode.pane(nil).splitting(0, edge.direction, before: edge.before, key: nil)
+                    .frames(in: r, line: PaneDivider.thickness)
+                return (halves[edge.before ? 0 : 1], .edge(i, edge.direction, before: edge.before))
+            }
+        }
+        if drag.windowID != nil { return nil }
+        if windowID != nil {
+            guard layout.isSplit, let tab = workspace.tabs.first(where: { $0.shows(key) && $0.isRunning }),
+                  layout.keys.contains(tab.key) else { return nil }
         }
         if !layout.isSplit {
-            return workspace.isCurrent(key) ? nil : (r, .open)
+            let same = workspace.tab(in: windowID)?.shows(key) == true
+            return same || workspace.isDetached(key) ? nil : (r, .open)
         }
-        guard workspace.canOpenInSplit(key, beside: i) else { return nil }
+        guard workspace.canOpenInSplit(key, beside: i, in: windowID) else { return nil }
         return (r, .pane(i))
     }
 
-    private func drop(_ key: SessionKey, at point: NSPoint) {
-        guard let target = dropTarget(key, at: point) else { return }
+    private func drop(_ drag: SessionDrag, at point: NSPoint) {
+        guard let target = dropTarget(drag, at: point) else { return }
+        let key = drag.key
         switch target.place {
         case .open:
             workspace.selection = key
             workspace.open(key)
         case let .pane(i):
-            workspace.openInPane(key, i)
+            workspace.openInPane(key, i, in: windowID)
         case let .edge(i, direction, before):
-            workspace.openInSplit(key, direction, before: before, beside: i)
+            workspace.openInSplit(key, direction, before: before, beside: i, in: windowID, merging: drag.windowID)
         }
     }
 
@@ -718,8 +738,8 @@ final class PaneViewController: NSViewController {
     /// panes.
     func sync() {
         _ = view
-        let tabs = workspace.tabs.filter { !workspace.detachedTabIDs.contains($0.tabId) }
-        let layout = workspace.panes
+        let tabs = workspace.tabs.filter { workspace.sessionWindow(for: $0.key) == windowID }
+        let layout = self.layout
         let live = Set(tabs.map { ObjectIdentifier($0.content.paneView) })
         for sub in terminals.subviews where !live.contains(ObjectIdentifier(sub)) {
             if (view.window?.firstResponder as? NSView)?.isDescendant(of: sub) == true { view.window?.makeFirstResponder(nil) }
@@ -733,6 +753,7 @@ final class PaneViewController: NSViewController {
                 // At its pane's size from the start, so the program does
                 // not start at one size and get resized right away.
                 let header = tab.key.agent != .git
+                v.removeFromSuperview()
                 v.frame = contentRect(pane.map { rects[$0] } ?? terminals.bounds, header: header)
                 terminals.addSubview(v)
             }
@@ -740,6 +761,7 @@ final class PaneViewController: NSViewController {
             // on screen, which may be another pane's terminal. Its find
             // bar's field too.
             if pane == nil, tab.content.isFocused { view.window?.makeFirstResponder(nil) }
+            tab.git?.setWindowVisible(view.window?.occlusionState.contains(.visible) == true)
             tab.content.setVisible(pane != nil)
         }
         layoutPanes()
@@ -770,10 +792,10 @@ final class PaneViewController: NSViewController {
     /// fades where the panes are.
     func layoutPanes() {
         guard isViewLoaded else { return }
-        var layout = workspace.panes
+        var layout = self.layout
         if let dragged { layout.root = layout.root.setting(ratio: dragged.ratio, at: dragged.path) }
         let b = container.bounds
-        if b.width > 0, b.height > 0 { workspace.paneAreaSize = b.size }
+        if b.width > 0, b.height > 0 { workspace.recordPaneSize(b.size, in: windowID) }
         let rects = paneRects(layout)
         makePaneViews(rects.count)
         let hasHeader = rects.indices.map { i in layout.keys[i]?.agent != .git }
@@ -784,7 +806,6 @@ final class PaneViewController: NSViewController {
                 header.frame = NSRect(x: rects[i].minX, y: contentRects[i].maxY, width: rects[i].width, height: Self.headerHeight)
             }
         }
-        let chrome = PaneChrome.shared
         // The pane at the window's top right has the window's buttons.
         let corner = rects.indices.first { abs(rects[$0].maxX - b.maxX) < 0.5 && abs(rects[$0].maxY - b.maxY) < 0.5 } ?? 0
         var windowButtonsMinX: CGFloat?
@@ -798,7 +819,7 @@ final class PaneViewController: NSViewController {
             }
         }
         // A git tab has the window's buttons in its bar.
-        if let insets = workspace.currentTab?.git?.barInsets {
+        if let insets = workspace.tab(in: windowID)?.git?.barInsets {
             let leading = max(windowControlsRoom(rects[0]) - 6, 0)
             let trailing = windowButtons?.frame.width ?? 0
             if insets.leading != leading { insets.leading = leading }
@@ -906,14 +927,14 @@ final class PaneViewController: NSViewController {
     }
 
     @objc private func openNote(_ sender: NSButton) {
-        guard workspace.panes.keys.indices.contains(sender.tag),
-              let key = workspace.panes.keys[sender.tag] else { return }
-        workspace.focusPane(sender.tag)
+        guard layout.keys.indices.contains(sender.tag),
+              let key = layout.keys[sender.tag] else { return }
+        workspace.focusPane(sender.tag, in: windowID)
         editNote(key)
     }
 
     @objc private func openEditor(_ sender: NSButton) {
-        workspace.focusPane(sender.tag)
+        workspace.focusPane(sender.tag, in: windowID)
         let folder = URL(fileURLWithPath: workspace.shownFolder)
         Task { [weak workspace] in
             do { try await EditorLauncher().openRepository(at: folder) }
@@ -922,7 +943,7 @@ final class PaneViewController: NSViewController {
     }
 
     @objc private func openGit(_ sender: NSButton) {
-        workspace.focusPane(sender.tag)
+        workspace.focusPane(sender.tag, in: windowID)
         workspace.openGit(workspace.shownFolder)
     }
 
@@ -974,17 +995,19 @@ final class PaneViewController: NSViewController {
     }
 }
 
-/// A session dragged from the list to the pane area. Its own type, so a
-/// terminal does not take it as text to type.
-enum SessionDrag {
+/// A session row or a pop-out window dragged to the pane area.
+struct SessionDrag {
+    let key: SessionKey
+    let windowID: UUID?
+
     static let type = NSPasteboard.PasteboardType("io.dogan.agentz.session")
     /// The same, for SwiftUI drops. Info.plist declares it.
     static let utType = UTType(exportedAs: type.rawValue)
 
     /// What a row of the list hands to the drag.
-    static func provider(_ key: SessionKey) -> NSItemProvider {
+    static func provider(_ key: SessionKey, windowID: UUID? = nil) -> NSItemProvider {
         let provider = NSItemProvider()
-        let data = Data(key.description.utf8)
+        let data = Data(encoded(key, windowID: windowID).utf8)
         provider.registerDataRepresentation(forTypeIdentifier: type.rawValue, visibility: .all) { done in
             done(data, nil)
             return nil
@@ -992,11 +1015,22 @@ enum SessionDrag {
         return provider
     }
 
-    /// The session a drag carries, if it comes from this app's list.
-    static func key(of drag: NSDraggingInfo) -> SessionKey? {
-        // Another app, or another agentz window, has its own sessions.
-        guard drag.draggingSource != nil, let data = drag.draggingPasteboard.data(forType: type) else { return nil }
-        return String(data: data, encoding: .utf8).flatMap { SessionKey(parsing: $0) }
+    static func encoded(_ key: SessionKey, windowID: UUID?) -> String {
+        if let windowID { return "window:" + windowID.uuidString + "\n" + key.description }
+        return key.description
+    }
+
+    static func read(_ drag: NSDraggingInfo) -> SessionDrag? {
+        guard drag.draggingSource != nil, let data = drag.draggingPasteboard.data(forType: type),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        let prefix = "window:"
+        if text.hasPrefix(prefix) {
+            let parts = text.dropFirst(prefix.count).split(separator: "\n", maxSplits: 1)
+            guard parts.count == 2, let id = UUID(uuidString: String(parts[0])),
+                  let key = SessionKey(parsing: String(parts[1])) else { return nil }
+            return SessionDrag(key: key, windowID: id)
+        }
+        return SessionKey(parsing: text).map { SessionDrag(key: $0, windowID: nil) }
     }
 }
 
@@ -1005,13 +1039,13 @@ enum SessionDrag {
 final class PaneContainer: NSView {
     /// The frame to highlight for a session dragged to a point, or nil if it
     /// can't be dropped there.
-    var target: ((SessionKey, NSPoint) -> NSRect?)?
-    var drop: ((SessionKey, NSPoint) -> Void)?
+    var target: ((SessionDrag, NSPoint) -> NSRect?)?
+    var drop: ((SessionDrag, NSPoint) -> Void)?
     /// A session came over the pane area.
     var entered: (() -> Void)?
     let highlight = DropHighlight()
     /// The session being dragged over the pane area.
-    private var dragged: SessionKey?
+    private var dragged: SessionDrag?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -1022,14 +1056,14 @@ final class PaneContainer: NSView {
     required init?(coder _: NSCoder) { fatalError() }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        dragged = SessionDrag.key(of: sender)
+        dragged = SessionDrag.read(sender)
         if dragged != nil { entered?() }
         return draggingUpdated(sender)
     }
 
     override func draggingUpdated(_ sender: NSDraggingInfo) -> NSDragOperation {
         let point = convert(sender.draggingLocation, from: nil)
-        guard let key = dragged, let frame = target?(key, point) else {
+        guard let drag = dragged, let frame = target?(drag, point) else {
             highlight.isHidden = true
             return []
         }
@@ -1045,8 +1079,8 @@ final class PaneContainer: NSView {
 
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         let point = convert(sender.draggingLocation, from: nil)
-        guard let key = dragged, target?(key, point) != nil else { return false }
-        drop?(key, point)
+        guard let drag = dragged, target?(drag, point) != nil else { return false }
+        drop?(drag, point)
         return true
     }
 
@@ -1139,7 +1173,7 @@ private final class FadeView: NSView {
 
 /// The line between the two parts of a split. Dragging it resizes them; a
 /// double-click makes them even.
-private final class PaneDivider: NSView {
+final class PaneDivider: NSView {
     /// Which split, as `PaneNode.setting(ratio:at:)` takes it.
     var path: [Int] = []
     /// The split's whole frame, in the divider's superview.

@@ -342,6 +342,7 @@ final class SmokeTest {
         }
 
         await sessionWindows(in: tmp)
+        await mergeSessionWindows(in: tmp)
 
         // A split shows two tabs. The new pane gets the focus and a shell in
         // the shown tab's folder.
@@ -1371,7 +1372,63 @@ final class SmokeTest {
         ws.open(agent.key)
         agentWindow?.performClose(nil)
         check("closing the detached window docks the live agent", ws.currentTab === agent
-            && agent.isRunning && agent.content.paneView.window === window.window && ws.detachedTabIDs.isEmpty)
+            && agent.isRunning && agent.content.paneView.window === window.window && ws.sessionWindows.isEmpty)
+    }
+
+    private func mergeSessionWindows(in folder: String) async {
+        let ws = workspace
+        let app = NSApp.delegate as! AppDelegate
+        ws.newSession(.shell, cwd: folder)
+        guard let destination = ws.currentTab else { return check("start destination shell", false) }
+        defer { ws.close(destination.key) }
+        ws.popOut(destination.key)
+        guard let target = destination.content.paneView.window, let content = target.contentView,
+              let container = paneContainer(in: content) else { return check("destination has a pane area", false) }
+        target.setContentSize(NSSize(width: 840, height: 560))
+
+        ws.newSession(.shell, cwd: folder)
+        guard let source = ws.currentTab else { return check("start source shell", false) }
+        defer { ws.close(source.key) }
+        ws.popOut(source.key)
+        guard let sourceID = ws.focusedSessionWindow, let sourceWindow = source.content.paneView.window else {
+            return check("activate source pop-out", false)
+        }
+        sourceWindow.setContentSize(NSSize(width: 720, height: 460))
+        app.splitDown(nil)
+        guard let lower = ws.activeTab, lower !== source, let terminal = lower.terminal else {
+            return check("Split Down opens a shell in the pop-out", false)
+        }
+        defer { ws.close(lower.key) }
+        check("the pop-out split has two panes while the main window stays empty",
+              ws.activeLayout.keys == [source.key, lower.key] && ws.currentTab == nil
+              && source.content.paneView.window === sourceWindow && terminal.view.window === sourceWindow)
+        check("the split shell starts in the source session's folder", realPath(lower.cwd) == realPath(folder))
+
+        let up = NSMenuItem(title: "", action: #selector(AppDelegate.focusPaneSide(_:)), keyEquivalent: "")
+        up.tag = PaneSide.allCases.firstIndex(of: .up)!
+        app.focusPaneSide(up)
+        check("pane navigation works in a pop-out", ws.activeTab === source)
+
+        let point = NSPoint(x: container.bounds.maxX - 10, y: container.bounds.midY)
+        let drag = FakeDrag(source.key, at: container.convert(point, to: nil), windowID: sourceID)
+        let highlight = container.draggingEntered(drag)
+        let dropped = container.performDragOperation(drag)
+        container.draggingEnded(drag)
+        check("dropping a pop-out on a pane edge merges both windows", highlight == .move && dropped
+              && !sourceWindow.isVisible && ws.sessionWindows.count == 1 && target.isKeyWindow)
+        let layout = ws.activeLayout
+        check("the merge keeps the source split and focuses its selected pane",
+              layout.split == .right && layout.keys == [destination.key, source.key, lower.key]
+              && layout.current == source.key && terminal.view.window === target
+              && source.content.paneView.window === target && ws.rows.contains { $0.key == lower.key && $0.pane?.count == 3 })
+        ws.select(lower.key)
+        check("selecting a merged row focuses its pane", ws.activeTab === lower)
+        app.closeCurrent(nil)
+        check("Close Session removes only the selected pop-out pane", ws.sessionWindows.count == 1
+              && ws.activeLayout.keys == [destination.key, source.key] && !lower.isRunning)
+        target.performClose(nil)
+        check("docking a split window keeps both live panes", ws.sessionWindows.isEmpty
+              && ws.panes.keys == [destination.key, source.key] && source.content.paneView.window === window.window)
     }
 
     /// A git tab: GitFork's whole client for a worktree, in a pane like a
@@ -2328,10 +2385,10 @@ private final class FakeDrag: NSObject, NSDraggingInfo {
     var numberOfValidItemsForDrop = 1
 
     /// `location` is in the window. A nil `source` is a drag from another app.
-    init(_ key: SessionKey, at location: NSPoint, source: Any? = "agentz") {
+    init(_ key: SessionKey, at location: NSPoint, source: Any? = "agentz", windowID: UUID? = nil) {
         draggingPasteboard = NSPasteboard(name: NSPasteboard.Name("agentz-smoke-drag-\(getpid())"))
         draggingPasteboard.clearContents()
-        draggingPasteboard.setData(Data(key.description.utf8), forType: SessionDrag.type)
+        draggingPasteboard.setData(Data(SessionDrag.encoded(key, windowID: windowID).utf8), forType: SessionDrag.type)
         draggingLocation = location
         draggingSource = source
     }

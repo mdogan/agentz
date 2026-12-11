@@ -1452,10 +1452,11 @@ struct EmptyPaneView: View {
     let look: Look
     /// Which pane it fills, in pane order.
     let pane: Int
+    var windowID: UUID? = nil
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if workspace.panes.focused == pane, let key = workspace.selection, !workspace.runningKeys.contains(key),
+            if windowID == nil, workspace.panes.focused == pane, let key = workspace.selection, !workspace.runningKeys.contains(key),
                let row = workspace.row(for: key)
             {
                 let elsewhere = workspace.elsewhere[key]
@@ -1507,7 +1508,7 @@ struct EmptyPaneView: View {
         .background(look.background)
         // A click in an empty pane of a split works in that pane.
         .contentShape(Rectangle())
-        .onTapGesture { workspace.focusPane(pane) }
+        .onTapGesture { workspace.focusPane(pane, in: windowID) }
     }
 
     private func hint(_ keys: String, _ text: String) -> some View {

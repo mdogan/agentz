@@ -1,19 +1,19 @@
+import AgentzCore
 import AppKit
+import SwiftUI
 
-/// Hosts the same terminal or Git view that the tab uses in the main window.
+/// A pop-out uses the same pane views and split controls as the main window.
 @MainActor
 final class SessionWindowController: NSWindowController, NSWindowDelegate {
-    let tab: Tab
+    private let id: UUID
     private let workspace: Workspace
-    private let dockButton = NSButton(title: "Dock in Main Window", target: nil, action: nil)
-    private let originalAutoresizing: NSView.AutoresizingMask
+    private let pane: PaneViewController
 
-    init(tab: Tab, workspace: Workspace) {
-        self.tab = tab
+    init(id: UUID, workspace: Workspace, look: Look, size: NSSize, editNote: @escaping (SessionKey) -> Void) {
+        self.id = id
         self.workspace = workspace
-        let view = tab.content.paneView
-        originalAutoresizing = view.autoresizingMask
-        let size = NSSize(width: max(560, view.frame.width), height: max(320, view.frame.height))
+        pane = PaneViewController(workspace: workspace, look: look, windowID: id, editNote: editNote)
+        let size = NSSize(width: max(560, size.width), height: max(320, size.height))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.titled, .closable, .resizable, .miniaturizable],
                               backing: .buffered, defer: false)
@@ -21,50 +21,52 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
         window.minSize = NSSize(width: 400, height: 240)
         super.init(window: window)
         window.delegate = self
-        let accessory = NSTitlebarAccessoryViewController()
+        window.contentViewController = pane
+        let buttons = NSHostingView(rootView: SplitButtons(workspace: workspace, look: look, windowID: id))
+        buttons.safeAreaRegions = []
+        pane.windowButtons = buttons
+
+        let dockButton = NSButton(title: "Dock in Main Window", target: self, action: #selector(dock))
         dockButton.bezelStyle = .accessoryBarAction
-        dockButton.target = self
-        dockButton.action = #selector(dock)
-        dockButton.sizeToFit()
-        accessory.view = dockButton
+        let controls = NSStackView(views: [dockButton])
+        if !workspace.showsGit(in: id) {
+            let grip = NSHostingView(rootView: WindowDragHandle(workspace: workspace, windowID: id))
+            controls.insertArrangedSubview(grip, at: 0)
+        }
+        controls.spacing = 8
+        controls.frame.size = controls.fittingSize
+        let accessory = NSTitlebarAccessoryViewController()
+        accessory.view = controls
         accessory.layoutAttribute = .right
         window.addTitlebarAccessoryViewController(accessory)
 
-        if let container = window.contentView {
-            view.removeFromSuperview()
-            view.frame = container.bounds
-            view.autoresizingMask = [.width, .height]
-            container.addSubview(view)
-        }
-        tab.git?.barInsets.leading = 0
-        tab.git?.barInsets.trailing = 0
-        tab.content.setVisible(true)
-        Look.shared.style(window)
+        look.style(window)
         window.center()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    func sync() { pane.sync() }
+
     func activate() {
         if window?.isMiniaturized == true { window?.deminiaturize(nil) }
         window?.makeKeyAndOrderFront(nil)
-        tab.content.focus()
+        focusCurrentPane()
     }
 
     func dismiss() {
         window?.delegate = nil
-        if workspace.focusedDetachedTab === tab {
-            workspace.focusedDetachedTab = nil
+        if workspace.focusedSessionWindow == id {
+            workspace.focusedSessionWindow = nil
             workspace.selection = workspace.currentTab.map { $0.linked ?? $0.key }
         }
-        tab.content.paneView.removeFromSuperview()
-        tab.content.paneView.autoresizingMask = originalAutoresizing
+        pane.sync()
         close()
     }
 
     @objc private func dock() {
-        workspace.dock(tab.key)
+        workspace.dockWindow(id)
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
@@ -73,16 +75,42 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
-        workspace.focusedDetachedTab = tab
-        tab.shownAt = Date()
-        workspace.selection = tab.linked ?? tab.key
+        workspace.focusedSessionWindow = id
+        if let tab = workspace.tab(in: id) {
+            tab.shownAt = Date()
+            workspace.selection = tab.linked ?? tab.key
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if workspace.focusedDetachedTab === tab { workspace.focusedDetachedTab = nil }
+        if workspace.focusedSessionWindow == id { workspace.focusedSessionWindow = nil }
     }
 
     func windowDidChangeOcclusionState(_ notification: Notification) {
-        tab.git?.setWindowVisible(window?.occlusionState.contains(.visible) == true)
+        workspace.tab(in: id)?.git?.setWindowVisible(window?.occlusionState.contains(.visible) == true)
+    }
+
+    private func focusCurrentPane() {
+        guard let tab = workspace.tab(in: id) else { return }
+        tab.shownAt = Date()
+        workspace.selection = tab.linked ?? tab.key
+        tab.content.focus()
+    }
+}
+
+private struct WindowDragHandle: View {
+    let workspace: Workspace
+    let windowID: UUID
+
+    var body: some View {
+        Image(systemName: "rectangle.on.rectangle")
+            .frame(width: 26, height: 22)
+            .contentShape(Rectangle())
+            .help("Drag to the edge of a pane in another pop-out window to merge")
+            .accessibilityLabel("Merge Pop-Out Window")
+            .onDrag {
+                guard let tab = workspace.tab(in: windowID) else { return NSItemProvider() }
+                return SessionDrag.provider(tab.key, windowID: windowID)
+            }
     }
 }
