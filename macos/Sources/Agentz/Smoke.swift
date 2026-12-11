@@ -1449,7 +1449,11 @@ final class SmokeTest {
         ws.newSession(.shell, cwd: folder)
         guard let destination = ws.currentTab else { return check("start destination shell", false) }
         defer { ws.close(destination.key) }
-        ws.popOut(destination.key)
+        _ = await wait(5) { destination.terminal?.pid != nil }
+        paneButtons("popout", in: window.window?.contentView).first { $0.tag == ws.panes.focused }?.performClick(nil)
+        check("a shell's Pop Out button pops it out", ws.isDetached(destination.key))
+        check("a pop-out of one pane has no Dock button in its header",
+              paneButtons("popout", in: destination.content.paneView.window?.contentView).isEmpty)
         guard let target = destination.content.paneView.window, let content = target.contentView,
               let container = paneContainer(in: content) else { return check("destination has a pane area", false) }
         target.setContentSize(NSSize(width: 840, height: 560))
@@ -1476,6 +1480,9 @@ final class SmokeTest {
         up.tag = PaneSide.allCases.firstIndex(of: .up)!
         app.focusPaneSide(up)
         check("pane navigation works in a pop-out", ws.activeTab === source)
+        let docks = paneButtons("popout", in: sourceWindow.contentView)
+        check("each pane of a split pop-out has a Dock button",
+              docks.count == 2 && docks.allSatisfy { $0.toolTip == "Dock in Main Window" })
 
         let point = NSPoint(x: container.bounds.maxX - 10, y: container.bounds.midY)
         let drag = FakeDrag(source.key, at: container.convert(point, to: nil), windowID: sourceID)
@@ -2037,11 +2044,6 @@ final class SmokeTest {
             guard let view, !view.isHidden else { return [] }
             return (view as? NoteSourceTextView).map { [$0] } ?? view.subviews.flatMap { editors(in: $0) }
         }
-        func paneButtons(_ kind: String, in view: NSView?) -> [NSButton] {
-            guard let view, !view.isHidden else { return [] }
-            if let button = view as? NSButton, button.identifier?.rawValue.hasPrefix("session-\(kind)-") == true { return [button] }
-            return view.subviews.flatMap { paneButtons(kind, in: $0) }
-        }
         func buttons(_ kind: String = "note") -> [NSButton] { paneButtons(kind, in: window.window?.contentView) }
         func popup() -> NSWindow? { NSApp.windows.first { $0.identifier?.rawValue == "session-note-window" } }
         func escape(_ target: NSWindow?) {
@@ -2074,6 +2076,8 @@ final class SmokeTest {
               && buttons("editor").first!.frame.maxX < buttons("git").first!.frame.minX)
         check("Remind Me sits left of Note", buttons("remind").count == 1 && buttons("remind").first?.toolTip == "Remind Me"
               && buttons("remind").first!.frame.maxX < buttons().first!.frame.minX)
+        check("Pop Out sits right of Git", buttons("popout").count == 1 && buttons("popout").first?.toolTip == "Pop Out Session"
+              && buttons("git").first!.frame.maxX < buttons("popout").first!.frame.minX)
         ws.remind(tab.key, at: Date().addingTimeInterval(3600))
         check("a set reminder shows on its button", await wait(2) {
             buttons("remind").first?.toolTip?.hasPrefix("Reminds you") == true
@@ -2083,10 +2087,10 @@ final class SmokeTest {
         let paneFrame = tab.content.paneView.frame
         // Then a line, and the window's buttons at the right end.
         let windowButtons = window.windowButtons?.frame ?? .zero
-        check("the buttons sit at the top right, above the terminal, before the window's", buttons("git").first.map {
+        check("the buttons sit at the top right, above the terminal, before the window's", buttons("popout").first.map {
             $0.frame.minY >= paneFrame.maxY && abs(windowButtons.minX - $0.frame.maxX - (2 * PaneViewController.buttonsLineGap + 1)) < 0.5
                 && abs(windowButtons.maxX - paneFrame.maxX) < 0.5
-        } ?? false, "\(buttons("git").first?.frame ?? .zero) \(windowButtons) \(paneFrame)")
+        } ?? false, "\(buttons("popout").first?.frame ?? .zero) \(windowButtons) \(paneFrame)")
         buttons().first?.performClick(nil)
         check("note opens in a separate popup", await wait(3) { popup()?.isKeyWindow == true && !editors(in: popup()?.contentView).isEmpty })
         check("opening a note preserves the terminal's size", editors(in: window.window?.contentView).isEmpty && tab.content.paneView.frame == terminalFrame)
@@ -2169,7 +2173,8 @@ final class SmokeTest {
         ws.newSession(.shell, cwd: folder)
         guard let shell = ws.currentTab else { check("shell for linked notes", false); return }
         check("shell for linked notes starts", await wait(5) { shell.terminal?.pid != nil })
-        check("bare shell has no agent action buttons", !buttons().contains { $0.tag == ws.panes.focused } && !buttons("editor").contains { $0.tag == ws.panes.focused })
+        check("bare shell has every pane button but Note", !buttons().contains { $0.tag == ws.panes.focused }
+              && ["popout", "git", "editor", "remind"].allSatisfy { kind in buttons(kind).contains { $0.tag == ws.panes.focused } })
         if let pid = shell.terminal?.pid {
             let linked = SessionKey(.claude, "missing-session")
             ws.apply(scan([session], shells: [ShellProcess(pid: pid, agent: linked, foreground: nil)]), dir: ws.projectDir)
@@ -2193,6 +2198,13 @@ final class SmokeTest {
             ws.currentTab?.key.agent == .git && ws.currentTab?.git?.store.repositoryURL?.standardizedFileURL.resolvingSymlinksInPath().path
                 == URL(fileURLWithPath: folder).standardizedFileURL.resolvingSymlinksInPath().path
         })
+    }
+
+    /// The shown buttons of one kind in the pane headers, e.g. "note".
+    private func paneButtons(_ kind: String, in view: NSView?) -> [NSButton] {
+        guard let view, !view.isHidden else { return [] }
+        if let button = view as? NSButton, button.identifier?.rawValue.hasPrefix("session-\(kind)-") == true { return [button] }
+        return view.subviews.flatMap { paneButtons(kind, in: $0) }
     }
 
     private func snapshot(_ name: String? = nil, of target: NSWindow? = nil) {

@@ -512,6 +512,8 @@ final class PaneViewController: NSViewController {
     private var remindButtons: [NSButton] = []
     private var editorButtons: [NSButton] = []
     private var gitButtons: [NSButton] = []
+    /// Pop Out Session in the main window, Dock in Main Window in a pop-out.
+    private var popOutButtons: [NSButton] = []
     /// One per pane, shown while the pane has no terminal.
     private var placeholders: [PaneHostingView<EmptyPaneView>] = []
     private var headers: [PaneHeaderView] = []
@@ -613,6 +615,7 @@ final class PaneViewController: NSViewController {
                 ("note", "square.and.pencil", "Add Note", #selector(openNote(_:))),
                 ("editor", "chevron.left.forwardslash.chevron.right", EditorSettings.shared.editor.openTitle, #selector(openEditor(_:))),
                 ("git", "arrow.triangle.branch", "Open Git", #selector(openGit(_:))),
+                ("popout", "arrow.up.right.square", "Pop Out Session", #selector(togglePopOut(_:))),
             ] {
                 let button = NSButton()
                 button.tag = i
@@ -636,6 +639,7 @@ final class PaneViewController: NSViewController {
                 case "remind": remindButtons.append(button)
                 case "note": noteButtons.append(button)
                 case "editor": editorButtons.append(button)
+                case "popout": popOutButtons.append(button)
                 default: gitButtons.append(button)
                 }
             }
@@ -850,24 +854,39 @@ final class PaneViewController: NSViewController {
             button.setAccessibilityLabel(label)
             button.contentTintColor = note == nil ? NSColor(look.secondary) : NSColor(look.accent)
             let remind = remindButtons[i]
-            let reminder = key.flatMap { workspace.reminders[$0] ?? workspace.snoozed[$0] }
+            // A shell has every button but Note, and its reminder is its own.
+            let remindKey = key ?? tab?.key
+            let reminder = remindKey.flatMap { workspace.reminders[$0] ?? workspace.snoozed[$0] }
             remind.image = NSImage(systemSymbolName: reminder == nil ? "alarm" : "alarm.fill", accessibilityDescription: nil)
             let remindLabel = reminder.map { "Reminds you \(atTime($0))" } ?? "Remind Me"
             remind.toolTip = remindLabel
             remind.setAccessibilityLabel(remindLabel)
             remind.contentTintColor = reminder == nil ? NSColor(look.secondary) : NSColor(look.accent)
-            // On the right of the pane's header, Git last, then a line and
-            // the window's buttons in the top right pane.
+            // Any running session pops out, a shell too. In a pop-out,
+            // each pane of a split docks on its own; the title bar's
+            // button docks the whole window.
+            let popOut = popOutButtons[i]
+            let docks = windowID != nil
+            popOut.image = NSImage(systemSymbolName: docks ? "arrow.down.left.square" : "arrow.up.right.square",
+                                   accessibilityDescription: nil)
+            let popOutLabel = docks ? "Dock in Main Window" : "Pop Out Session"
+            popOut.toolTip = popOutLabel
+            popOut.setAccessibilityLabel(popOutLabel)
+            let canPopOut = tab?.isRunning == true && (!docks || layout.isSplit)
+            // On the right of the pane's header, Pop Out last, then a line
+            // and the window's buttons in the top right pane.
             let width = Self.buttonWidth, height = Self.buttonHeight, step = width + Self.buttonGap
             guard i < rects.count else {
-                for control in [gitButtons[i], editorButtons[i], button, remind, pickers[i]] { control.isHidden = true }
+                for control in [popOut, gitButtons[i], editorButtons[i], button, remind, pickers[i]] { control.isHidden = true }
                 continue
             }
+            let controls = (canPopOut ? [popOut] : []) + (tab == nil ? [] : [gitButtons[i], editorButtons[i]])
+                + (key == nil ? [] : [button]) + (tab == nil ? [] : [remind])
             let y = contentRects[i].maxY + (Self.headerHeight - height) / 2
             var right = rects[i].maxX - Self.buttonsInset
             if i == corner, let minX = windowButtonsMinX {
                 right = minX
-                if key != nil {
+                if !controls.isEmpty {
                     let lineHeight: CGFloat = 16
                     buttonsLine.frame = NSRect(
                         x: right - Self.buttonsLineGap - 1, y: contentRects[i].maxY + (Self.headerHeight - lineHeight) / 2,
@@ -878,14 +897,15 @@ final class PaneViewController: NSViewController {
                 }
             }
             // A pane too narrow for its buttons shows none.
-            let controls = [gitButtons[i], editorButtons[i], button, remind]
             let count = CGFloat(controls.count)
             let fits = right - count * width - (count - 1) * Self.buttonGap >= rects[i].minX + 8
+            for control in [popOut, gitButtons[i], editorButtons[i], button, remind] {
+                control.isHidden = !fits || !controls.contains(control)
+            }
             for (offset, control) in controls.enumerated() {
-                control.isHidden = key == nil || !fits
                 control.frame = NSRect(x: right - width - CGFloat(offset) * step, y: y, width: width, height: height)
             }
-            let buttonsMinX = key == nil || !fits ? right : right - count * width - (count - 1) * Self.buttonGap
+            let buttonsMinX = controls.isEmpty || !fits ? right : right - count * width - (count - 1) * Self.buttonGap
             let leading = 8 + windowControlsRoom(rects[i])
             // In the middle of the header, if there is room for it and some
             // of the text on its left.
@@ -957,8 +977,8 @@ final class PaneViewController: NSViewController {
     /// The times to be reminded of the pane's session. One that wants the
     /// user now is put off instead, as from its row's menu.
     @objc private func openRemind(_ sender: NSButton) {
-        guard layout.keys.indices.contains(sender.tag), let paneKey = layout.keys[sender.tag],
-              let key = workspace.agentKey(paneKey) else { return }
+        guard layout.keys.indices.contains(sender.tag), let paneKey = layout.keys[sender.tag] else { return }
+        let key = workspace.agentKey(paneKey) ?? paneKey
         workspace.focusPane(sender.tag, in: windowID)
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -1004,6 +1024,11 @@ final class PaneViewController: NSViewController {
             do { try await EditorLauncher().openRepository(at: folder) }
             catch { workspace?.setStatus(error.localizedDescription) }
         }
+    }
+
+    @objc private func togglePopOut(_ sender: NSButton) {
+        guard layout.keys.indices.contains(sender.tag), let key = layout.keys[sender.tag] else { return }
+        if windowID == nil { workspace.popOut(key) } else { workspace.dock(key) }
     }
 
     @objc private func openGit(_ sender: NSButton) {
@@ -1053,7 +1078,7 @@ final class PaneViewController: NSViewController {
                 button.toolTip = editorTitle
                 button.setAccessibilityLabel(editorTitle)
             }
-            for button in remindButtons + noteButtons + editorButtons + gitButtons {
+            for button in remindButtons + noteButtons + editorButtons + gitButtons + popOutButtons {
                 button.layer?.backgroundColor = nil
                 button.contentTintColor = NSColor(look.secondary)
             }
