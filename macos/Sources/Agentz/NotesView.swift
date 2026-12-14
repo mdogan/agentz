@@ -17,16 +17,11 @@ struct NoteEditorView: View {
             VStack(spacing: 0) {
                 Rectangle().fill(look.divider).frame(height: 1)
                 HStack(spacing: 4) {
-                    Group {
-                        tool("Bold", symbol: "bold") { formatting.insert("**", "**") }
-                        tool("Italic", symbol: "italic") { formatting.insert("*", "*") }
-                        tool("Link", symbol: "link") { formatting.insert("[", "](https://)") }
-                        tool("Code", symbol: "chevron.left.forwardslash.chevron.right") { formatting.insert("`", "`") }
-                    }
-                    .disabled(notes.isReadOnly)
+                    MarkdownTools(formatting: formatting, look: look)
+                        .disabled(notes.isReadOnly)
                     Spacer(minLength: 8)
-                    tool("Export Markdown…", symbol: "square.and.arrow.up") { export(note) }
-                    tool("Delete Note…", symbol: "trash") { confirmDelete = true }
+                    markdownTool("Export Markdown…", look: look, symbol: "square.and.arrow.up") { export(note) }
+                    markdownTool("Delete Note…", look: look, symbol: "trash") { confirmDelete = true }
                         .disabled(notes.isReadOnly)
                 }
                 .frame(height: 26)
@@ -66,18 +61,6 @@ struct NoteEditorView: View {
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do { try note.text.write(to: url, atomically: true, encoding: .utf8) }
         catch { NSAlert(error: error).runModal() }
-    }
-
-    private func tool(_ title: String, symbol: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(look.secondary)
-                .frame(width: 22, height: 22)
-        }
-        .buttonStyle(GitForkHoverButtonStyle(.icon))
-        .instantHelp(title)
-        .accessibilityLabel(title)
     }
 }
 

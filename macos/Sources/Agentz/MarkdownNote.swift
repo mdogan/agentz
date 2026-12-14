@@ -5,6 +5,7 @@ extension NSAttributedString.Key {
     /// A web or mail link in a note. Kept apart from `.link`, which an
     /// editable text view would follow on a plain click.
     static let noteLink = NSAttributedString.Key("agentz.noteLink")
+    static let noteCodeBlock = NSAttributedString.Key("agentz.noteCodeBlock")
 }
 
 /// Live Markdown styling for a note, drawn over its plain source. Only
@@ -37,15 +38,43 @@ enum NoteLiveStyle {
         text.beginEditing()
         defer { text.endEditing() }
         text.setAttributes(baseAttributes(palette), range: all)
+        func styleLine(_ line: NSRange, content: String) {
+            let shown = isActive(line, active)
+            styleBlock(text, line: line, content: content, shown: shown, palette: palette)
+            styleInline(text, line: line, shown: shown, palette: palette)
+        }
+
+        var rows: [TableRow] = []
+        func flushRows() {
+            var index = 0
+            while index < rows.count {
+                let row = rows[index]
+                if index + 1 < rows.count, let alignment = rows[index + 1].alignment,
+                   alignment.count == row.cells.count {
+                    var end = index + 2
+                    while end < rows.count && rows[end].cells.count == alignment.count { end += 1 }
+                    styleTable(text, rows: rows[index..<end], alignment: alignment, active: active, palette: palette)
+                    index = end
+                } else {
+                    styleLine(row.line, content: source.substring(with: row.line))
+                    index += 1
+                }
+            }
+            rows.removeAll(keepingCapacity: true)
+        }
         var fence: String?
         source.enumerateSubstrings(in: all, options: [.byLines, .substringNotRequired]) { _, line, _, _ in
-            let shown = isActive(line, active)
             let content = source.substring(with: line)
             let trimmed = content.trimmingCharacters(in: .whitespaces)
             let opensFence = trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~")
+            if fence == nil, !opensFence, content.contains("|"), let row = TableRow(source, line: line) {
+                rows.append(row)
+                return
+            }
+            if !rows.isEmpty { flushRows() }
             if fence != nil || opensFence {
                 let mono = NSFont.monospacedSystemFont(ofSize: codeSize, weight: .regular)
-                text.addAttributes([.font: mono, .backgroundColor: palette.text.withAlphaComponent(0.06)], range: line)
+                text.addAttributes([.font: mono, .noteCodeBlock: true, .backgroundColor: palette.text.withAlphaComponent(0.06)], range: line)
                 if opensFence {
                     text.addAttribute(.foregroundColor, value: palette.faint, range: line)
                     let marker = String(trimmed.prefix(3))
@@ -53,9 +82,9 @@ enum NoteLiveStyle {
                 }
                 return
             }
-            styleBlock(text, line: line, content: content, shown: shown, palette: palette)
-            styleInline(text, line: line, shown: shown, palette: palette)
+            styleLine(line, content: content)
         }
+        flushRows()
     }
 
     private static func isActive(_ line: NSRange, _ active: NSRange?) -> Bool {
@@ -219,10 +248,38 @@ private extension NSRange {
 
 @MainActor
 final class NoteFormatting {
-    var apply: ((String, String) -> Void)?
-    func insert(_ prefix: String, _ suffix: String = "") {
-        apply?(prefix, suffix)
+    weak var editor: NoteSourceTextView?
+}
+
+struct MarkdownTools: View {
+    let formatting: NoteFormatting
+    let look: Look
+
+    var body: some View {
+        HStack(spacing: 4) {
+            markdownTool("Bold", look: look, symbol: "bold") { formatting.editor?.wrapSelection("**", "**") }
+            markdownTool("Italic", look: look, symbol: "italic") { formatting.editor?.wrapSelection("*", "*") }
+            markdownTool("Link", look: look, symbol: "link") { formatting.editor?.wrapSelection("[", "](https://)") }
+            markdownTool("Code", look: look, symbol: "chevron.left.forwardslash.chevron.right") { formatting.editor?.wrapSelection("`", "`") }
+            markdownTool("Bulleted List", look: look, symbol: "list.bullet") { formatting.editor?.toggleList(.bullet) }
+            markdownTool("Numbered List", look: look, symbol: "list.number") { formatting.editor?.toggleList(.number) }
+            markdownTool("Checklist", look: look, symbol: "checklist") { formatting.editor?.toggleList(.task) }
+            markdownTool("Insert Table", look: look, symbol: "tablecells") { formatting.editor?.insertTable() }
+        }
     }
+}
+
+@MainActor
+func markdownTool(_ title: String, look: Look, symbol: String, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Image(systemName: symbol)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(look.secondary)
+            .frame(width: 22, height: 22)
+    }
+    .buttonStyle(GitForkHoverButtonStyle(.icon))
+    .instantHelp(title)
+    .accessibilityLabel(title)
 }
 
 /// Edits the note's Markdown source while showing it styled, see `NoteLiveStyle`.
@@ -232,6 +289,8 @@ struct NoteTextEditor: NSViewRepresentable {
     let look: Look
     let readOnly: Bool
     var onFocus: () -> Void = {}
+    var focusOnOpen = false
+    var accessibilityLabel = "Markdown note"
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
@@ -247,7 +306,8 @@ struct NoteTextEditor: NSViewRepresentable {
         editor.isContinuousSpellCheckingEnabled = false
         editor.textContainerInset = NSSize(width: 14, height: 12)
         editor.delegate = context.coordinator
-        editor.setAccessibilityLabel("Markdown note")
+        editor.setAccessibilityLabel(accessibilityLabel)
+        editor.focusOnOpen = focusOnOpen
         scroll.drawsBackground = false
         return scroll
     }
@@ -259,7 +319,7 @@ struct NoteTextEditor: NSViewRepresentable {
         editor.onFocusChange = { [weak coordinator = context.coordinator, weak editor] in
             if let editor { coordinator?.restyle(editor, force: true) }
         }
-        formatting.apply = { [weak editor] prefix, suffix in editor?.wrapSelection(prefix, suffix) }
+        formatting.editor = editor
         editor.isEditable = !readOnly
         editor.drawsBackground = false
         editor.insertionPointColor = NSColor(look.text)
@@ -315,6 +375,18 @@ final class NoteSourceTextView: NSTextView {
     var onFocus: () -> Void = {}
     var onFocusChange: () -> Void = {}
 
+    var focusOnOpen = false
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard focusOnOpen, window != nil else { return }
+        focusOnOpen = false
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            window?.makeFirstResponder(self)
+        }
+    }
+
     override func becomeFirstResponder() -> Bool {
         let accepted = super.becomeFirstResponder()
         if accepted { onFocus(); DispatchQueue.main.async { [weak self] in self?.onFocusChange() } }
@@ -361,5 +433,203 @@ final class NoteSourceTextView: NSTextView {
         window?.makeFirstResponder(self)
         insertText(prefix + selected + suffix, replacementRange: selection)
         setSelectedRange(NSRange(location: selection.location + (prefix as NSString).length, length: selection.length))
+    }
+
+    enum ListKind {
+        case bullet, number, task
+
+        func prefix(_ number: Int) -> String {
+            switch self {
+            case .bullet: return "- "
+            case .number: return "\(number). "
+            case .task: return "- [ ] "
+            }
+        }
+    }
+
+    private static let listPrefix = try! NSRegularExpression(
+        pattern: #"^([ \t]*)(?:([-*+])[ \t]+(\[[ xX]\][ \t]+)?|(\d{1,9})([.)])[ \t]+)"#
+    )
+
+    func toggleList(_ kind: ListKind) {
+        guard isEditable else { return }
+        let source = string as NSString
+        let selection = selectedRange()
+        var range = source.lineRange(for: selection)
+        if range.length > 0, source.character(at: NSMaxRange(range) - 1) == 10 { range.length -= 1 }
+        let lines = source.substring(with: range).components(separatedBy: "\n")
+        let items = lines.map { line -> (indent: String, kind: ListKind?, body: String) in
+            let ns = line as NSString
+            if let match = Self.listPrefix.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+                let current: ListKind = match.range(at: 4).length > 0 ? .number : match.range(at: 3).length > 0 ? .task : .bullet
+                return (ns.substring(with: match.range(at: 1)), current, ns.substring(from: match.range.length))
+            }
+            let indent = line.prefix { $0 == " " || $0 == "\t" }
+            return (String(indent), nil, String(line.dropFirst(indent.count)))
+        }
+        let remove = items.allSatisfy { $0.kind == kind }
+        let replacement = items.enumerated().map { index, item in
+            item.indent + (remove ? "" : kind.prefix(index + 1)) + item.body
+        }.joined(separator: "\n")
+        window?.makeFirstResponder(self)
+        insertText(replacement, replacementRange: range)
+        if selection.length > 0 {
+            setSelectedRange(NSRange(location: range.location, length: (replacement as NSString).length))
+        }
+    }
+
+    override func insertNewline(_ sender: Any?) {
+        let selection = selectedRange()
+        let source = string as NSString
+        let line = source.lineRange(for: selection)
+        guard isEditable, selection.length == 0, !hasMarkedText(),
+              let match = Self.listPrefix.firstMatch(in: string, range: line),
+              selection.location >= NSMaxRange(match.range),
+              textStorage?.attribute(.noteCodeBlock, at: line.location, effectiveRange: nil) == nil else {
+            super.insertNewline(sender)
+            return
+        }
+        let rest = NSRange(location: NSMaxRange(match.range), length: NSMaxRange(line) - NSMaxRange(match.range))
+        if source.substring(with: rest).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            insertText("", replacementRange: match.range)
+            return
+        }
+        var prefix = source.substring(with: match.range(at: 1))
+        if match.range(at: 4).length > 0, let number = Int(source.substring(with: match.range(at: 4))) {
+            prefix += "\(number + 1)" + source.substring(with: match.range(at: 5)) + " "
+        } else {
+            prefix += source.substring(with: match.range(at: 2)) + " "
+            if match.range(at: 3).length > 0 { prefix += "[ ] " }
+        }
+        insertText("\n" + prefix, replacementRange: selection)
+    }
+
+    func insertTable() {
+        guard isEditable else { return }
+        let selection = selectedRange()
+        let source = string as NSString
+        let line = source.lineRange(for: selection)
+        let before = selection.location == line.location ? "" : "\n"
+        let after = NSMaxRange(selection) == source.length || source.character(at: NSMaxRange(selection)) == 10 ? "" : "\n"
+        window?.makeFirstResponder(self)
+        insertText(before + "| Column 1 | Column 2 |\n| --- | --- |\n| A | B |" + after, replacementRange: selection)
+        setSelectedRange(NSRange(location: selection.location + before.count + 2, length: 8))
+    }
+}
+
+private extension NoteLiveStyle {
+    static let tablePadding = regex(#"^[ \t]+|[ \t]+$"#)
+
+    struct TableRow {
+        let line: NSRange
+        let cells: [NSRange]
+        let pipes: [Int]
+        let alignment: [CGFloat]?
+
+        init?(_ source: NSString, line: NSRange) {
+            var pipes: [Int] = []
+            var escaped = false
+            for i in line.location..<NSMaxRange(line) {
+                let character = source.character(at: i)
+                if character == 124 && !escaped { pipes.append(i) }
+                escaped = character == 92 && !escaped
+            }
+            guard let first = pipes.first, let last = pipes.last else { return nil }
+            func blank(_ start: Int, _ end: Int) -> Bool {
+                source.substring(with: NSRange(location: start, length: end - start))
+                    .trimmingCharacters(in: .whitespaces).isEmpty
+            }
+            var boundaries = pipes
+            if !blank(line.location, first) { boundaries.insert(line.location - 1, at: 0) }
+            if !blank(last + 1, NSMaxRange(line)) { boundaries.append(NSMaxRange(line)) }
+            guard boundaries.count >= 2 else { return nil }
+            self.line = line
+            self.pipes = pipes
+            cells = zip(boundaries, boundaries.dropFirst()).map { NSRange(location: $0 + 1, length: $1 - $0 - 1) }
+            var fractions: [CGFloat] = []
+            for cell in cells {
+                let value = source.substring(with: cell).trimmingCharacters(in: .whitespaces)
+                guard value.range(of: #"^:?-+:?$"#, options: .regularExpression) != nil else { break }
+                fractions.append(value.hasSuffix(":") ? (value.hasPrefix(":") ? 0.5 : 1) : 0)
+            }
+            alignment = fractions.count == cells.count ? fractions : nil
+        }
+    }
+
+    /// Keep the pipes in the source and pad the rendered cells with kerning.
+    /// Measure after inline styling so hidden marks don't take up column space.
+    static func styleTable(_ text: NSMutableAttributedString, rows: ArraySlice<TableRow>,
+                           alignment: [CGFloat], active: NSRange?, palette: Palette) {
+        var widths = Array(repeating: CGFloat(0), count: alignment.count)
+        var sizes: [[CGFloat]] = []
+        for (index, row) in rows.enumerated() {
+            let shown = isActive(row.line, active)
+            if index == 0 {
+                text.addAttributes([.font: NSFont.boldSystemFont(ofSize: bodySize),
+                                    .backgroundColor: palette.accent.withAlphaComponent(0.09)], range: row.line)
+            }
+            if index == 1 {
+                if shown {
+                    text.addAttribute(.foregroundColor, value: palette.faint, range: row.line)
+                } else {
+                    // Keep the delimiter editable as a thin horizontal rule.
+                    text.addAttributes([.font: NSFont.systemFont(ofSize: 3), .foregroundColor: NSColor.clear,
+                                        .backgroundColor: palette.text.withAlphaComponent(0.14)], range: row.line)
+                    sizes.append([])
+                    continue
+                }
+            }
+            for pipe in row.pipes {
+                text.addAttributes([.foregroundColor: shown ? palette.accent : palette.faint,
+                                    .font: NSFont.systemFont(ofSize: bodySize)], range: NSRange(location: pipe, length: 1))
+            }
+            sizes.append(row.cells.enumerated().map { column, cell in
+                if index != 1 {
+                    styleInline(text, line: cell, shown: shown, palette: palette)
+                    if !shown {
+                        for match in tablePadding.matches(in: text.string, range: cell) {
+                            mark(text, match.range, shown: false, palette: palette)
+                        }
+                    }
+                }
+                let width = text.attributedSubstring(from: cell).size().width
+                widths[column] = max(widths[column], width)
+                return width
+            })
+        }
+
+        let source = text.string as NSString
+        for (index, row) in rows.enumerated() {
+            if sizes[index].isEmpty {
+                let width = widths.reduce(0, +) + CGFloat(widths.count) * 8
+                let natural = text.attributedSubstring(from: row.line).size().width
+                let spacing = max(0, width - natural) / CGFloat(row.line.length - 1)
+                text.addAttribute(.kern, value: spacing, range: row.line)
+                continue
+            }
+            var indent: CGFloat = 0
+            func pad(before offset: Int, by amount: CGFloat) {
+                guard amount > 0 else { return }
+                if offset == row.line.location {
+                    indent += amount
+                } else {
+                    let range = source.rangeOfComposedCharacterSequence(at: offset - 1)
+                    let current = text.attribute(.kern, at: range.location, effectiveRange: nil) as? CGFloat ?? 0
+                    text.addAttribute(.kern, value: current + amount, range: range)
+                }
+            }
+            for (column, cell) in row.cells.enumerated() {
+                let extra = widths[column] - sizes[index][column]
+                let left = extra * alignment[column]
+                pad(before: cell.location, by: 4 + left)
+                if NSMaxRange(cell) < NSMaxRange(row.line) {
+                    pad(before: NSMaxRange(cell), by: 4 + extra - left)
+                }
+            }
+            let style = NSMutableParagraphStyle()
+            style.firstLineHeadIndent = indent
+            style.paragraphSpacing = 3
+            text.addAttribute(.paragraphStyle, value: style, range: row.line)
+        }
     }
 }

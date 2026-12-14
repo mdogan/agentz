@@ -871,7 +871,7 @@ private struct CommitSheet: View {
     @AppStorage("gitCommitSheetWidth") private var sheetWidth = 540.0
     @AppStorage("gitCommitSheetHeight") private var sheetHeight = 320.0
     @State private var isConfirmingAmend = false
-    @FocusState private var isMessageFocused: Bool
+    @State private var formatting = NoteFormatting()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -896,12 +896,10 @@ private struct CommitSheet: View {
                     .disabled(store.isLoading)
             }
 
-            TextEditor(text: $store.commitMessage)
-                .font(.system(size: 12.5))
-                .scrollContentBackground(.hidden)
-                .focused($isMessageFocused)
-                .frame(minHeight: 170)
-                .padding(7)
+            MarkdownTools(formatting: formatting, look: Look.shared)
+            NoteTextEditor(text: $store.commitMessage, formatting: formatting, look: Look.shared,
+                           readOnly: false, focusOnOpen: true, accessibilityLabel: "Commit message")
+                .frame(minHeight: 150)
                 .background(Look.shared.fieldBackground, in: RoundedRectangle(cornerRadius: 6))
                 .overlay(
                     RoundedRectangle(cornerRadius: 6)
@@ -950,7 +948,6 @@ private struct CommitSheet: View {
             sheetWidth = size.width
             sheetHeight = size.height
         }
-        .onAppear { isMessageFocused = true }
         .alert("Amend the Latest Commit?", isPresented: $isConfirmingAmend) {
             Button("Cancel", role: .cancel) {}
             Button("Amend Commit", role: .destructive) {

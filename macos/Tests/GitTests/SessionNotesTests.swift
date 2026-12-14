@@ -300,3 +300,89 @@ struct NoteLiveStyleTests {
         #expect(!NSFontManager.shared.traits(of: try font(text, at: "not bold")).contains(.boldFontMask))
     }
 }
+
+@MainActor
+struct MarkdownEditorTests {
+    @Test func tableColumnsAlignWithoutChangingTheSource() throws {
+        let editor = NoteSourceTextView(frame: NSRect(x: 0, y: 0, width: 600, height: 400))
+        let source = "| Name | Count |\n| --- | ---: |\n| 🐈 | 2 |\n| **Long name** | 123 |"
+        editor.string = source
+        let storage = try #require(editor.textStorage)
+        NoteLiveStyle.apply(to: storage, active: nil)
+        #expect(editor.string == source)
+        let layout = try #require(editor.layoutManager)
+        let container = try #require(editor.textContainer)
+        layout.ensureLayout(for: container)
+        func x(_ part: String) -> CGFloat {
+            let index = (source as NSString).range(of: part).location
+            return layout.location(forGlyphAt: layout.glyphIndexForCharacter(at: index)).x
+        }
+        #expect(abs(x("| Count") - x("| 2")) < 1.5)
+        #expect(abs(x("| 2") - x("| 123")) < 1.5)
+        #expect(abs(x("2 |") - x("3 |")) < 1.5)
+        let marks = (source as NSString).range(of: "**")
+        func markerSize() -> CGFloat {
+            (storage.attribute(.font, at: marks.location, effectiveRange: nil) as? NSFont)?.pointSize ?? 0
+        }
+        #expect(markerSize() < 1)
+        NoteLiveStyle.apply(to: storage, active: marks)
+        #expect(markerSize() > 1)
+    }
+
+    @Test func recognizesUnborderedTablesAndIgnoresCodeAndMismatchedColumns() {
+        let source = "A \\| B | C\n--- | ---\nD | E\n\nF | G\n--- | --- | ---\n\n```\nH | I\n--- | ---\n```"
+        let text = NSMutableAttributedString(string: source)
+        NoteLiveStyle.apply(to: text, active: nil)
+        func bold(_ part: String) -> Bool {
+            let index = (source as NSString).range(of: part).location
+            guard let font = text.attribute(.font, at: index, effectiveRange: nil) as? NSFont else { return false }
+            return NSFontManager.shared.traits(of: font).contains(.boldFontMask)
+        }
+        #expect(bold("A"))
+        #expect(!bold("F"))
+        #expect(!bold("H"))
+    }
+
+    @Test func listToolsToggleSelectedLinesAndPreserveIndentation() {
+        let editor = NoteSourceTextView()
+        editor.string = "first\n  second\nlast"
+        editor.setSelectedRange(NSRange(location: 0, length: 15))
+        editor.toggleList(.number)
+        #expect(editor.string == "1. first\n  2. second\nlast")
+        editor.toggleList(.task)
+        #expect(editor.string == "- [ ] first\n  - [ ] second\nlast")
+        editor.toggleList(.task)
+        #expect(editor.string == "first\n  second\nlast")
+    }
+
+    @Test func returnContinuesListsAndExitsAnEmptyItem() {
+        for (line, next) in [("  + hello", "  + "), ("9) item", "10) "), ("- [x] done", "- [ ] ")] {
+            let editor = NoteSourceTextView()
+            editor.string = line
+            editor.setSelectedRange(NSRange(location: line.utf16.count, length: 0))
+            editor.insertNewline(nil)
+            #expect(editor.string == line + "\n" + next)
+            editor.insertNewline(nil)
+            #expect(editor.string == line + "\n")
+        }
+    }
+
+    @Test func returnLeavesFencedCodeAlone() throws {
+        let editor = NoteSourceTextView()
+        editor.string = "```yaml\n- value"
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        let storage = try #require(editor.textStorage)
+        NoteLiveStyle.apply(to: storage, active: editor.selectedRange())
+        editor.insertNewline(nil)
+        #expect(editor.string == "```yaml\n- value\n")
+    }
+
+    @Test func insertTableStartsOnItsOwnLineAndSelectsFirstHeader() {
+        let editor = NoteSourceTextView()
+        editor.string = "Title🙂"
+        editor.setSelectedRange(NSRange(location: editor.string.utf16.count, length: 0))
+        editor.insertTable()
+        #expect(editor.string.hasPrefix("Title🙂\n| Column 1 |"))
+        #expect((editor.string as NSString).substring(with: editor.selectedRange()) == "Column 1")
+    }
+}
