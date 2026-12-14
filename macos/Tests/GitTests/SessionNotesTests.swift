@@ -1,5 +1,6 @@
 import AgentzCore
 import AppKit
+import SwiftUI
 import Testing
 @testable import agentz
 
@@ -299,6 +300,27 @@ struct NoteLiveStyleTests {
         #expect(!NSFontManager.shared.traits(of: try font(text, at: "case")).contains(.italicFontMask))
         #expect(!NSFontManager.shared.traits(of: try font(text, at: "not bold")).contains(.boldFontMask))
     }
+
+    @Test func stylesOpenAndCompletedTaskItems() {
+        let palette = NoteLiveStyle.Palette(text: .labelColor, faint: .tertiaryLabelColor, accent: .systemBlue)
+        let source = "- [ ] Open task\n- [x] Done task"
+        let text = NSMutableAttributedString(string: source)
+        NoteLiveStyle.apply(to: text, active: nil, palette: palette)
+        let ns = source as NSString
+        let openBox = ns.range(of: "[ ]")
+        let doneBox = ns.range(of: "[x]")
+        let doneWord = ns.range(of: "Done")
+        let openWord = ns.range(of: "Open")
+        #expect(text.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor == palette.faint)
+        for offset in openBox.location..<NSMaxRange(openBox) {
+            #expect(text.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor == palette.accent)
+        }
+        for offset in doneBox.location..<NSMaxRange(doneBox) {
+            #expect(text.attribute(.foregroundColor, at: offset, effectiveRange: nil) as? NSColor == palette.accent)
+        }
+        #expect(text.attribute(.strikethroughStyle, at: openWord.location, effectiveRange: nil) == nil)
+        #expect(text.attribute(.strikethroughStyle, at: doneWord.location, effectiveRange: nil) as? Int == NSUnderlineStyle.single.rawValue)
+    }
 }
 
 @MainActor
@@ -384,5 +406,186 @@ struct MarkdownEditorTests {
         editor.insertTable()
         #expect(editor.string.hasPrefix("Title🙂\n| Column 1 |"))
         #expect((editor.string as NSString).substring(with: editor.selectedRange()) == "Column 1")
+    }
+
+    @Test func listToolsWorkOnEmptyNoteWithLiveStylingAndCRLF() throws {
+        _ = NSApplication.shared
+        for kind in [NoteSourceTextView.ListKind.bullet, .number, .task] {
+            var bound = ""
+            let view = NoteTextEditor(
+                text: Binding(get: { bound }, set: { bound = $0 }),
+                formatting: NoteFormatting(),
+                look: Look.shared,
+                readOnly: false
+            )
+            let coordinator = view.makeCoordinator()
+            coordinator.palette = .standard
+            let editor = NoteSourceTextView()
+            editor.delegate = coordinator
+            editor.toggleList(kind)
+            #expect(bound == kind.prefix(1))
+            let storage = try #require(editor.textStorage)
+            NoteLiveStyle.apply(to: storage, active: editor.selectedRange())
+            #expect(editor.string == kind.prefix(1))
+        }
+
+        let crlf = NoteSourceTextView()
+        crlf.string = "first\r\nsecond\r\n"
+        crlf.setSelectedRange(NSRange(location: 0, length: 13))
+        crlf.toggleList(.bullet)
+        #expect(crlf.string == "- first\n- second\r\n")
+    }
+
+    @Test func cancelOperationInvokesOnCancel() {
+        let editor = NoteSourceTextView()
+        var cancelled = false
+        editor.onCancel = { cancelled = true }
+        editor.cancelOperation(nil)
+        #expect(cancelled)
+    }
+
+    @Test func resizableSheetSizePersistsAndClamps() {
+        let suite = "agentz.test.sheet.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let minSize = CGSize(width: 420, height: 280)
+        let defaultSize = CGSize(width: 540, height: 340)
+
+        #expect(ResizableSheetSize.load(storageKey: "k", minSize: minSize, defaultSize: defaultSize, defaults: defaults) == defaultSize)
+
+        // Transient undersized frames must not overwrite saved values.
+        ResizableSheetSize.save(CGSize(width: 100, height: 80), storageKey: "k", minSize: minSize, defaults: defaults)
+        #expect(ResizableSheetSize.load(storageKey: "k", minSize: minSize, defaultSize: defaultSize, defaults: defaults) == defaultSize)
+
+        let resized = CGSize(width: 720, height: 480)
+        ResizableSheetSize.save(resized, storageKey: "k", minSize: minSize, defaults: defaults)
+        #expect(ResizableSheetSize.load(storageKey: "k", minSize: minSize, defaultSize: defaultSize, defaults: defaults) == resized)
+
+        // Stored values smaller than minSize are clamped on load.
+        defaults.set(200.0, forKey: "kWidth")
+        defaults.set(150.0, forKey: "kHeight")
+        #expect(ResizableSheetSize.load(storageKey: "k", minSize: minSize, defaultSize: defaultSize, defaults: defaults) == minSize)
+    }
+
+    private final class SheetController: ObservableObject {
+        @Published var presented = true
+    }
+
+    @Test func resizableSheetModifierMakesPresentedSheetResizable() throws {
+        _ = NSApplication.shared
+        struct Host: View {
+            @ObservedObject var controller: SheetController
+            @State var text = ""
+            @State var formatting = NoteFormatting()
+            let key: String
+            let defaults: UserDefaults
+            var body: some View {
+                Color.clear
+                    .frame(width: 600, height: 400)
+                    .sheet(isPresented: $controller.presented) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("Commit")
+                            CommitMessageEditor(text: $text, formatting: formatting) {
+                                controller.presented = false
+                            }
+                        }
+                        .padding(20)
+                        .resizableSheet(
+                            minSize: CGSize(width: 420, height: 280),
+                            defaultSize: CGSize(width: 540, height: 340),
+                            storageKey: key,
+                            defaults: defaults
+                        )
+                        .lookWindowStyle()
+                    }
+            }
+        }
+
+        let suite = "agentz.test.livesheet.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        let controller = SheetController()
+        let parent = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        parent.isReleasedWhenClosed = false
+        parent.contentViewController = NSHostingController(rootView: Host(controller: controller, key: "sheet", defaults: defaults))
+        parent.orderFront(nil)
+        defer {
+            controller.presented = false
+            if let sheet = parent.attachedSheet {
+                parent.endSheet(sheet)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            parent.orderOut(nil)
+        }
+
+        var sheet: NSWindow?
+        for _ in 0..<40 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            if let attached = parent.attachedSheet {
+                sheet = attached
+                break
+            }
+        }
+        let attachedSheet = try #require(sheet)
+        // Give HostingWindowReader's async callback a tick to configure the sheet window.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        #expect(attachedSheet.styleMask.contains(.resizable))
+
+        let before = try #require(attachedSheet.contentView?.bounds.size)
+        #expect(abs(before.width - 540) < 2)
+        #expect(abs(before.height - 340) < 2)
+
+        // Growing works and persists the resized size.
+        let larger = NSSize(width: 680, height: 460)
+        attachedSheet.setContentSize(larger)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        let afterGrow = try #require(attachedSheet.contentView?.bounds.size)
+        #expect(abs(afterGrow.width - larger.width) < 2)
+        #expect(abs(afterGrow.height - larger.height) < 2)
+
+        let persisted = ResizableSheetSize.load(
+            storageKey: "sheet",
+            minSize: CGSize(width: 420, height: 280),
+            defaultSize: CGSize(width: 540, height: 340),
+            defaults: defaults
+        )
+        #expect(abs(persisted.width - larger.width) < 2)
+        // Reopening in a new host restores the resized window height without drift.
+        let second = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 500),
+            styleMask: [.titled, .closable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        second.isReleasedWhenClosed = false
+        second.contentViewController = NSHostingController(rootView: Host(controller: SheetController(), key: "sheet", defaults: defaults))
+        second.orderFront(nil)
+        defer {
+            if let sheet = second.attachedSheet {
+                second.endSheet(sheet)
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            }
+            second.orderOut(nil)
+        }
+        var reopenedSheet: NSWindow?
+        for _ in 0..<40 {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.025))
+            if let attached = second.attachedSheet {
+                reopenedSheet = attached
+                break
+            }
+        }
+        let secondSheet = try #require(reopenedSheet)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        let reopenedSize = try #require(secondSheet.contentView?.bounds.size)
+        #expect(abs(reopenedSize.width - larger.width) < 2)
+        #expect(abs(reopenedSize.height - larger.height) < 2)
     }
 }

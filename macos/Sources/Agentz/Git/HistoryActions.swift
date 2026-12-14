@@ -339,7 +339,7 @@ struct RewordSheet: View {
     let request: RewordRequest
     let close: () -> Void
     @State private var message: String
-    @FocusState private var isFocused: Bool
+    @State private var formatting = NoteFormatting()
 
     init(request: RewordRequest, close: @escaping () -> Void) {
         self.request = request
@@ -358,14 +358,7 @@ struct RewordSheet: View {
                     .foregroundStyle(look.secondary)
             }
 
-            TextEditor(text: $message)
-                .font(.system(size: 12.5))
-                .scrollContentBackground(.hidden)
-                .focused($isFocused)
-                .frame(minHeight: 170)
-                .padding(7)
-                .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(look.divider))
+            CommitMessageEditor(text: $message, formatting: formatting, onCancel: close)
 
             HStack {
                 if !store.isHead(request.commit) {
@@ -386,8 +379,11 @@ struct RewordSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540)
-        .onAppear { isFocused = true }
+        .resizableSheet(
+            minSize: CGSize(width: 420, height: 280),
+            defaultSize: CGSize(width: 540, height: 340),
+            storageKey: "gitCommitSheet"
+        )
     }
 
     private var canSave: Bool {

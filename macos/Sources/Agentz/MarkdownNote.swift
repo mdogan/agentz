@@ -107,7 +107,7 @@ enum NoteLiveStyle {
     // MARK: Blocks
 
     private static let heading = regex(#"^(#{1,6})[ \t]+"#)
-    private static let task = regex(#"^([ \t]*)([-*+])[ \t]+\[([ xX])\][ \t]+"#)
+    private static let task = regex(#"^([ \t]*)([-*+])[ \t]+(\[([ xX])\])[ \t]+"#)
     private static let bullet = regex(#"^([ \t]*)([-*+]|\d{1,9}[.)])[ \t]+"#)
     private static let quote = regex(#"^[ \t]*>[ \t]?"#)
     private static let rule = regex(#"^[ \t]*([-*_])([ \t]*\1){2,}[ \t]*$"#)
@@ -126,9 +126,9 @@ enum NoteLiveStyle {
             text.addAttribute(.paragraphStyle, value: style, range: line)
             mark(text, shift(match.range), shown: shown, palette: palette)
         } else if let match = task.firstMatch(in: content, range: local) {
-            let done = (content as NSString).substring(with: match.range(at: 3)) != " "
+            let done = (content as NSString).substring(with: match.range(at: 4)) != " "
             hang(text, line: line, prefix: match.range, content: content)
-            text.addAttribute(.foregroundColor, value: palette.accent, range: shift(match.range(at: 3)).insetBy(-1))
+            text.addAttribute(.foregroundColor, value: palette.accent, range: shift(match.range(at: 3)))
             text.addAttribute(.foregroundColor, value: palette.faint, range: shift(match.range(at: 2)))
             if done {
                 let rest = NSRange(location: NSMaxRange(match.range), length: local.length - NSMaxRange(match.range))
@@ -242,10 +242,6 @@ enum NoteLiveStyle {
     }
 }
 
-private extension NSRange {
-    func insetBy(_ amount: Int) -> NSRange { NSRange(location: location - amount, length: length + 2 * amount) }
-}
-
 @MainActor
 final class NoteFormatting {
     weak var editor: NoteSourceTextView?
@@ -289,6 +285,7 @@ struct NoteTextEditor: NSViewRepresentable {
     let look: Look
     let readOnly: Bool
     var onFocus: () -> Void = {}
+    var onCancel: (() -> Void)?
     var focusOnOpen = false
     var accessibilityLabel = "Markdown note"
 
@@ -312,10 +309,15 @@ struct NoteTextEditor: NSViewRepresentable {
         return scroll
     }
 
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSScrollView, context: Context) -> CGSize? {
+        proposal.replacingUnspecifiedDimensions(by: CGSize(width: 300, height: 150))
+    }
+
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         context.coordinator.parent = self
         let editor = scroll.documentView as! NoteSourceTextView
         editor.onFocus = onFocus
+        editor.onCancel = onCancel
         editor.onFocusChange = { [weak coordinator = context.coordinator, weak editor] in
             if let editor { coordinator?.restyle(editor, force: true) }
         }
@@ -374,6 +376,7 @@ struct NoteTextEditor: NSViewRepresentable {
 final class NoteSourceTextView: NSTextView {
     var onFocus: () -> Void = {}
     var onFocusChange: () -> Void = {}
+    var onCancel: (() -> Void)?
 
     var focusOnOpen = false
 
@@ -397,6 +400,14 @@ final class NoteSourceTextView: NSTextView {
         let accepted = super.resignFirstResponder()
         if accepted { DispatchQueue.main.async { [weak self] in self?.onFocusChange() } }
         return accepted
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        if let onCancel, !hasMarkedText() {
+            onCancel()
+        } else {
+            super.cancelOperation(sender)
+        }
     }
 
     /// ⌘-click opens a link; a plain click places the cursor to edit it.
@@ -457,7 +468,10 @@ final class NoteSourceTextView: NSTextView {
         let selection = selectedRange()
         var range = source.lineRange(for: selection)
         if range.length > 0, source.character(at: NSMaxRange(range) - 1) == 10 { range.length -= 1 }
-        let lines = source.substring(with: range).components(separatedBy: "\n")
+        if range.length > 0, source.character(at: NSMaxRange(range) - 1) == 13 { range.length -= 1 }
+        let lines = source.substring(with: range).components(separatedBy: "\n").map {
+            $0.hasSuffix("\r") ? String($0.dropLast()) : $0
+        }
         let items = lines.map { line -> (indent: String, kind: ListKind?, body: String) in
             let ns = line as NSString
             if let match = Self.listPrefix.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {

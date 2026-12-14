@@ -17,8 +17,10 @@ private struct LookWindowStyle: ViewModifier {
             .background(look.background)
             .background(
                 HostingWindowReader { window in
-                    if self.window !== window { self.window = window }
                     if let window { look.style(window) }
+                    DispatchQueue.main.async {
+                        if self.window !== window { self.window = window }
+                    }
                 }
             )
             .onChange(of: look.colors) { _, _ in
@@ -65,6 +67,12 @@ extension View {
 
     func lookWindowStyle() -> some View {
         modifier(LookWindowStyle())
+    }
+
+    /// Makes a SwiftUI sheet user-resizable on macOS and persists its size.
+    func resizableSheet(minSize: CGSize, defaultSize: CGSize, storageKey: String,
+                        defaults: UserDefaults = .standard) -> some View {
+        modifier(ResizableSheet(minSize: minSize, defaultSize: defaultSize, storageKey: storageKey, defaults: defaults))
     }
 
     /// A list drawn on a theme surface instead of the system one.
@@ -137,19 +145,155 @@ struct SystemSelectionHighlightRemover: NSViewRepresentable {
     }
 }
 
+/// Persists a resizable sheet's content size in UserDefaults, clamped to `minSize`.
+enum ResizableSheetSize {
+    static func load(storageKey: String, minSize: CGSize, defaultSize: CGSize,
+                     defaults: UserDefaults = .standard) -> CGSize {
+        let width = defaults.object(forKey: "\(storageKey)Width") as? Double ?? Double(defaultSize.width)
+        let height = defaults.object(forKey: "\(storageKey)Height") as? Double ?? Double(defaultSize.height)
+        return CGSize(
+            width: max(minSize.width, CGFloat(width)),
+            height: max(minSize.height, CGFloat(height))
+        )
+    }
+
+    static func save(_ size: CGSize, storageKey: String, minSize: CGSize,
+                     defaults: UserDefaults = .standard) {
+        guard size.width >= minSize.width, size.height >= minSize.height else { return }
+        defaults.set(Double(size.width), forKey: "\(storageKey)Width")
+        defaults.set(Double(size.height), forKey: "\(storageKey)Height")
+    }
+}
+
+/// Captures the saved size once on open so live resizing does not feed back
+/// into `idealWidth`/`idealHeight`, and enables `.resizable` on the sheet's
+/// AppKit window alongside `.presentationSizing(.fitted)` on macOS 15+.
+private struct ResizableSheet: ViewModifier {
+    @MainActor
+    private final class SizeBox {
+        var size: CGSize
+        var ready = false
+        weak var window: NSWindow?
+        init(_ size: CGSize) { self.size = size }
+    }
+
+    let minSize: CGSize
+    let storageKey: String
+    let defaults: UserDefaults
+    @State private var initialSize: CGSize
+    @State private var tracker: SizeBox
+
+    init(minSize: CGSize, defaultSize: CGSize, storageKey: String, defaults: UserDefaults = .standard) {
+        self.minSize = minSize
+        self.storageKey = storageKey
+        self.defaults = defaults
+        let saved = ResizableSheetSize.load(
+            storageKey: storageKey,
+            minSize: minSize,
+            defaultSize: defaultSize,
+            defaults: defaults
+        )
+        _initialSize = State(initialValue: saved)
+        _tracker = State(initialValue: SizeBox(saved))
+    }
+
+    func body(content: Content) -> some View {
+        let sized = content
+            .frame(
+                minWidth: minSize.width,
+                idealWidth: initialSize.width,
+                maxWidth: .infinity,
+                minHeight: minSize.height,
+                idealHeight: initialSize.height,
+                maxHeight: .infinity
+            )
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+                guard tracker.ready, size.width >= minSize.width, size.height >= minSize.height else { return }
+                let changed = abs(size.width - tracker.size.width) >= 1
+                    || abs(size.height - tracker.size.height) >= 1
+                tracker.size = size
+                if changed {
+                    ResizableSheetSize.save(size, storageKey: storageKey, minSize: minSize, defaults: defaults)
+                }
+            }
+            .background(
+                HostingWindowReader { window in
+                    guard let window else { return }
+                    if tracker.window !== window {
+                        tracker.window = window
+                        configure(window)
+                    } else if !window.styleMask.contains(.resizable) {
+                        window.styleMask.insert(.resizable)
+                    }
+                }
+            )
+            .onDisappear {
+                if tracker.ready {
+                    ResizableSheetSize.save(tracker.size, storageKey: storageKey, minSize: minSize, defaults: defaults)
+                }
+            }
+
+        if #available(macOS 15.0, *) {
+            sized.presentationSizing(.fitted)
+        } else {
+            sized
+        }
+    }
+
+    private func configure(_ window: NSWindow) {
+        if !window.styleMask.contains(.resizable) {
+            window.styleMask.insert(.resizable)
+        }
+        window.contentMinSize = minSize
+        window.setContentSize(initialSize)
+        tracker.size = initialSize
+        // Re-apply once on the next run loop turn in case SwiftUI adjusts the
+        // sheet frame right after attaching the hosting view, then begin saving.
+        let target = initialSize
+        let box = tracker
+        RunLoop.main.perform { [weak window] in
+            MainActor.assumeIsolated {
+                guard let window else { return }
+                if !window.styleMask.contains(.resizable) {
+                    window.styleMask.insert(.resizable)
+                }
+                window.setContentSize(target)
+                box.size = target
+                box.ready = true
+            }
+        }
+    }
+}
+
 /// Reports the AppKit window hosting a SwiftUI view, so it can take the
 /// theme's look.
 struct HostingWindowReader: NSViewRepresentable {
     let onChange: (NSWindow?) -> Void
 
     func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: .zero)
-        DispatchQueue.main.async { onChange(view.window) }
+        let view = WindowObservingView(frame: .zero)
+        view.onWindowChange = onChange
         return view
     }
 
     func updateNSView(_ view: NSView, context: Context) {
-        DispatchQueue.main.async { onChange(view.window) }
+        if let observer = view as? WindowObservingView {
+            observer.onWindowChange = onChange
+        }
+        if let window = view.window {
+            onChange(window)
+        }
+    }
+
+    private final class WindowObservingView: NSView {
+        var onWindowChange: ((NSWindow?) -> Void)?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window {
+                onWindowChange?(window)
+            }
+        }
     }
 }
 

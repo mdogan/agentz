@@ -865,11 +865,47 @@ private enum DiscardPrompt {
     }
 }
 
+struct CommitMessageEditor: View {
+    @Binding var text: String
+    let formatting: NoteFormatting
+    let onCancel: () -> Void
+
+    var body: some View {
+        let look = Look.shared
+        VStack(alignment: .leading, spacing: 8) {
+            MarkdownTools(formatting: formatting, look: look)
+            NoteTextEditor(
+                text: $text,
+                formatting: formatting,
+                look: look,
+                readOnly: false,
+                onCancel: onCancel,
+                focusOnOpen: true,
+                accessibilityLabel: "Commit message"
+            )
+            .frame(maxWidth: .infinity, minHeight: 150, maxHeight: .infinity)
+            .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(look.divider)
+            )
+            .overlay(alignment: .topLeading) {
+                if text.isEmpty {
+                    Text("Commit message")
+                        .font(.system(size: NoteLiveStyle.bodySize))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 19)
+                        .padding(.top, 12)
+                        .allowsHitTesting(false)
+                }
+            }
+        }
+    }
+}
+
 private struct CommitSheet: View {
     @EnvironmentObject private var store: RepositoryStore
     @Binding var isPresented: Bool
-    @AppStorage("gitCommitSheetWidth") private var sheetWidth = 540.0
-    @AppStorage("gitCommitSheetHeight") private var sheetHeight = 320.0
     @State private var isConfirmingAmend = false
     @State private var formatting = NoteFormatting()
 
@@ -896,24 +932,9 @@ private struct CommitSheet: View {
                     .disabled(store.isLoading)
             }
 
-            MarkdownTools(formatting: formatting, look: Look.shared)
-            NoteTextEditor(text: $store.commitMessage, formatting: formatting, look: Look.shared,
-                           readOnly: false, focusOnOpen: true, accessibilityLabel: "Commit message")
-                .frame(minHeight: 150)
-                .background(Look.shared.fieldBackground, in: RoundedRectangle(cornerRadius: 6))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .strokeBorder(Look.shared.divider)
-                )
-                .overlay(alignment: .topLeading) {
-                    if store.commitMessage.isEmpty {
-                        Text("Commit message")
-                            .foregroundStyle(.tertiary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 10)
-                            .allowsHitTesting(false)
-                    }
-                }
+            CommitMessageEditor(text: $store.commitMessage, formatting: formatting) {
+                isPresented = false
+            }
 
             HStack {
                 Spacer()
@@ -943,11 +964,11 @@ private struct CommitSheet: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 420, idealWidth: sheetWidth, idealHeight: sheetHeight)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
-            sheetWidth = size.width
-            sheetHeight = size.height
-        }
+        .resizableSheet(
+            minSize: CGSize(width: 420, height: 280),
+            defaultSize: CGSize(width: 540, height: 340),
+            storageKey: "gitCommitSheet"
+        )
         .alert("Amend the Latest Commit?", isPresented: $isConfirmingAmend) {
             Button("Cancel", role: .cancel) {}
             Button("Amend Commit", role: .destructive) {
