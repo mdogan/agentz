@@ -160,6 +160,22 @@ struct GitSessionView: View {
                     .background(look.background)
                 }
             }
+            .overlay(alignment: .top) {
+                ZStack(alignment: .top) {
+                    if let label = store.operationLabel {
+                        GitOperationToast(label: label, look: look)
+                            .frame(maxWidth: 460)
+                            .padding(.top, 14)
+                            .padding(.horizontal, 16)
+                            .padding(.bottom, 24)
+                            .transition(.move(edge: .top).combined(with: .opacity))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .top)
+                .clipped()
+                .allowsHitTesting(false)
+            }
+            .animation(.snappy, value: store.operationLabel)
         }
         .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { paneWidth = $0 }
@@ -444,7 +460,45 @@ private struct GitTabButton: View {
     }
 }
 
-/// The sheets, alerts and the busy label the git tab uses.
+/// Floating toast shown near the top of the git pane while a git command runs.
+private struct GitOperationToast: View {
+    let label: String
+    let look: Look
+
+    private var surface: Color {
+        look.isDark
+            ? Color(look.colors.background.mixed(with: look.colors.foreground, 0.12))
+            : look.background
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(label)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundStyle(look.text)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background {
+            ZStack {
+                shape.fill(surface)
+                shape.fill(look.accent.opacity(look.isDark ? 0.14 : 0.10))
+            }
+        }
+        .overlay {
+            shape.strokeBorder(look.accent.opacity(look.isDark ? 0.6 : 0.5), lineWidth: 1.5)
+        }
+        .shadow(color: .black.opacity(look.isDark ? 0.45 : 0.18), radius: 14, y: 6)
+    }
+}
+
+/// The sheets and alerts the git tab uses.
 struct GitDialogs: ViewModifier {
     @ObservedObject var store: RepositoryStore
     @Binding var showingStashSheet: Bool
@@ -452,21 +506,6 @@ struct GitDialogs: ViewModifier {
 
     func body(content: Content) -> some View {
         content
-            .overlay(alignment: .bottom) {
-                if let label = store.operationLabel {
-                    HStack(spacing: 7) {
-                        ProgressView().controlSize(.mini)
-                        Text(label).font(.system(size: 11, weight: .medium))
-                    }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(.regularMaterial, in: Capsule())
-                    .shadow(radius: 6, y: 2)
-                    .padding(.bottom, 14)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(.snappy, value: store.operationLabel)
             .sheet(isPresented: $store.isShowingNewBranchSheet) {
                 BranchSheet(
                     start: store.newBranchStart,
