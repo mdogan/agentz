@@ -868,6 +868,8 @@ private enum DiscardPrompt {
 private struct CommitSheet: View {
     @EnvironmentObject private var store: RepositoryStore
     @Binding var isPresented: Bool
+    @AppStorage("gitCommitSheetWidth") private var sheetWidth = 540.0
+    @AppStorage("gitCommitSheetHeight") private var sheetHeight = 320.0
     @State private var isConfirmingAmend = false
     @FocusState private var isMessageFocused: Bool
 
@@ -943,7 +945,11 @@ private struct CommitSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540)
+        .frame(minWidth: 420, idealWidth: sheetWidth, idealHeight: sheetHeight)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { size in
+            sheetWidth = size.width
+            sheetHeight = size.height
+        }
         .onAppear { isMessageFocused = true }
         .alert("Amend the Latest Commit?", isPresented: $isConfirmingAmend) {
             Button("Cancel", role: .cancel) {}
