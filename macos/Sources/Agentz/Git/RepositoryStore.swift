@@ -675,7 +675,8 @@ final class RepositoryStore: ObservableObject {
         guard !paths.isEmpty else { return }
         mutate(
             Self.operationLabel("Staging", paths: paths),
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "stage"
         ) { root in
             try await self.client.stage(at: root, paths: paths)
         }
@@ -687,7 +688,8 @@ final class RepositoryStore: ObservableObject {
         guard !paths.isEmpty else { return }
         mutate(
             Self.operationLabel("Unstaging", paths: paths),
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "unstage"
         ) { root in
             try await self.client.unstage(at: root, paths: paths)
         }
@@ -698,7 +700,8 @@ final class RepositoryStore: ObservableObject {
         guard !conflicts.isEmpty else { return }
         mutate(
             Self.operationLabel("Marking resolved", paths: conflicts.map(\.path)),
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "resolve_conflict"
         ) { root in
             try await self.client.markConflictsResolved(at: root, conflicts: conflicts)
         }
@@ -712,7 +715,8 @@ final class RepositoryStore: ObservableObject {
         guard !conflicts.isEmpty else { return }
         mutate(
             Self.operationLabel("Resolving with \(side.title)", paths: conflicts.map(\.path)),
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "resolve_conflict"
         ) { root in
             try await self.client.resolveConflicts(
                 at: root,
@@ -734,7 +738,8 @@ final class RepositoryStore: ObservableObject {
         }
         mutate(
             "Using \(side.title) for one conflict in \(change.path)",
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "resolve_conflict"
         ) { root in
             try await self.client.resolveConflictBlock(
                 at: root,
@@ -749,7 +754,8 @@ final class RepositoryStore: ObservableObject {
     func stage(_ patch: String, in change: WorkingChange) {
         mutate(
             "Staging selected lines in \(change.path)",
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "stage"
         ) { root in
             try await self.client.stage(at: root, patch: patch)
         }
@@ -758,7 +764,8 @@ final class RepositoryStore: ObservableObject {
     func unstage(_ patch: String, in change: WorkingChange) {
         mutate(
             "Unstaging selected lines in \(change.path)",
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "unstage"
         ) { root in
             try await self.client.unstage(at: root, patch: patch)
         }
@@ -767,7 +774,8 @@ final class RepositoryStore: ObservableObject {
     func discard(_ patch: String, in change: WorkingChange) {
         mutate(
             "Discarding selected lines in \(change.path)",
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "discard"
         ) { root in
             try await self.client.discard(at: root, patch: patch)
         }
@@ -785,20 +793,21 @@ final class RepositoryStore: ObservableObject {
         guard !targets.isEmpty else { return }
         mutate(
             Self.operationLabel("Discarding changes in", paths: targets.map(\.path)),
-            reloadScope: .workingTree
+            reloadScope: .workingTree,
+            stat: "discard"
         ) { root in
             try await self.client.discard(at: root, changes: targets)
         }
     }
 
     func stageAll() {
-        mutate("Staging all changes", reloadScope: .workingTree) { root in
+        mutate("Staging all changes", reloadScope: .workingTree, stat: "stage_all") { root in
             try await self.client.stage(at: root, paths: self.unstagedChanges.map(\.path))
         }
     }
 
     func unstageAll() {
-        mutate("Unstaging all changes", reloadScope: .workingTree) { root in
+        mutate("Unstaging all changes", reloadScope: .workingTree, stat: "unstage_all") { root in
             try await self.client.unstage(at: root, paths: self.stagedChanges.map(\.path))
         }
     }
@@ -822,7 +831,7 @@ final class RepositoryStore: ObservableObject {
             operation = shouldSign ? "Creating GPG-signed commit" : "Creating commit"
         }
 
-        mutate(operation) { root in
+        mutate(operation, stat: "commit") { root in
             try await self.client.commit(
                 at: root,
                 message: message,
@@ -845,13 +854,13 @@ final class RepositoryStore: ObservableObject {
     }
 
     func fetch() {
-        mutate("Fetching all remotes") { root in
+        mutate("Fetching all remotes", stat: "fetch") { root in
             try await self.client.fetch(at: root)
         }
     }
 
     func pull() {
-        mutate("Pulling \(upstream ?? "upstream")") { root in
+        mutate("Pulling \(upstream ?? "upstream")", stat: "pull") { root in
             try await self.client.pull(at: root)
         }
     }
@@ -862,7 +871,7 @@ final class RepositoryStore: ObservableObject {
             return
         }
         pendingPushPlan = nil
-        mutate("Pushing \(plan.branchName)") { root in
+        mutate("Pushing \(plan.branchName)", stat: "push") { root in
             try await self.client.push(
                 at: root,
                 target: plan.target,
@@ -970,6 +979,12 @@ final class RepositoryStore: ObservableObject {
             }
             self.selectedReference = nil
             self.historyScope = .currentBranch
+            UsageTracker.shared.recordFeature(
+                category: "git",
+                source: "ui",
+                name: newBranch == nil ? "checkout" : "create_branch",
+                project: root.path
+            )
         }
     }
 
@@ -987,7 +1002,7 @@ final class RepositoryStore: ObservableObject {
         guard let pending = pendingCheckout, case .overwrites = pending.reason, !isLoading else { return }
         pendingCheckout = nil
         let message = "Before switching to \(pending.destination)"
-        mutate("Stashing and switching to \(pending.destination)") { root in
+        mutate("Stashing and switching to \(pending.destination)", stat: "checkout") { root in
             try await self.client.stash(at: root, message: message, scope: .all)
             do {
                 try await self.switchTo(pending.reference, newBranch: pending.newBranch, at: root)
@@ -1014,7 +1029,7 @@ final class RepositoryStore: ObservableObject {
         guard !cleanName.isEmpty else { return }
         let head = references.first(where: \.isCurrent)
         guard checkout, let start, start.target != head?.target else {
-            mutate("Creating \(cleanName)") { root in
+            mutate("Creating \(cleanName)", stat: "create_branch") { root in
                 try await self.client.createBranch(at: root, name: cleanName, from: start, checkout: checkout)
                 if checkout {
                     self.selectedReference = nil
@@ -1033,7 +1048,7 @@ final class RepositoryStore: ObservableObject {
     func rename(_ reference: GitReference, to name: String) {
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, cleanName != reference.name else { return }
-        mutate("Renaming \(reference.name) to \(cleanName)") { root in
+        mutate("Renaming \(reference.name) to \(cleanName)", stat: "rename_branch") { root in
             try await self.client.rename(at: root, reference: reference, to: cleanName)
             self.followRename(of: reference, to: cleanName)
         }
@@ -1119,6 +1134,7 @@ final class RepositoryStore: ObservableObject {
             }
             try await self.deleteRemoteBranch(upstream, at: root, after: reference)
             self.clearSelection(of: reference)
+            UsageTracker.shared.recordFeature(category: "git", source: "ui", name: "delete_ref", project: root.path)
         }
     }
 
@@ -1128,7 +1144,7 @@ final class RepositoryStore: ObservableObject {
         let upstream = includingRemote ? deletableRemoteBranch(for: reference) : nil
         let label = upstream.map { "Force deleting branch \(reference.name) and \($0.shortName)" }
             ?? "Force deleting branch \(reference.name)"
-        mutate(label) { root in
+        mutate(label, stat: "delete_ref") { root in
             try await self.client.forceDelete(at: root, reference: reference)
             try await self.deleteRemoteBranch(upstream, at: root, after: reference)
             self.clearSelection(of: reference)
@@ -1158,7 +1174,7 @@ final class RepositoryStore: ObservableObject {
             """
             return
         }
-        mutate("Deleting \(upstream.shortName) from \(upstream.remote)") { root in
+        mutate("Deleting \(upstream.shortName) from \(upstream.remote)", stat: "delete_ref") { root in
             try await self.client.deleteRemoteBranch(at: root, upstream: upstream)
             self.clearSelection(of: reference)
         }
@@ -1196,6 +1212,7 @@ final class RepositoryStore: ObservableObject {
         mutate("Deleting worktree \(worktree.displayName)") { root in
             do {
                 try await self.client.removeWorktree(at: root, worktree: worktree)
+                UsageTracker.shared.recordFeature(category: "git", source: "ui", name: "worktree_delete", project: root.path)
             } catch let error as DirtyWorktreeRemovalError {
                 guard error.path == worktree.path else {
                     throw error
@@ -1208,7 +1225,7 @@ final class RepositoryStore: ObservableObject {
     func forceDelete(_ worktree: GitWorktree) {
         guard worktreePendingForceDelete == worktree, !isLoading else { return }
         worktreePendingForceDelete = nil
-        mutate("Force deleting worktree \(worktree.displayName)") { root in
+        mutate("Force deleting worktree \(worktree.displayName)", stat: "worktree_delete") { root in
             try await self.client.removeWorktree(
                 at: root,
                 worktree: worktree,
@@ -1228,7 +1245,7 @@ final class RepositoryStore: ObservableObject {
     }
 
     func stash(message: String, scope: StashScope = .all) {
-        mutate("Stashing \(scope.title.lowercased())") { root in
+        mutate("Stashing \(scope.title.lowercased())", stat: "stash") { root in
             let resolved = message.trimmingCharacters(in: .whitespacesAndNewlines)
             try await self.client.stash(
                 at: root,
@@ -1239,13 +1256,13 @@ final class RepositoryStore: ObservableObject {
     }
 
     func apply(_ stash: GitStash) {
-        mutate("Applying \(stash.displayName)") { root in
+        mutate("Applying \(stash.displayName)", stat: "stash_apply") { root in
             try await self.client.applyStash(at: root, stash: stash)
         }
     }
 
     func drop(_ stash: GitStash) {
-        mutate("Dropping \(stash.displayName)") { root in
+        mutate("Dropping \(stash.displayName)", stat: "stash_drop") { root in
             try await self.client.dropStash(at: root, stash: stash)
             if self.selectedStash == stash {
                 self.selectedStash = nil
@@ -1261,6 +1278,7 @@ final class RepositoryStore: ObservableObject {
     private func mutate(
         _ label: String,
         reloadScope: ReloadScope = .full,
+        stat: String? = nil,
         action: @escaping @MainActor (URL) async throws -> Void
     ) {
         guard let root = repositoryURL else { return }
@@ -1274,6 +1292,9 @@ final class RepositoryStore: ObservableObject {
                     scope: reloadScope
                 )
                 throw error
+            }
+            if let stat {
+                UsageTracker.shared.recordFeature(category: "git", source: "ui", name: stat, project: root.path)
             }
             try await self.reload(
                 root: root,
@@ -1868,8 +1889,8 @@ extension RepositoryStore {
     /// Runs a git command that may stop part way, on a conflict. That isn't
     /// an error: the bar over the changes says what to do, and the changes
     /// show, to resolve the conflicts.
-    private func mutateStoppable(_ label: String, action: @escaping @MainActor (URL) async throws -> Void) {
-        mutate(label) { root in
+    private func mutateStoppable(_ label: String, stat: String? = nil, action: @escaping @MainActor (URL) async throws -> Void) {
+        mutate(label, stat: stat) { root in
             do {
                 try await action(root)
             } catch let error as GitOperationError {
@@ -1895,7 +1916,7 @@ extension RepositoryStore {
 
     func cherryPick(_ commit: GitCommit) {
         confirmIfNeeded("Cherry-Pick \(commit.shortHash)?", action: "Cherry-Pick") {
-            self.mutateStoppable("Cherry-picking \(commit.shortHash)") { root in
+            self.mutateStoppable("Cherry-picking \(commit.shortHash)", stat: "cherry_pick") { root in
                 try await self.client.cherryPick(at: root, commit: commit)
             }
         }
@@ -1903,7 +1924,7 @@ extension RepositoryStore {
 
     func revert(_ commit: GitCommit) {
         confirmIfNeeded("Revert \(commit.shortHash)?", action: "Revert") {
-            self.mutateStoppable("Reverting \(commit.shortHash)") { root in
+            self.mutateStoppable("Reverting \(commit.shortHash)", stat: "revert") { root in
                 try await self.client.revert(at: root, commit: commit)
             }
         }
@@ -1932,7 +1953,7 @@ extension RepositoryStore {
             always: true,
             changesFiles: mode == .hard
         ) {
-            self.mutate("Resetting \(self.headName) to \(name)") { root in
+            self.mutate("Resetting \(self.headName) to \(name)", stat: "reset") { root in
                 try await self.client.reset(at: root, to: revision, mode: mode)
             }
         }
@@ -1963,7 +1984,7 @@ extension RepositoryStore {
         let warning = pushedWarning(rewritingFrom: commit)
         if isHead(commit) {
             confirmIfNeeded("Change the Message of \(commit.shortHash)?", action: "Change", warning: warning, changesFiles: false) {
-                self.mutate("Changing the message of \(commit.shortHash)") { root in
+                self.mutate("Changing the message of \(commit.shortHash)", stat: "reword") { root in
                     try await self.client.rewordHead(at: root, message: message)
                 }
             }
@@ -1971,7 +1992,7 @@ extension RepositoryStore {
         }
         rewrite(from: commit.hash, target: commit, to: .reword, message: message,
                 title: "Change the Message of \(commit.shortHash)?", action: "Change", asks: false,
-                label: "Changing the message of \(commit.shortHash)", warning: warning)
+                label: "Changing the message of \(commit.shortHash)", stat: "reword", warning: warning)
     }
 
     /// Folds the commit into its parent: squash keeps both messages, fixup
@@ -1986,6 +2007,7 @@ extension RepositoryStore {
                 title: "\(verb) \(commit.shortHash) into Its Parent?",
                 explanation: explanation + " The commits after it on \(headName) are rewritten.",
                 action: verb, label: "\(keepingMessage ? "Squashing" : "Fixing up") \(commit.shortHash)",
+                stat: "fold",
                 warning: pushedWarning(rewriting: [commit.hash, parent]))
     }
 
@@ -1997,7 +2019,7 @@ extension RepositoryStore {
                 explanation: "“\(commit.subject)” and its changes are taken out of \(headName). "
                     + "The commits after it are rewritten.",
                 action: "Delete", destructive: true,
-                label: "Deleting \(commit.shortHash)", warning: pushedWarning(rewritingFrom: commit))
+                label: "Deleting \(commit.shortHash)", stat: "delete_commit", warning: pushedWarning(rewritingFrom: commit))
     }
 
     /// Rewrites HEAD's commits from `hash` on, with `target` changed to
@@ -2014,10 +2036,11 @@ extension RepositoryStore {
         destructive: Bool = false,
         asks: Bool = true,
         label: String,
+        stat: String? = nil,
         warning: String?
     ) {
         confirmIfNeeded(title, message: explanation, action: action, destructive: destructive, always: asks, warning: warning) {
-            self.mutateStoppable(label) { root in
+            self.mutateStoppable(label, stat: stat) { root in
                 var plan = try await self.client.rebasePlan(at: root, from: hash, warning: nil)
                 guard plan.set(target.hash, to: targetAction, message: newMessage) else {
                     throw GitOperationError(
@@ -2070,7 +2093,7 @@ extension RepositoryStore {
     func runRebase(_ plan: RebasePlan) {
         let count = plan.steps.count
         confirmIfNeeded("Rewrite \(count) Commit\(count == 1 ? "" : "s")?", action: "Rewrite") {
-            self.mutateStoppable("Rewriting \(count) commit\(count == 1 ? "" : "s")") { root in
+            self.mutateStoppable("Rewriting \(count) commit\(count == 1 ? "" : "s")", stat: "rebase") { root in
                 try await self.client.rewrite(at: root, plan: plan)
             }
         }
@@ -2084,7 +2107,7 @@ extension RepositoryStore {
             action: "Merge",
             always: true
         ) {
-            self.mutateStoppable("Merging \(reference.name)") { root in
+            self.mutateStoppable("Merging \(reference.name)", stat: "merge") { root in
                 try await self.client.merge(at: root, reference: reference)
             }
         }
@@ -2099,7 +2122,7 @@ extension RepositoryStore {
             always: true,
             warning: pushedWarning(rebasingOnto: reference)
         ) {
-            self.mutateStoppable("Rebasing \(self.headName) onto \(reference.name)") { root in
+            self.mutateStoppable("Rebasing \(self.headName) onto \(reference.name)", stat: "rebase") { root in
                 try await self.client.rebase(at: root, onto: reference)
             }
         }
@@ -2111,7 +2134,7 @@ extension RepositoryStore {
             errorMessage = "Resolve the conflicts first, then continue the \(operation.noun)."
             return
         }
-        mutateStoppable("Continuing the \(operation.noun)") { root in
+        mutateStoppable("Continuing the \(operation.noun)", stat: "continue_operation") { root in
             try await self.client.continueOperation(at: root, operation)
         }
     }
@@ -2125,7 +2148,7 @@ extension RepositoryStore {
             destructive: true,
             always: true
         ) {
-            self.mutateStoppable("Skipping a commit") { root in
+            self.mutateStoppable("Skipping a commit", stat: "skip_operation") { root in
                 try await self.client.skipOperation(at: root, operation)
             }
         }
@@ -2141,7 +2164,7 @@ extension RepositoryStore {
             destructive: true,
             always: true
         ) {
-            self.mutate("Aborting the \(operation.noun)") { root in
+            self.mutate("Aborting the \(operation.noun)", stat: "abort_operation") { root in
                 try await self.client.abortOperation(at: root, operation)
             }
         }
@@ -2169,6 +2192,7 @@ extension RepositoryStore {
             switch result {
             case let .success(value):
                 made = value
+                UsageTracker.shared.recordFeature(category: "git", source: "ui", name: "worktree_create", project: made.path)
             case let .failure(error):
                 throw GitOperationError(command: "git worktree add", message: AgentzCore.errorMessage(error))
             }

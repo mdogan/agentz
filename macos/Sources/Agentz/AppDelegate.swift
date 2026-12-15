@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private(set) var keyBindings: KeyBindings?
     private var notesWindow: NotesWindowController?
     private var mailboxWindow: MailboxWindowController?
+    private var statsWindow: StatsWindowController?
     private var noteWindow: NoteWindowController?
     /// All Actions and Go to Session.
     private let palette = PaletteSheet()
@@ -79,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         if let issue = bookmarks.problem { problem = problem ?? issue }
         let workspace = Workspace(projectDir: isDirectory(dir) ? dir : NSHomeDirectory(), notes: notes, bookmarks: bookmarks)
         self.workspace = workspace
+        UsageTracker.shared.currentProject = { [weak workspace] in workspace?.shownFolder ?? "" }
         let look = Look.shared
         self.look = look
         let quick = QuickTerminal(settings: GhosttyApp.quickTerminal, look: look)
@@ -333,7 +335,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             keyBindings.setProblem(id, problem)
             return problem
         }
-        hotKey = HotKey(trigger) { [weak quick] in quick?.toggle() }
+        hotKey = HotKey(trigger) { [weak quick] in
+            UsageTracker.shared.recordFeature(category: "quick_terminal", source: "hotkey", name: "toggle_quick_terminal")
+            quick?.toggle()
+        }
         let problem = hotKey == nil ? "The quick terminal's key \(trigger.description) could not be set up." : nil
         keyBindings.setProblem(id, problem)
         return problem
@@ -373,7 +378,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// Settings or Help › Keyboard Shortcuts, when in front: ⌘W closes it.
     private var keyPanelWindow: NSWindow? {
-        [settingsWindow?.window, shortcutsWindow?.window, mailboxWindow?.window].compactMap { $0 }.first { $0.isKeyWindow }
+        [settingsWindow?.window, shortcutsWindow?.window, mailboxWindow?.window, statsWindow?.window].compactMap { $0 }.first { $0.isKeyWindow }
     }
 
     @objc func notificationSettings(_: Any?) {
@@ -436,6 +441,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     func applicationWillTerminate(_: Notification) {
         tickTimer?.invalidate()
+        UsageTracker.shared.flushSync()
         workspace?.keepTabs = nil
         workspace?.sleepBlocker.setWorking(false)
         workspace?.mailbox.shutdown()
@@ -485,6 +491,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func showMailbox(_: Any?) {
         if mailboxWindow == nil { mailboxWindow = MailboxWindowController() }
         mailboxWindow?.show()
+    }
+
+    /// Usage stats: active agent/shell/git time and feature usage, in their own window.
+    @objc func showUsageStats(_: Any?) {
+        if statsWindow == nil { statsWindow = StatsWindowController() }
+        statsWindow?.show()
     }
 
     @objc func showAllNotes(_: Any?) {
@@ -1122,6 +1134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         let view = submenu(main, "View")
         add(view, "All Actions…", #selector(showCommandPalette(_:)), "P")
         add(view, "All Notes", #selector(showAllNotes(_:)), "M")
+        add(view, "Usage Stats", #selector(showUsageStats(_:)))
         view.addItem(.separator())
         add(view, "Go to Session List", #selector(focusList(_:)), "l")
         add(view, "Go to Terminal", #selector(focusTerminal(_:)), "j")

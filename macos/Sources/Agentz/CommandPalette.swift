@@ -61,6 +61,8 @@ struct PaletteCommand: Identifiable {
         } else if let validator = target as? NSUserInterfaceValidations {
             guard validator.validateUserInterfaceItem(item) else { return false }
         }
+        AgentzApplication.pendingActionSource = "palette"
+        defer { AgentzApplication.pendingActionSource = nil }
         return NSApp.sendAction(action, to: target, from: item)
     }
 }

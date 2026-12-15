@@ -26,6 +26,7 @@ mod procs;
 mod project;
 mod sessions;
 mod state;
+mod stats;
 mod turns;
 mod usage;
 mod worktree;
@@ -35,6 +36,7 @@ use models::ModelChoice;
 use procs::{Leftover, RunningElsewhere};
 use sessions::{Agent, Session, SessionKey};
 use state::SavedState;
+use stats::{StatsBatch, StatsSummary};
 use turns::{TerminalSignal, TurnUpdate};
 use usage::Limits;
 use worktree::{Branch, Cleanup, NewWorktree, Worktree};
@@ -841,4 +843,42 @@ pub fn mailbox_tab_id_in_use(tab_id: String, app_pid: u32) -> bool {
 #[uniffi::export]
 pub fn configure_messaging_skill(action: String) -> Result<String, CoreError> {
     Ok(mailbox::configure_messaging_skill(&action)?)
+}
+
+// ---------- usage stats ----------
+
+/// Default usage stats SQLite path (`~/Library/Application Support/Agentz/stats.db`,
+/// or `$AGENTZ_STATS_DB`).
+#[uniffi::export]
+pub fn stats_default_path() -> Option<PathBuf> {
+    stats::default_db_path()
+}
+
+/// Persists a batch of daily activity and feature deltas in one transaction.
+#[uniffi::export]
+pub fn stats_record_batch(db_path: Option<PathBuf>, batch: StatsBatch) -> Result<(), CoreError> {
+    Ok(stats::record_batch(db_path.as_deref(), &batch)?)
+}
+
+/// Best-effort single feature event for CLI subcommands (`agentz msg`).
+#[uniffi::export]
+pub fn stats_record_cli_feature(category: String, name: String, project: Option<PathBuf>) {
+    stats::record_cli_feature(&category, &name, project.as_deref());
+}
+
+/// Reads aggregated usage stats for an optional local date range (`YYYY-MM-DD`)
+/// and optional project path.
+#[uniffi::export]
+pub fn stats_summary(
+    db_path: Option<PathBuf>,
+    from_day: Option<String>,
+    to_day: Option<String>,
+    project: Option<String>,
+) -> Result<StatsSummary, CoreError> {
+    Ok(stats::summary(
+        db_path.as_deref(),
+        from_day.as_deref(),
+        to_day.as_deref(),
+        project.as_deref(),
+    )?)
 }

@@ -371,6 +371,7 @@ struct NewWorktreeView: View {
             working = false
             switch result {
             case let .success(made):
+                UsageTracker.shared.recordFeature(category: "popup", source: "ui", name: "worktree_create", project: made.path)
                 created(made)
                 close()
             case let .failure(e):
@@ -518,7 +519,11 @@ struct CleanupWorktreesView: View {
                 }
             }.value
             working = false
-            done(paths.count - problems.count, problems)
+            let removedCount = paths.count - problems.count
+            if removedCount > 0 {
+                UsageTracker.shared.recordFeature(category: "popup", source: "ui", name: "worktree_cleanup", project: dir, count: UInt64(removedCount))
+            }
+            done(removedCount, problems)
             if problems.isEmpty {
                 dismiss()
             } else {

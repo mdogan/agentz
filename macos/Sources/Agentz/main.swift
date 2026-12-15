@@ -70,7 +70,7 @@ if isatty(STDIN_FILENO) != 0, bundle.pathExtension == "app", !args.contains("--p
 }
 
 MainActor.assumeIsolated {
-    let app = NSApplication.shared
+    let app = AgentzApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate
     app.setActivationPolicy(.regular)

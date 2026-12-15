@@ -1,0 +1,640 @@
+import AgentzCore
+import AppKit
+import Charts
+import SwiftUI
+
+enum StatsPeriod: String, CaseIterable, Identifiable {
+    case today
+    case week
+    case month
+    case all
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .today: "Today"
+        case .week: "7 Days"
+        case .month: "30 Days"
+        case .all: "All Time"
+        }
+    }
+
+    func dateRange(now: Date = Date(), calendar: Calendar = .current) -> (from: String?, to: String?) {
+        let today = UsageDay.string(for: now, calendar: calendar)
+        switch self {
+        case .today: return (today, today)
+        case .week: return (UsageDay.daysAgo(6, from: now, calendar: calendar), today)
+        case .month: return (UsageDay.daysAgo(29, from: now, calendar: calendar), today)
+        case .all: return (nil, nil)
+        }
+    }
+}
+
+enum StatsSectionTab: String, CaseIterable, Identifiable {
+    case time
+    case features
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .time: "Time & Agents"
+        case .features: "Features"
+        }
+    }
+}
+
+enum StatsChartMetric: String, CaseIterable, Identifiable {
+    case agentBusy
+    case focused
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .agentBusy: "Agent Run Time"
+        case .focused: "Focus Time"
+        }
+    }
+}
+
+@MainActor @Observable
+final class StatsViewerStore {
+    var period: StatsPeriod = .week {
+        didSet { if oldValue != period { reload() } }
+    }
+
+    /// Nil means all projects.
+    var selectedProject: String? = nil {
+        didSet { if oldValue != selectedProject { reload() } }
+    }
+
+    private(set) var summary = StatsSummary(
+        dailyActivity: [],
+        kindTotals: [],
+        features: [],
+        projects: [],
+        activeDays: 0,
+        firstDay: nil,
+        lastDay: nil
+    )
+    private(set) var error: String?
+    private(set) var loadedAt: Date?
+
+    private static let refreshInterval: TimeInterval = 15
+
+    @ObservationIgnored private var timer: Timer?
+    @ObservationIgnored private var loading = false
+    @ObservationIgnored private let queue = DispatchQueue(label: "io.dogan.agentz.stats-viewer", qos: .utility)
+
+    func start() {
+        guard timer == nil else { return }
+        reload()
+        let timer = Timer(timeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reload() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    func reload() {
+        guard !loading else { return }
+        guard UsageTracker.shared.enabled else { return }
+        loading = true
+        UsageTracker.shared.flushSync()
+        let range = period.dateRange()
+        let project = selectedProject
+        let dbPath = UsageTracker.shared.dbPath
+        queue.async { [weak self] in
+            let result = Result { try statsSummary(dbPath, range.from, range.to, project) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                loading = false
+                loadedAt = Date()
+                switch result {
+                case let .success(loaded):
+                    summary = loaded
+                    if let current = selectedProject, !loaded.projects.contains(current) {
+                        selectedProject = nil
+                    }
+                    error = nil
+                case let .failure(failure):
+                    error = errorMessage(failure)
+                }
+            }
+        }
+    }
+}
+
+struct StatsView: View {
+    @Bindable var store: StatsViewerStore
+    private let look = Look.shared
+
+    @State private var section: StatsSectionTab = .time
+    @State private var chartMetric: StatsChartMetric = .agentBusy
+    @State private var selectedCategory: String? = nil
+
+    private static let allKinds: [Agent] = [.claude, .codex, .antigravity, .shell, .git]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            header
+            Divider()
+            if let error = store.error {
+                errorBanner(error)
+                Divider()
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    switch section {
+                    case .time:
+                        timeSection
+                    case .features:
+                        featuresSection
+                    }
+                }
+                .padding(20)
+            }
+        }
+        .frame(minWidth: 760, minHeight: 500)
+        .background(look.background)
+    }
+
+    // MARK: - Header
+
+    private var header: some View {
+        HStack(spacing: 12) {
+            Picker("", selection: $section) {
+                ForEach(StatsSectionTab.allCases) { tab in
+                    Text(tab.title).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 240)
+
+            Spacer()
+
+            Picker("Project", selection: $store.selectedProject) {
+                Text("All Projects").tag(String?.none)
+                if !store.summary.projects.isEmpty {
+                    Divider()
+                    ForEach(store.summary.projects, id: \.self) { project in
+                        Text(baseName(project)).tag(Optional(project))
+                    }
+                }
+            }
+            .labelsHidden()
+            .frame(maxWidth: 180)
+            .help(store.selectedProject.map(tilde) ?? "Filter stats by project")
+
+            Picker("Period", selection: $store.period) {
+                ForEach(StatsPeriod.allCases) { period in
+                    Text(period.title).tag(period)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 250)
+
+            Button {
+                store.reload()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .buttonStyle(.borderless)
+            .help("Refresh usage stats")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .background(look.sidebar)
+    }
+
+    private func errorBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(look.red)
+            Text(message)
+                .font(.system(size: 12))
+                .foregroundStyle(look.text)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(look.red.opacity(0.12))
+    }
+
+    // MARK: - Time & Agents Section
+
+    private var timeSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            summaryCards
+            dailyChartCard
+            kindBreakdownCard
+        }
+    }
+
+    private var agentBusyTotal: Double {
+        store.summary.kindTotals
+            .filter { $0.kind.isAgent }
+            .reduce(0) { $0 + $1.busySecs }
+    }
+
+    private var totalFocusedSecs: Double {
+        store.summary.kindTotals.reduce(0) { $0 + $1.focusedSecs }
+    }
+
+    private var agentBusySpans: UInt64 {
+        store.summary.kindTotals
+            .filter { $0.kind.isAgent }
+            .reduce(0) { $0 + $1.busySpans }
+    }
+
+    private var summaryCards: some View {
+        HStack(spacing: 12) {
+            statCard(
+                title: "Agent Run Time",
+                value: formatDuration(agentBusyTotal),
+                subtitle: "agent-time (parallel agents sum)"
+            )
+            statCard(
+                title: "Focus Time",
+                value: formatDuration(totalFocusedSecs),
+                subtitle: "single active pane"
+            )
+            statCard(
+                title: "Working Spans",
+                value: "\(agentBusySpans)",
+                subtitle: "agent idle → busy periods"
+            )
+            statCard(
+                title: "Active Days",
+                value: "\(store.summary.activeDays)",
+                subtitle: activeDaysSubtitle
+            )
+        }
+    }
+
+    private var activeDaysSubtitle: String {
+        if let first = store.summary.firstDay, let last = store.summary.lastDay {
+            return first == last ? shortDay(first) : "\(shortDay(first)) – \(shortDay(last))"
+        }
+        return "in selected period"
+    }
+
+    private func statCard(title: String, value: String, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(look.secondary)
+            Text(value)
+                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                .foregroundStyle(look.text)
+                .monospacedDigit()
+            Text(subtitle)
+                .font(.system(size: 10.5))
+                .foregroundStyle(look.secondary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+    }
+
+    private struct ChartPoint: Identifiable {
+        let day: String
+        let kind: Agent
+        let minutes: Double
+        var id: String { "\(day)-\(kind.name)" }
+    }
+
+    private var chartPoints: [ChartPoint] {
+        store.summary.dailyActivity.compactMap { row -> ChartPoint? in
+            let secs: Double = switch chartMetric {
+            case .agentBusy:
+                row.kind.isAgent ? row.busySecs : 0
+            case .focused:
+                row.focusedSecs
+            }
+            guard secs > 0 else { return nil }
+            return ChartPoint(day: row.day, kind: row.kind, minutes: secs / 60.0)
+        }
+    }
+
+    private var dailyChartCard: some View {
+        let points = chartPoints
+        let legendKinds: [Agent] = chartMetric == .agentBusy ? Agent.agents : Self.allKinds
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Daily Activity")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(look.text)
+                Spacer()
+                Picker("", selection: $chartMetric) {
+                    ForEach(StatsChartMetric.allCases) { metric in
+                        Text(metric.title).tag(metric)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+            }
+
+            if points.isEmpty {
+                emptyBox("No activity recorded in this range yet.")
+                    .frame(height: 180)
+            } else {
+                Chart(points) { point in
+                    BarMark(
+                        x: .value("Day", shortDay(point.day)),
+                        y: .value("Minutes", point.minutes)
+                    )
+                    .foregroundStyle(by: .value("Kind", point.kind.displayName))
+                }
+                .chartForegroundStyleScale(
+                    domain: legendKinds.map(\.displayName),
+                    range: legendKinds.map { look.color(for: $0) }
+                )
+                .chartYAxisLabel("Minutes")
+                .chartLegend(position: .bottom, spacing: 12)
+                .frame(height: 210)
+            }
+        }
+        .padding(14)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+    }
+
+    private var kindBreakdownCard: some View {
+        let byKind = Dictionary(uniqueKeysWithValues: store.summary.kindTotals.map { ($0.kind, $0) })
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Breakdown by Agent & Tool")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(look.text)
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Feature")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Run / Command Time")
+                        .frame(width: 140, alignment: .trailing)
+                    Text("Focus Time")
+                        .frame(width: 120, alignment: .trailing)
+                    Text("Busy Spans")
+                        .frame(width: 90, alignment: .trailing)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(look.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+
+                Divider()
+
+                ForEach(Self.allKinds, id: \.self) { kind in
+                    let row = byKind[kind]
+                    let busySecs = row?.busySecs ?? 0
+                    let focusedSecs = row?.focusedSecs ?? 0
+                    let spans = row?.busySpans ?? 0
+                    HStack {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(look.color(for: kind))
+                                .frame(width: 8, height: 8)
+                            Text(kind.displayName)
+                                .foregroundStyle(look.text)
+                            if kind == .shell {
+                                Text("(foreground jobs)")
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(look.secondary)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(kind == .git ? "—" : formatDurationOrDash(busySecs))
+                            .monospacedDigit()
+                            .foregroundStyle(busySecs > 0 ? look.text : look.secondary)
+                            .frame(width: 140, alignment: .trailing)
+
+                        Text(formatDurationOrDash(focusedSecs))
+                            .monospacedDigit()
+                            .foregroundStyle(focusedSecs > 0 ? look.text : look.secondary)
+                            .frame(width: 120, alignment: .trailing)
+
+                        Text(kind == .git || spans == 0 ? "—" : "\(spans)")
+                            .monospacedDigit()
+                            .foregroundStyle(spans > 0 ? look.text : look.secondary)
+                            .frame(width: 90, alignment: .trailing)
+                    }
+                    .font(.system(size: 12.5))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+
+                    if kind != Self.allKinds.last {
+                        Divider().opacity(0.6)
+                    }
+                }
+            }
+            .background(look.background.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(look.divider))
+        }
+        .padding(14)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+    }
+
+    // MARK: - Features Section
+
+    private var availableCategories: [String] {
+        let order = ["menu", "session", "git", "popup", "mailbox", "quick_terminal"]
+        let present = Set(store.summary.features.map(\.category))
+        let known = order.filter { present.contains($0) }
+        let rest = present.subtracting(order).sorted()
+        return known + rest
+    }
+
+    private var visibleFeatures: [FeatureStat] {
+        guard let selectedCategory else { return store.summary.features }
+        return store.summary.features.filter { $0.category == selectedCategory }
+    }
+
+    private var featuresSection: some View {
+        let items = visibleFeatures
+        let maxCount = max(items.first?.count ?? 1, 1)
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 6) {
+                categoryChip(title: "All", value: nil)
+                ForEach(availableCategories, id: \.self) { category in
+                    categoryChip(title: UsageLabels.categoryTitle(category), value: category)
+                }
+                Spacer()
+                let total = items.reduce(UInt64(0)) { $0 + $1.count }
+                Text("\(total) total actions")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(look.secondary)
+            }
+
+            if items.isEmpty {
+                emptyBox("No feature usage recorded in this range yet.")
+                    .frame(height: 220)
+            } else {
+                VStack(spacing: 0) {
+                    ForEach(Array(items.enumerated()), id: \.offset) { index, stat in
+                        featureRow(stat, maxCount: maxCount)
+                        if index + 1 < items.count {
+                            Divider().opacity(0.6)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+                .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+            }
+        }
+    }
+
+    private func categoryChip(title: String, value: String?) -> some View {
+        let active = selectedCategory == value
+        return Button {
+            selectedCategory = value
+        } label: {
+            Text(title)
+                .font(.system(size: 11.5, weight: active ? .semibold : .regular))
+                .foregroundStyle(active ? look.text : look.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(
+                    active ? look.selection : look.sidebar,
+                    in: RoundedRectangle(cornerRadius: 6)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(active ? look.accent.opacity(0.6) : look.divider)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func featureRow(_ stat: FeatureStat, maxCount: UInt64) -> some View {
+        let ratio = CGFloat(stat.count) / CGFloat(maxCount)
+        let sourceSummary = stat.sources
+            .map { "\(UsageLabels.sourceTitle($0.source)) \($0.count)" }
+            .joined(separator: " · ")
+        return HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(UsageLabels.featureTitle(stat.name))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(look.text)
+                    Text(UsageLabels.categoryTitle(stat.category))
+                        .font(.system(size: 10))
+                        .foregroundStyle(look.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(look.fieldBackground, in: RoundedRectangle(cornerRadius: 4))
+                }
+                if !sourceSummary.isEmpty {
+                    Text(sourceSummary)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(look.secondary)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            GeometryReader { geo in
+                ZStack(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(look.fieldBackground)
+                    RoundedRectangle(cornerRadius: 3)
+                        .fill(look.accent.opacity(0.75))
+                        .frame(width: max(4, geo.size.width * ratio))
+                }
+            }
+            .frame(width: 140, height: 8)
+
+            Text("\(stat.count)")
+                .font(.system(size: 12.5, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(look.text)
+                .frame(width: 48, alignment: .trailing)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    // MARK: - Formatting helpers
+
+    private func emptyBox(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 12.5))
+            .foregroundStyle(look.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(look.background.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func formatDuration(_ secs: Double) -> String {
+        secs < 1 ? "0s" : elapsed(secs)
+    }
+
+    private func formatDurationOrDash(_ secs: Double) -> String {
+        secs < 1 ? "—" : elapsed(secs)
+    }
+
+    private static let isoDayParser: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd"
+        return f
+    }()
+
+    private static let shortDayFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM d"
+        return f
+    }()
+
+    private func shortDay(_ iso: String) -> String {
+        guard let date = Self.isoDayParser.date(from: iso) else { return iso }
+        return Self.shortDayFormatter.string(from: date)
+    }
+}
+
+@MainActor
+final class StatsWindowController: NSWindowController, NSWindowDelegate {
+    private let store = StatsViewerStore()
+
+    init() {
+        let content = NSHostingController(rootView: StatsView(store: store).lookWindowStyle())
+        content.sizingOptions = []
+        let window = NSWindow(contentViewController: content)
+        window.title = "Usage Stats"
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        window.setContentSize(NSSize(width: 880, height: 640))
+        window.setFrameAutosaveName("agentz.stats")
+        window.isReleasedWhenClosed = false
+        window.tabbingMode = .disallowed
+        super.init(window: window)
+        window.delegate = self
+        window.center()
+    }
+
+    func show() {
+        store.start()
+        showWindow(nil)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_: Notification) {
+        store.stop()
+    }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError() }
+}

@@ -928,6 +928,7 @@ final class Workspace {
         for r in tabs {
             if updateTurn(r, present: present) { cwdChanged = true }
         }
+        UsageTracker.shared.tick(tabs: tabs, activeTab: activeTab, present: present)
         let rowChanged = tabs.contains { r in
             (r.key.agent == .shell && r.linked == nil || r.key.agent == .git)
                 && tabRows.contains { $0.key == r.key && ($0.title != r.title || $0.git != r.git?.status) }
@@ -1478,6 +1479,7 @@ final class Workspace {
         if mode == .fork {
             // A new session. The original, and a tab of ours it had, stay as
             // they are.
+            UsageTracker.shared.recordFeature(category: "session", source: "app", name: "fork_\(key.agent.name)", project: cwd)
             startFromActiveShell(.claude, resume: key.id, fork: true, cwd: cwd, title: title, in: windowID)
             return
         }
@@ -1485,6 +1487,12 @@ final class Workspace {
         tabs.removeAll { $0.shows(key) && !$0.isRunning }
         // A Codex or Antigravity session that never got its id starts fresh.
         let resume = key.id.hasPrefix("new-") || key.agent == .shell ? nil : key.id
+        UsageTracker.shared.recordFeature(
+            category: "session",
+            source: "app",
+            name: resume == nil ? "start_\(key.agent.name)" : "resume_\(key.agent.name)",
+            project: cwd
+        )
         startFromActiveShell(key.agent, resume: resume, cwd: cwd, title: title, in: windowID)
     }
 
@@ -1781,10 +1789,12 @@ final class Workspace {
     /// and a split on screen stays as it is.
     func newSession(_ agent: Agent, cwd: String, inPlaceOfShell: Bool = false, in windowID: UUID? = nil) {
         if agent == .git {
+            UsageTracker.shared.recordFeature(category: "session", source: "app", name: "start_git", project: cwd)
             openGit(cwd)
             return
         }
         guard checkFolder(cwd) else { return }
+        UsageTracker.shared.recordFeature(category: "session", source: "app", name: "start_\(agent.name)", project: cwd)
         if inPlaceOfShell, agent != .shell, activeIdleShell(in: windowID) != nil {
             startFromActiveShell(agent, resume: nil, cwd: cwd, title: newTitle(agent), in: windowID)
             return

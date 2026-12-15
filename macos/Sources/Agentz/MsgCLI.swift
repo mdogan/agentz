@@ -164,6 +164,7 @@ private func cmdRead(_ args: [String]) throws {
         }
         return
     }
+    statsRecordCliFeature("mailbox", "mailbox_read", repoKey(cwd))
     if asJSON {
         printJSON([
             "peer": peerDict(peer),
@@ -239,15 +240,17 @@ private func cmdSend(_ args: [String]) throws {
     let body = try readMessageBody(messageParts)
     let cwd = FileManager.default.currentDirectoryPath
     let caller = ProcessInfo.processInfo.environment[mailboxTabIdEnv()]
+    let repo = repoKey(cwd)
     let result = try mailboxSend(
         target,
         body,
         caller,
         nil,
-        repoKey(cwd),
+        repo,
         replyTo,
         mailboxMaxHops()
     )
+    statsRecordCliFeature("mailbox", "mailbox_send", repo)
 
     var reply: MailboxMessage?
     if let waitSecs, !result.hopLimitReached {
@@ -387,11 +390,13 @@ private func cmdBoard(_ args: [String]) throws {
         }
         i += 1
     }
-    let resolvedChannel = channel ?? "repo:\(repoKey(FileManager.default.currentDirectoryPath))"
+    let cwd = FileManager.default.currentDirectoryPath
+    let resolvedChannel = channel ?? "repo:\(repoKey(cwd))"
     if mode == "post" {
         let body = try readMessageBody(parts)
         let caller = ProcessInfo.processInfo.environment[mailboxTabIdEnv()]
         let msg = try mailboxPostBoard(resolvedChannel, caller, nil, body)
+        statsRecordCliFeature("mailbox", "mailbox_board_post", repoKey(cwd))
         if asJSON {
             printJSON(messageDict(msg))
         } else {
