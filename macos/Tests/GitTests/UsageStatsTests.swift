@@ -531,4 +531,69 @@ struct UsageStatsTests {
         #expect(StatsPeriod.month.dateRange(now: now, calendar: cal) == ("2026-11-16", "2026-12-15"))
         #expect(StatsPeriod.all.dateRange(now: now, calendar: cal) == (nil, nil))
     }
+
+    @Test
+    func failedTokenSyncKeepsSummaryAndShowsWarningUntilASyncWorks() async {
+        struct SyncError: Error {}
+        final class FlakySync: @unchecked Sendable {
+            private let lock = NSLock()
+            private var failing = true
+
+            func sync() throws {
+                lock.lock()
+                defer { lock.unlock() }
+                if failing { throw SyncError() }
+            }
+
+            func setFailing(_ value: Bool) {
+                lock.lock()
+                failing = value
+                lock.unlock()
+            }
+        }
+
+        let flaky = FlakySync()
+        let tracker = UsageTracker(enabled: true, flushInterval: 999, writer: { _, _ in })
+        let store = StatsViewerStore(tracker: tracker, tokenSyncer: { _ in try flaky.sync() }) { _, _, _, _ in
+            StatsSummary(
+                dailyActivity: [],
+                kindTotals: [],
+                features: [],
+                dailyTokens: [],
+                agentTokenTotals: [],
+                modelTokenTotals: [],
+                projects: [],
+                activeDays: 3,
+                firstDay: nil,
+                lastDay: nil
+            )
+        }
+        func waitForLoad(after previous: Date?) async {
+            for _ in 0 ..< 200 where store.loadedAt == previous {
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+
+        // The sync fails, but the summary still loads, with a warning.
+        store.reload(syncTokens: true)
+        await waitForLoad(after: nil)
+        #expect(store.summary.activeDays == 3)
+        #expect(store.error == nil)
+        #expect(store.syncWarning != nil)
+
+        // A reload without a sync keeps the warning.
+        let firstLoad = store.loadedAt
+        store.reload(syncTokens: false)
+        await waitForLoad(after: firstLoad)
+        #expect(store.loadedAt != firstLoad)
+        #expect(store.syncWarning != nil)
+
+        // A sync that works clears it.
+        flaky.setFailing(false)
+        let secondLoad = store.loadedAt
+        store.reload(syncTokens: true)
+        await waitForLoad(after: secondLoad)
+        #expect(store.loadedAt != secondLoad)
+        #expect(store.syncWarning == nil)
+    }
 }

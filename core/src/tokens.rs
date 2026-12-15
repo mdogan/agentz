@@ -10,16 +10,25 @@
 //! Codex uncached input is `input_tokens.saturating_sub(cached_input_tokens)`.
 //! Claude reports `input_tokens`, `cache_read_input_tokens`, and
 //! `cache_creation_input_tokens` separately.
+//!
+//! Transcripts only grow, so parsing is incremental: each parse continues at
+//! the byte offset where the last one stopped, with the parser state saved
+//! then ([`ParseState`]). If the file no longer ends the same way at that
+//! offset (it was cut down or rewritten), parsing starts again from byte 0.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use crate::sessions::{self, Agent};
+
+/// Bytes kept from just before the parsed offset. A later parse compares them
+/// with the file to tell an append (continue) from a rewrite (start over).
+pub const TAIL_LEN: usize = 128;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParsedTokenEvent {
@@ -33,15 +42,50 @@ pub struct ParsedTokenEvent {
     pub output_tokens: u64,
 }
 
+impl ParsedTokenEvent {
+    fn total(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cached_input_tokens)
+            .saturating_add(self.cache_write_tokens)
+            .saturating_add(self.output_tokens)
+    }
+}
+
+/// Where a parse stopped, saved so the next one can continue from there.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParseState {
+    /// Bytes parsed so far; always the end of a complete line.
+    pub offset: u64,
+    /// Complete lines parsed so far (for line-based fallback event keys).
+    pub lines: u64,
+    /// First working directory found in the file (empty until found).
+    pub cwd: String,
+    /// Codex: model in effect at `offset` (empty = unknown).
+    pub model: String,
+    /// Codex: last cumulative `total_token_usage` before `offset`.
+    pub prev_total: Option<(u64, u64, u64)>,
+    /// Codex: the file's first cumulative `total_token_usage`, shared by a
+    /// session and every fork copied from it (part of the event key).
+    pub first_total: Option<(u64, u64, u64)>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ParsedTokenFile {
     pub source_path: String,
-    pub len: u64,
-    pub mtime_secs: i64,
-    pub mtime_nanos: u32,
-    pub cwd: String,
+    pub stamp: FileStamp,
+    /// State after this parse.
+    pub state: ParseState,
+    /// The last [`TAIL_LEN`] bytes before `state.offset`.
+    pub tail: Vec<u8>,
+    /// True when parsing started at byte 0, so rows from earlier parses of
+    /// this file are stale and must be dropped.
+    pub reset: bool,
+    /// Events found in the newly parsed lines only.
     pub events: Vec<ParsedTokenEvent>,
 }
+
+/// What an earlier parse saved: its state and the bytes before its offset.
+pub type Resume<'a> = (&'a ParseState, &'a [u8]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
@@ -90,21 +134,41 @@ fn walk_into(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Parses a Claude Code JSONL transcript, deduplicating streamed updates by
-/// `message.id` (keeping the latest/largest usage per message).
-pub fn parse_claude_file(
+/// True when `file` still holds `tail` just before `offset`, so it was only
+/// appended to since the parse that saved them.
+fn still_appended(file: &mut File, len: u64, offset: u64, tail: &[u8]) -> bool {
+    if offset == 0 {
+        return true;
+    }
+    if offset > len || tail.is_empty() || tail.len() as u64 > offset {
+        return false;
+    }
+    let mut buf = vec![0; tail.len()];
+    file.seek(SeekFrom::Start(offset - tail.len() as u64))
+        .is_ok()
+        && file.read_exact(&mut buf).is_ok()
+        && buf == tail
+}
+
+/// Reads the complete lines of `path` after `resume` (or from byte 0 when
+/// the file was rewritten or there is nothing to resume) and hands each valid
+/// UTF-8 line to `on_line` with its 1-based line number.
+/// Returns the new state, the new tail, and whether it started at byte 0.
+fn scan_lines(
     path: &Path,
-    stamp: FileStamp,
-    fallback_day: &str,
-    day_fn: &impl Fn(SystemTime) -> String,
-) -> Option<ParsedTokenFile> {
-    let file = File::open(path).ok()?;
+    resume: Option<Resume<'_>>,
+    mut on_line: impl FnMut(&mut ParseState, u64, &str),
+) -> Option<(ParseState, Vec<u8>, bool)> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let resume = resume.filter(|&(state, tail)| still_appended(&mut file, len, state.offset, tail));
+    let (mut state, mut tail, reset) = match resume {
+        Some((state, tail)) => (state.clone(), tail.to_vec(), false),
+        None => (ParseState::default(), Vec::new(), true),
+    };
+    file.seek(SeekFrom::Start(state.offset)).ok()?;
     let mut reader = BufReader::new(file);
-    let source_path = path.to_string_lossy().into_owned();
-    let mut cwd = String::new();
-    let mut by_key: HashMap<String, ParsedTokenEvent> = HashMap::new();
     let mut buf = Vec::new();
-    let mut line_idx: usize = 0;
 
     loop {
         buf.clear();
@@ -114,60 +178,75 @@ pub fn parse_claude_file(
             // Abort on real I/O errors so the file is not stamped complete.
             Err(_) => return None,
         };
-        // Skip incomplete trailing line still being written.
-        if n == 0 || !buf.ends_with(b"\n") {
+        // Stop at an incomplete trailing line still being written; the next
+        // parse picks it up once it is complete.
+        if !buf.ends_with(b"\n") {
             break;
         }
-        line_idx += 1;
+        state.offset += n as u64;
+        state.lines += 1;
+        if n >= TAIL_LEN {
+            tail.clear();
+            tail.extend_from_slice(&buf[n - TAIL_LEN..]);
+        } else {
+            tail.extend_from_slice(&buf);
+            let excess = tail.len().saturating_sub(TAIL_LEN);
+            tail.drain(..excess);
+        }
         // Skip a single malformed non-UTF-8 record instead of truncating the rest of the file.
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
+        let line_no = state.lines;
+        on_line(&mut state, line_no, line);
+    }
+    Some((state, tail, reset))
+}
 
-        let needs_cwd = cwd.is_empty() && line.contains("\"cwd\"");
+/// Parses a Claude Code JSONL transcript, deduplicating streamed updates by
+/// `message.id` (keeping the latest/largest usage per message).
+pub fn parse_claude_file(
+    path: &Path,
+    stamp: FileStamp,
+    resume: Option<Resume<'_>>,
+    fallback_day: &str,
+    day_fn: &impl Fn(SystemTime) -> String,
+) -> Option<ParsedTokenFile> {
+    let source_path = path.to_string_lossy().into_owned();
+    let mut by_key: HashMap<String, ParsedTokenEvent> = HashMap::new();
+
+    let (state, tail, reset) = scan_lines(path, resume, |state, line_no, line| {
+        let needs_cwd = state.cwd.is_empty() && line.contains("\"cwd\"");
         let has_usage = line.contains("\"type\":\"assistant\"")
             && line.contains("\"usage\":{")
             && !line.contains("\"model\":\"<synthetic>\"");
         if !needs_cwd && !has_usage {
-            continue;
+            return;
         }
 
         let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
+            return;
         };
 
-        if cwd.is_empty()
+        if state.cwd.is_empty()
             && let Some(c) = v["cwd"].as_str().filter(|s| !s.is_empty())
         {
-            cwd = c.to_string();
+            state.cwd = c.to_string();
         }
 
         if !has_usage {
-            continue;
+            return;
         }
         if v["type"] != "assistant" || v["isApiErrorMessage"] == true {
-            continue;
+            return;
         }
         let msg = &v["message"];
         if msg["model"].as_str() == Some("<synthetic>") {
-            continue;
+            return;
         }
         let usage = &msg["usage"];
         if !usage.is_object() {
-            continue;
-        }
-
-        let input_tokens = usage["input_tokens"].as_u64().unwrap_or(0);
-        let cache_write_tokens = usage["cache_creation_input_tokens"].as_u64().unwrap_or(0);
-        let cached_input_tokens = usage["cache_read_input_tokens"].as_u64().unwrap_or(0);
-        let output_tokens = usage["output_tokens"].as_u64().unwrap_or(0);
-
-        let total = input_tokens
-            .saturating_add(cache_write_tokens)
-            .saturating_add(cached_input_tokens)
-            .saturating_add(output_tokens);
-        if total == 0 {
-            continue;
+            return;
         }
 
         let model = msg["model"]
@@ -186,44 +265,42 @@ pub fn parse_claude_file(
         } else if let Some(req_id) = v["requestId"].as_str().filter(|s| !s.is_empty()) {
             format!("claude:req:{req_id}")
         } else {
-            format!("claude:file:{source_path}:{line_idx}")
+            format!("claude:file:{source_path}:{line_no}")
         };
 
         let event = ParsedTokenEvent {
-            event_key: event_key.clone(),
+            event_key,
             day,
             agent: Agent::Claude,
             model,
-            input_tokens,
-            cached_input_tokens,
-            cache_write_tokens,
-            output_tokens,
+            input_tokens: usage["input_tokens"].as_u64().unwrap_or(0),
+            cached_input_tokens: usage["cache_read_input_tokens"].as_u64().unwrap_or(0),
+            cache_write_tokens: usage["cache_creation_input_tokens"].as_u64().unwrap_or(0),
+            output_tokens: usage["output_tokens"].as_u64().unwrap_or(0),
         };
+        if event.total() == 0 {
+            return;
+        }
 
-        match by_key.get_mut(&event_key) {
+        // Keep the final/larger streamed chunk for the same message ID.
+        match by_key.get_mut(&event.event_key) {
             Some(existing) => {
-                // Keep the final/larger streamed chunk for the same message ID.
-                let old_total = existing
-                    .input_tokens
-                    .saturating_add(existing.cache_write_tokens)
-                    .saturating_add(existing.cached_input_tokens)
-                    .saturating_add(existing.output_tokens);
-                if total >= old_total {
+                if event.total() >= existing.total() {
                     *existing = event;
                 }
             }
             None => {
-                by_key.insert(event_key, event);
+                by_key.insert(event.event_key.clone(), event);
             }
         }
-    }
+    })?;
 
     Some(ParsedTokenFile {
         source_path,
-        len: stamp.len,
-        mtime_secs: stamp.mtime_secs,
-        mtime_nanos: stamp.mtime_nanos,
-        cwd,
+        stamp,
+        state,
+        tail,
+        reset,
         events: by_key.into_values().collect(),
     })
 }
@@ -234,73 +311,50 @@ pub fn parse_claude_file(
 pub fn parse_codex_file(
     path: &Path,
     stamp: FileStamp,
+    resume: Option<Resume<'_>>,
     fallback_day: &str,
     day_fn: &impl Fn(SystemTime) -> String,
 ) -> Option<ParsedTokenFile> {
-    let file = File::open(path).ok()?;
-    let mut reader = BufReader::new(file);
     let source_path = path.to_string_lossy().into_owned();
-    let mut cwd = String::new();
-    let mut current_model = "unknown".to_string();
-    let mut prev_total: Option<(u64, u64, u64)> = None;
     let mut events = Vec::new();
-    let mut buf = Vec::new();
-    let mut line_idx: usize = 0;
 
-    loop {
-        buf.clear();
-        let n = match reader.read_until(b'\n', &mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            // Abort on real I/O errors so the file is not stamped complete.
-            Err(_) => return None,
-        };
-        // Skip incomplete trailing line still being written.
-        if n == 0 || !buf.ends_with(b"\n") {
-            break;
-        }
-        line_idx += 1;
-        // Skip a single malformed non-UTF-8 record instead of truncating the rest of the file.
-        let Ok(line) = std::str::from_utf8(&buf) else {
-            continue;
-        };
-
+    let (state, tail, reset) = scan_lines(path, resume, |state, line_no, line| {
         let is_meta = line.contains("\"session_meta\"");
         let is_turn_ctx = line.contains("\"turn_context\"");
         let is_settings = line.contains("\"thread_settings_applied\"");
         let is_tokens = line.contains("\"token_count\"");
         if !is_meta && !is_turn_ctx && !is_settings && !is_tokens {
-            continue;
+            return;
         }
 
         let Ok(v) = serde_json::from_str::<Value>(line) else {
-            continue;
+            return;
         };
         let payload = &v["payload"];
 
         if v["type"] == "session_meta" {
-            if cwd.is_empty()
+            if state.cwd.is_empty()
                 && let Some(c) = payload["cwd"].as_str().filter(|s| !s.is_empty())
             {
-                cwd = c.to_string();
+                state.cwd = c.to_string();
             }
-            continue;
+            return;
         }
 
         if v["type"] == "turn_context" {
-            if cwd.is_empty()
+            if state.cwd.is_empty()
                 && let Some(c) = payload["cwd"].as_str().filter(|s| !s.is_empty())
             {
-                cwd = c.to_string();
+                state.cwd = c.to_string();
             }
             if let Some(m) = payload["model"].as_str().filter(|s| !s.is_empty()) {
-                current_model = m.to_string();
+                state.model = m.to_string();
             }
-            continue;
+            return;
         }
 
         if v["type"] != "event_msg" {
-            continue;
+            return;
         }
 
         if payload["type"] == "thread_settings_applied" {
@@ -308,17 +362,17 @@ pub fn parse_codex_file(
                 .as_str()
                 .filter(|s| !s.is_empty())
             {
-                current_model = m.to_string();
+                state.model = m.to_string();
             }
-            continue;
+            return;
         }
 
         if payload["type"] != "token_count" {
-            continue;
+            return;
         }
         let info = &payload["info"];
         if !info.is_object() {
-            continue;
+            return;
         }
 
         let ts_str = v["timestamp"].as_str().filter(|s| !s.is_empty());
@@ -329,6 +383,15 @@ pub fn parse_codex_file(
 
         let total_obj = info.get("total_token_usage").filter(|u| u.is_object());
         let last_obj = info.get("last_token_usage").filter(|u| u.is_object());
+        let last_usage = || {
+            last_obj.map(|last| {
+                (
+                    last["input_tokens"].as_u64().unwrap_or(0),
+                    last["cached_input_tokens"].as_u64().unwrap_or(0),
+                    last["output_tokens"].as_u64().unwrap_or(0),
+                )
+            })
+        };
 
         let (raw_in, cached, out, event_key) = if let Some(tot) = total_obj {
             let tot_in = tot["input_tokens"].as_u64().unwrap_or(0);
@@ -337,89 +400,71 @@ pub fn parse_codex_file(
             let cur = (tot_in, tot_cached, tot_out);
 
             // Skip consecutive duplicate cumulative counts.
-            if prev_total == Some(cur) {
-                continue;
+            if state.prev_total == Some(cur) {
+                return;
             }
 
-            let (d_in, d_cached, d_out) = match prev_total {
+            let (d_in, d_cached, d_out) = match state.prev_total {
                 Some((p_in, p_cached, p_out))
                     if tot_in >= p_in && tot_cached >= p_cached && tot_out >= p_out =>
                 {
                     (tot_in - p_in, tot_cached - p_cached, tot_out - p_out)
                 }
-                None => {
-                    // On the first token_count of a session: for normal sessions
-                    // total == last; for forked sessions that didn't copy earlier
-                    // lines, last_token_usage holds only this call's delta.
-                    if let Some(last) = last_obj {
-                        (
-                            last["input_tokens"].as_u64().unwrap_or(0),
-                            last["cached_input_tokens"].as_u64().unwrap_or(0),
-                            last["output_tokens"].as_u64().unwrap_or(0),
-                        )
-                    } else {
-                        cur
-                    }
-                }
-                Some(_) => {
-                    // Counter reset mid-file: fall back to last_token_usage if present.
-                    if let Some(last) = last_obj {
-                        (
-                            last["input_tokens"].as_u64().unwrap_or(0),
-                            last["cached_input_tokens"].as_u64().unwrap_or(0),
-                            last["output_tokens"].as_u64().unwrap_or(0),
-                        )
-                    } else {
-                        cur
-                    }
-                }
+                // First token_count of a session: for normal sessions
+                // total == last; for forked sessions that didn't copy earlier
+                // lines, last_token_usage holds only this call's delta.
+                // Or a counter reset mid-file. Either way, prefer
+                // last_token_usage when present.
+                _ => last_usage().unwrap_or(cur),
             };
-            prev_total = Some(cur);
+            state.prev_total = Some(cur);
 
-            let key = if let Some(ts) = ts_str {
-                format!("codex:{ts}:{tot_in}:{tot_cached}:{tot_out}")
-            } else {
-                format!("codex:file:{source_path}:{line_idx}")
-            };
+            // Keyed by running totals, not the timestamp: a fork copies its
+            // parent's token_count lines, sometimes with new timestamps, but
+            // always with the same totals from the same first total.
+            let (f_in, f_cached, f_out) = *state.first_total.get_or_insert(cur);
+            let key = format!("codex:{f_in}:{f_cached}:{f_out}:{tot_in}:{tot_cached}:{tot_out}");
             (d_in, d_cached, d_out, key)
-        } else if let Some(last) = last_obj {
-            let l_in = last["input_tokens"].as_u64().unwrap_or(0);
-            let l_cached = last["cached_input_tokens"].as_u64().unwrap_or(0);
-            let l_out = last["output_tokens"].as_u64().unwrap_or(0);
+        } else if let Some((l_in, l_cached, l_out)) = last_usage() {
             let key = if let Some(ts) = ts_str {
-                format!("codex:last:{ts}:{l_in}:{l_cached}:{l_out}:{line_idx}")
+                format!("codex:last:{ts}:{l_in}:{l_cached}:{l_out}:{line_no}")
             } else {
-                format!("codex:file:{source_path}:{line_idx}")
+                format!("codex:file:{source_path}:{line_no}")
             };
             (l_in, l_cached, l_out, key)
         } else {
-            continue;
+            return;
         };
 
         // Codex's `input_tokens` already includes `cached_input_tokens`.
         let uncached_in = raw_in.saturating_sub(cached);
         if uncached_in == 0 && cached == 0 && out == 0 {
-            continue;
+            return;
         }
 
+        let model = if state.model.is_empty() {
+            "unknown".to_string()
+        } else {
+            state.model.clone()
+        };
         events.push(ParsedTokenEvent {
             event_key,
             day,
             agent: Agent::Codex,
-            model: current_model.clone(),
+            model,
             input_tokens: uncached_in,
             cached_input_tokens: cached,
             cache_write_tokens: 0,
             output_tokens: out,
         });
-    }
+    })?;
 
     Some(ParsedTokenFile {
         source_path,
-        len: stamp.len,
-        mtime_secs: stamp.mtime_secs,
-        mtime_nanos: stamp.mtime_nanos,
-        cwd,
+        stamp,
+        state,
+        tail,
+        reset,
         events,
     })
 }

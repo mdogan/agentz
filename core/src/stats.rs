@@ -14,11 +14,11 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 
 use crate::project;
 use crate::sessions::{self, Agent};
-use crate::tokens::{self, FileStamp, ParsedTokenFile};
+use crate::tokens::{self, FileStamp, ParseState, ParsedTokenFile};
 
 /// Env var overriding the usage stats SQLite file path.
 pub const STATS_DB_ENV: &str = "AGENTZ_STATS_DB";
@@ -346,6 +346,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_activity_daily_day ON activity_daily(day);
         CREATE INDEX IF NOT EXISTS idx_activity_daily_project ON activity_daily(project, day);
 
+        -- One row per (transcript file, event). A forked session copies its
+        -- parent's events, so the same event_key can appear in several files.
         CREATE TABLE IF NOT EXISTS token_events (
             source_path         TEXT NOT NULL,
             event_key           TEXT NOT NULL,
@@ -360,14 +362,41 @@ fn init_schema(conn: &Connection) -> Result<()> {
             PRIMARY KEY (source_path, event_key)
         );
         CREATE INDEX IF NOT EXISTS idx_token_events_key ON token_events(event_key);
-        CREATE INDEX IF NOT EXISTS idx_token_events_day ON token_events(day);
-        CREATE INDEX IF NOT EXISTS idx_token_events_project ON token_events(project, day);
 
+        -- One row per event_key: its largest copy in token_events, kept up to
+        -- date on every write so summaries read it without deduplicating.
+        CREATE TABLE IF NOT EXISTS token_usage (
+            event_key           TEXT PRIMARY KEY,
+            day                 TEXT NOT NULL,
+            agent               TEXT NOT NULL,
+            model               TEXT NOT NULL,
+            project             TEXT NOT NULL,
+            input_tokens        INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+            output_tokens       INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX IF NOT EXISTS idx_token_usage_day ON token_usage(day);
+        CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project, day);
+
+        -- Per transcript: the stamp seen at the last sync and where its parse
+        -- stopped (tokens::ParseState), so the next sync reads only new lines.
         CREATE TABLE IF NOT EXISTS token_files (
-            source_path TEXT PRIMARY KEY,
-            len         INTEGER NOT NULL,
-            mtime_secs  INTEGER NOT NULL,
-            mtime_nanos INTEGER NOT NULL
+            source_path   TEXT PRIMARY KEY,
+            len           INTEGER NOT NULL,
+            mtime_secs    INTEGER NOT NULL,
+            mtime_nanos   INTEGER NOT NULL,
+            parsed_offset INTEGER NOT NULL DEFAULT 0,
+            parsed_lines  INTEGER NOT NULL DEFAULT 0,
+            cwd           TEXT NOT NULL DEFAULT '',
+            model         TEXT NOT NULL DEFAULT '',
+            prev_input    INTEGER,
+            prev_cached   INTEGER,
+            prev_output   INTEGER,
+            first_input   INTEGER,
+            first_cached  INTEGER,
+            first_output  INTEGER,
+            tail          BLOB NOT NULL DEFAULT x''
         );
 
         CREATE TABLE IF NOT EXISTS token_antigravity_seen (
@@ -487,23 +516,23 @@ pub fn record_cli_feature(category: &str, name: &str, project: Option<&Path>) {
 }
 
 /// Scans all local Claude Code (`~/.claude/projects`) and Codex
-/// (`~/.codex/sessions`) transcripts and updates token usage in SQLite.
-/// Unchanged files (matching size + mtime) are skipped.
+/// (`~/.codex/sessions` and `~/.codex/archived_sessions`) transcripts and
+/// updates token usage in SQLite. Unchanged files (matching size + mtime) are
+/// skipped. Archiving moves a Codex file; its events keep their keys, so the
+/// moved copy is not counted twice.
 pub fn sync_tokens(db_path: Option<&Path>) -> Result<TokenSyncReport> {
     let claude_dir = sessions::claude_dir().map(|d| d.join("projects"));
-    let codex_dir = sessions::codex_home().map(|d| d.join("sessions"));
-    sync_tokens_in(
-        db_path,
-        claude_dir.as_deref(),
-        codex_dir.as_deref(),
-        &local_day,
-    )
+    let codex_dirs: Vec<PathBuf> = sessions::codex_home()
+        .map(|home| vec![home.join("sessions"), home.join("archived_sessions")])
+        .unwrap_or_default();
+    let codex_refs: Vec<&Path> = codex_dirs.iter().map(PathBuf::as_path).collect();
+    sync_tokens_in(db_path, claude_dir.as_deref(), &codex_refs, &local_day)
 }
 
 fn sync_tokens_in(
     db_path: Option<&Path>,
     claude_projects: Option<&Path>,
-    codex_sessions: Option<&Path>,
+    codex_dirs: &[&Path],
     day_fn: &impl Fn(SystemTime) -> String,
 ) -> Result<TokenSyncReport> {
     let path = match db_path {
@@ -511,9 +540,9 @@ fn sync_tokens_in(
         None => default_db_path().context("could not find data directory for stats")?,
     };
 
-    // Read existing file stamps before scanning so unchanged files are skipped
-    // without holding any write lock.
-    let existing_stamps = read_token_file_stamps(&path);
+    // Read what earlier syncs saved before scanning, without any write lock:
+    // unchanged files are skipped, changed ones continue where they stopped.
+    let stored = read_token_files(&path);
 
     let mut candidates: Vec<(Agent, PathBuf)> = Vec::new();
     if let Some(dir) = claude_projects {
@@ -521,102 +550,216 @@ fn sync_tokens_in(
             candidates.push((Agent::Claude, p));
         }
     }
-    if let Some(dir) = codex_sessions {
+    for dir in codex_dirs {
         for p in tokens::walk_jsonl(dir) {
             candidates.push((Agent::Codex, p));
         }
     }
 
-    let files_scanned = candidates.len() as u64;
-    let mut parsed_files: Vec<(ParsedTokenFile, String)> = Vec::new();
+    let mut report = TokenSyncReport {
+        files_scanned: candidates.len() as u64,
+        ..TokenSyncReport::default()
+    };
+    let mut conn: Option<Connection> = None;
+    let mut chunk: Vec<ParsedForWrite> = Vec::new();
 
     for (agent, file_path) in candidates {
         let Some((stamp, mtime)) = tokens::file_stamp(&file_path) else {
             continue;
         };
-        let key = file_path.to_string_lossy();
-        if existing_stamps.get(key.as_ref()) == Some(&stamp) {
+        let prior = stored.get(file_path.to_string_lossy().as_ref());
+        if prior.is_some_and(|p| p.stamp == stamp) {
             continue;
         }
+        let resume = prior.map(|p| (&p.state, p.tail.as_slice()));
         let fallback_day = day_fn(mtime);
         let parsed = match agent {
-            Agent::Claude => tokens::parse_claude_file(&file_path, stamp, &fallback_day, day_fn),
-            Agent::Codex => tokens::parse_codex_file(&file_path, stamp, &fallback_day, day_fn),
+            Agent::Claude => {
+                tokens::parse_claude_file(&file_path, stamp, resume, &fallback_day, day_fn)
+            }
+            Agent::Codex => {
+                tokens::parse_codex_file(&file_path, stamp, resume, &fallback_day, day_fn)
+            }
             _ => None,
         };
-        if let Some(parsed) = parsed {
-            // Resolve project key BEFORE opening any SQLite write transaction.
-            let project = resolve_project(&parsed.cwd);
-            parsed_files.push((parsed, project));
-        }
-    }
-
-    if parsed_files.is_empty() {
-        return Ok(TokenSyncReport {
-            files_scanned,
-            files_updated: 0,
-            events_written: 0,
+        let Some(parsed) = parsed else {
+            continue;
+        };
+        let cwd_found = !parsed.reset
+            && prior.is_some_and(|p| p.state.cwd.is_empty())
+            && !parsed.state.cwd.is_empty();
+        // Resolve the project key BEFORE opening any SQLite write transaction.
+        let project = resolve_project(&parsed.state.cwd);
+        chunk.push(ParsedForWrite {
+            parsed,
+            project,
+            cwd_found,
         });
-    }
-
-    let mut conn = open_rw(&path)?;
-    let mut files_updated: u64 = 0;
-    let mut events_written: u64 = 0;
-
-    // Commit in small chunks so initial backfill doesn't hold the write lock for long.
-    for chunk in parsed_files.chunks(50) {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        {
-            let mut delete_events =
-                tx.prepare_cached("DELETE FROM token_events WHERE source_path = ?1")?;
-            let mut upsert_event = tx.prepare_cached(
-                "INSERT OR REPLACE INTO token_events (
-                    source_path, event_key, day, agent, model, project,
-                    input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            )?;
-            let mut upsert_file = tx.prepare_cached(
-                "INSERT OR REPLACE INTO token_files (source_path, len, mtime_secs, mtime_nanos)
-                 VALUES (?1, ?2, ?3, ?4)",
-            )?;
-
-            for (parsed, project) in chunk {
-                delete_events.execute(params![parsed.source_path])?;
-                for ev in &parsed.events {
-                    upsert_event.execute(params![
-                        parsed.source_path,
-                        ev.event_key,
-                        ev.day,
-                        kind_as_str(ev.agent),
-                        ev.model,
-                        project,
-                        i64::try_from(ev.input_tokens).unwrap_or(i64::MAX),
-                        i64::try_from(ev.cached_input_tokens).unwrap_or(i64::MAX),
-                        i64::try_from(ev.cache_write_tokens).unwrap_or(i64::MAX),
-                        i64::try_from(ev.output_tokens).unwrap_or(i64::MAX),
-                    ])?;
-                    events_written += 1;
-                }
-                upsert_file.execute(params![
-                    parsed.source_path,
-                    i64::try_from(parsed.len).unwrap_or(i64::MAX),
-                    parsed.mtime_secs,
-                    i64::from(parsed.mtime_nanos),
-                ])?;
-                files_updated += 1;
-            }
+        if chunk.len() >= SYNC_CHUNK_FILES {
+            write_token_chunk(&path, &mut conn, &chunk, &mut report)?;
+            chunk.clear();
         }
-        tx.commit()?;
     }
-
-    Ok(TokenSyncReport {
-        files_scanned,
-        files_updated,
-        events_written,
-    })
+    if !chunk.is_empty() {
+        write_token_chunk(&path, &mut conn, &chunk, &mut report)?;
+    }
+    Ok(report)
 }
 
-fn read_token_file_stamps(path: &Path) -> HashMap<String, FileStamp> {
+/// Files parsed and written per transaction, so the first backfill neither
+/// holds the write lock for long nor keeps every parsed event in memory.
+const SYNC_CHUNK_FILES: usize = 50;
+
+struct ParsedForWrite {
+    parsed: ParsedTokenFile,
+    project: String,
+    /// The file's working directory was found only in this parse, so rows
+    /// written by earlier parses still have no project.
+    cwd_found: bool,
+}
+
+/// Writes one chunk of parsed files in a single transaction, opening the
+/// database on first use.
+fn write_token_chunk(
+    path: &Path,
+    conn: &mut Option<Connection>,
+    chunk: &[ParsedForWrite],
+    report: &mut TokenSyncReport,
+) -> Result<()> {
+    if conn.is_none() {
+        *conn = Some(open_rw(path)?);
+    }
+    let Some(conn) = conn.as_mut() else {
+        return Ok(());
+    };
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut touched = BTreeSet::new();
+    {
+        let mut file_keys =
+            tx.prepare_cached("SELECT event_key FROM token_events WHERE source_path = ?1")?;
+        let mut delete_events =
+            tx.prepare_cached("DELETE FROM token_events WHERE source_path = ?1")?;
+        let mut set_project =
+            tx.prepare_cached("UPDATE token_events SET project = ?2 WHERE source_path = ?1")?;
+        // A message already stored from this file is replaced only by a
+        // larger copy (a later streamed chunk of the same message).
+        let mut upsert_event = tx.prepare_cached(
+            "INSERT INTO token_events (
+                source_path, event_key, day, agent, model, project,
+                input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT(source_path, event_key) DO UPDATE SET
+                day = excluded.day,
+                agent = excluded.agent,
+                model = excluded.model,
+                project = excluded.project,
+                input_tokens = excluded.input_tokens,
+                cached_input_tokens = excluded.cached_input_tokens,
+                cache_write_tokens = excluded.cache_write_tokens,
+                output_tokens = excluded.output_tokens
+             WHERE excluded.input_tokens + excluded.cached_input_tokens
+                     + excluded.cache_write_tokens + excluded.output_tokens
+                >= token_events.input_tokens + token_events.cached_input_tokens
+                     + token_events.cache_write_tokens + token_events.output_tokens",
+        )?;
+        let mut upsert_file = tx.prepare_cached(
+            "INSERT OR REPLACE INTO token_files (
+                source_path, len, mtime_secs, mtime_nanos, parsed_offset, parsed_lines,
+                cwd, model, prev_input, prev_cached, prev_output,
+                first_input, first_cached, first_output, tail
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+        )?;
+
+        for item in chunk {
+            let parsed = &item.parsed;
+            if parsed.reset || item.cwd_found {
+                let keys = file_keys.query_map(params![parsed.source_path], |row| row.get(0))?;
+                for key in keys {
+                    touched.insert(key?);
+                }
+            }
+            if parsed.reset {
+                delete_events.execute(params![parsed.source_path])?;
+            } else if item.cwd_found {
+                set_project.execute(params![parsed.source_path, item.project])?;
+            }
+            for ev in &parsed.events {
+                upsert_event.execute(params![
+                    parsed.source_path,
+                    ev.event_key,
+                    ev.day,
+                    kind_as_str(ev.agent),
+                    ev.model,
+                    item.project,
+                    to_i64(ev.input_tokens),
+                    to_i64(ev.cached_input_tokens),
+                    to_i64(ev.cache_write_tokens),
+                    to_i64(ev.output_tokens),
+                ])?;
+                touched.insert(ev.event_key.clone());
+                report.events_written += 1;
+            }
+            let state = &parsed.state;
+            let prev = state.prev_total;
+            let first = state.first_total;
+            upsert_file.execute(params![
+                parsed.source_path,
+                to_i64(parsed.stamp.len),
+                parsed.stamp.mtime_secs,
+                i64::from(parsed.stamp.mtime_nanos),
+                to_i64(state.offset),
+                to_i64(state.lines),
+                state.cwd,
+                state.model,
+                prev.map(|p| to_i64(p.0)),
+                prev.map(|p| to_i64(p.1)),
+                prev.map(|p| to_i64(p.2)),
+                first.map(|p| to_i64(p.0)),
+                first.map(|p| to_i64(p.1)),
+                first.map(|p| to_i64(p.2)),
+                parsed.tail,
+            ])?;
+            report.files_updated += 1;
+        }
+    }
+    refresh_token_usage(&tx, &touched)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// Recomputes `token_usage` for each event key: the largest copy of the event
+/// across files (ties: the first `source_path`), so a fork neither counts its
+/// parent's messages twice nor loses them when the parent file is cut down.
+fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()> {
+    let mut delete = conn.prepare_cached("DELETE FROM token_usage WHERE event_key = ?1")?;
+    let mut pick = conn.prepare_cached(
+        "INSERT INTO token_usage (
+            event_key, day, agent, model, project,
+            input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
+         )
+         SELECT event_key, day, agent, model, project,
+                input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
+         FROM token_events
+         WHERE event_key = ?1
+         ORDER BY input_tokens + cached_input_tokens + cache_write_tokens + output_tokens DESC,
+                  source_path ASC
+         LIMIT 1",
+    )?;
+    for key in keys {
+        delete.execute(params![key])?;
+        pick.execute(params![key])?;
+    }
+    Ok(())
+}
+
+/// What the last sync saved for one transcript.
+struct StoredTokenFile {
+    stamp: FileStamp,
+    state: ParseState,
+    tail: Vec<u8>,
+}
+
+fn read_token_files(path: &Path) -> HashMap<String, StoredTokenFile> {
     let mut map = HashMap::new();
     if !path.is_file() {
         return map;
@@ -630,33 +773,59 @@ fn read_token_file_stamps(path: &Path) -> HashMap<String, FileStamp> {
     if version < SCHEMA_VERSION {
         return map;
     }
-    let Ok(mut stmt) =
-        conn.prepare("SELECT source_path, len, mtime_secs, mtime_nanos FROM token_files")
-    else {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT source_path, len, mtime_secs, mtime_nanos, parsed_offset, parsed_lines,
+                cwd, model, prev_input, prev_cached, prev_output,
+                first_input, first_cached, first_output, tail
+         FROM token_files",
+    ) else {
         return map;
     };
     let Ok(rows) = stmt.query_map([], |row| {
+        let triple = |i: usize| -> rusqlite::Result<Option<(u64, u64, u64)>> {
+            let parts: (Option<i64>, Option<i64>, Option<i64>) =
+                (row.get(i)?, row.get(i + 1)?, row.get(i + 2)?);
+            Ok(match parts {
+                (Some(a), Some(b), Some(c)) => Some((to_u64(a), to_u64(b), to_u64(c))),
+                _ => None,
+            })
+        };
+        let prev_total = triple(8)?;
+        let first_total = triple(11)?;
         Ok((
             row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-            row.get::<_, i64>(3)?,
+            StoredTokenFile {
+                stamp: FileStamp {
+                    len: to_u64(row.get(1)?),
+                    mtime_secs: row.get(2)?,
+                    mtime_nanos: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                },
+                state: ParseState {
+                    offset: to_u64(row.get(4)?),
+                    lines: to_u64(row.get(5)?),
+                    cwd: row.get(6)?,
+                    model: row.get(7)?,
+                    prev_total,
+                    first_total,
+                },
+                tail: row.get(14)?,
+            },
         ))
     }) else {
         return map;
     };
-    for row in rows.flatten() {
-        let (path, len, mtime_secs, mtime_nanos) = row;
-        map.insert(
-            path,
-            FileStamp {
-                len: u64::try_from(len).unwrap_or(0),
-                mtime_secs,
-                mtime_nanos: u32::try_from(mtime_nanos).unwrap_or(0),
-            },
-        );
+    for (path, stored) in rows.flatten() {
+        map.insert(path, stored);
     }
     map
+}
+
+fn to_i64(v: u64) -> i64 {
+    i64::try_from(v).unwrap_or(i64::MAX)
+}
+
+fn to_u64(v: i64) -> u64 {
+    u64::try_from(v).unwrap_or(0)
 }
 
 /// Records cumulative Antigravity token deltas from `agentz statusline` when
@@ -699,6 +868,15 @@ fn record_antigravity_tokens_on_day(
         Some(p) => p.to_path_buf(),
         None => default_db_path().context("could not find data directory for stats")?,
     };
+    // Most statusline runs repeat the totals already recorded. Check that
+    // read-only first, so those runs neither start `git rev-parse` (to find
+    // the project) nor take the write lock.
+    if let Some((seen_in, seen_out)) = read_antigravity_seen(&path, conversation_id)
+        && total_input <= seen_in
+        && total_output <= seen_out
+    {
+        return Ok(());
+    }
     let project = cwd.map(resolve_project).unwrap_or_default();
     let model_name = model
         .map(str::trim)
@@ -718,7 +896,7 @@ fn record_antigravity_tokens_on_day(
                 ))
             },
         )
-        .ok();
+        .optional()?;
 
     let (prev_in, prev_out) = prev.unwrap_or((0, 0));
     // Independent monotonic high-water marks so out-of-order lower snapshots
@@ -763,9 +941,25 @@ fn record_antigravity_tokens_on_day(
             i64::try_from(delta_out).unwrap_or(i64::MAX),
         ],
     )?;
+    refresh_token_usage(&tx, &BTreeSet::from([event_key]))?;
 
     tx.commit()?;
     Ok(())
+}
+
+/// The totals last recorded for an Antigravity conversation, or `None` when
+/// there are none or they can't be read (the caller then takes the write path).
+fn read_antigravity_seen(path: &Path, conversation_id: &str) -> Option<(u64, u64)> {
+    if !path.is_file() {
+        return None;
+    }
+    let conn = open_ro(path).ok()?;
+    conn.query_row(
+        "SELECT last_input, last_output FROM token_antigravity_seen WHERE conversation_id = ?1",
+        params![conversation_id],
+        |row| Ok((to_u64(row.get(0)?), to_u64(row.get(1)?))),
+    )
+    .ok()
 }
 
 /// Aggregates recorded usage stats for an optional local date window and
@@ -808,7 +1002,7 @@ pub fn summary(
              UNION
              SELECT DISTINCT project FROM feature_daily WHERE project != ''
              UNION
-             SELECT DISTINCT project FROM token_events WHERE project != ''",
+             SELECT DISTINCT project FROM token_usage WHERE project != ''",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         for r in rows {
@@ -929,151 +1123,115 @@ pub fn summary(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    // 4. Token usage (deduplicated across files by `event_key`, picking the
-    // largest contribution per event so forked files neither double-count nor
-    // lose shared messages when a parent file is truncated).
-    const DEDUP_CTE: &str = "WITH dedup AS (
-        SELECT day, agent, model, project,
-               input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
-               ROW_NUMBER() OVER (
-                   PARTITION BY event_key
-                   ORDER BY (input_tokens + cached_input_tokens + cache_write_tokens + output_tokens) DESC,
-                            source_path ASC
-               ) AS rn
-        FROM token_events
-    )";
+    // 4. Token usage, read in one pass from `token_usage` (already
+    // deduplicated across forked files at write time) and folded per day,
+    // agent, and model.
+    type Sums = [u64; 4];
+    fn add(into: &mut Sums, t: Sums) {
+        for (a, b) in into.iter_mut().zip(t) {
+            *a = a.saturating_add(b);
+        }
+    }
+    let mut daily_map: BTreeMap<(String, String), (Agent, Sums)> = BTreeMap::new();
+    let mut agent_map: HashMap<Agent, (Sums, u64)> = HashMap::new();
+    let mut model_map: HashMap<(Agent, String), (Sums, u64)> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT day, agent, model, SUM(input_tokens), SUM(cached_input_tokens),
+                    SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
+             FROM token_usage
+             WHERE (?1 IS NULL OR day >= ?1)
+               AND (?2 IS NULL OR day <= ?2)
+               AND (?3 IS NULL OR project = ?3)
+             GROUP BY day, agent, model",
+        )?;
+        let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                [
+                    to_u64(row.get(3)?),
+                    to_u64(row.get(4)?),
+                    to_u64(row.get(5)?),
+                    to_u64(row.get(6)?),
+                ],
+                to_u64(row.get(7)?),
+            ))
+        })?;
+        for r in rows {
+            let (day, agent_str, model, sums, count) = r?;
+            let Some(agent) = parse_kind(&agent_str) else {
+                continue;
+            };
+            add(
+                &mut daily_map
+                    .entry((day, agent_str))
+                    .or_insert((agent, [0; 4]))
+                    .1,
+                sums,
+            );
+            let a = agent_map.entry(agent).or_default();
+            add(&mut a.0, sums);
+            a.1 = a.1.saturating_add(count);
+            let m = model_map.entry((agent, model)).or_default();
+            add(&mut m.0, sums);
+            m.1 = m.1.saturating_add(count);
+        }
+    }
 
-    let mut daily_tokens = Vec::new();
-    let mut agent_token_totals = Vec::new();
-    let mut model_token_totals = Vec::new();
-    {
-        let sql = format!(
-            "{DEDUP_CTE}
-             SELECT day, agent, SUM(input_tokens), SUM(cached_input_tokens),
-                    SUM(cache_write_tokens), SUM(output_tokens)
-             FROM dedup
-             WHERE rn = 1
-               AND (?1 IS NULL OR day >= ?1)
-               AND (?2 IS NULL OR day <= ?2)
-               AND (?3 IS NULL OR project = ?3)
-             GROUP BY day, agent
-             ORDER BY day ASC, agent ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?;
-        for r in rows {
-            let (day, agent_str, inp, cached, cw, out) = r?;
-            let Some(agent) = parse_kind(&agent_str) else {
-                continue;
-            };
-            daily_tokens.push(DailyTokens {
-                day,
+    // Ordered by day, then agent name.
+    let daily_tokens: Vec<DailyTokens> = daily_map
+        .into_iter()
+        .map(|((day, _), (agent, [inp, cached, cw, out]))| DailyTokens {
+            day,
+            agent,
+            input_tokens: inp,
+            cached_input_tokens: cached,
+            cache_write_tokens: cw,
+            output_tokens: out,
+        })
+        .collect();
+
+    let mut agent_token_totals: Vec<AgentTokenTotals> = agent_map
+        .into_iter()
+        .map(
+            |(agent, ([inp, cached, cw, out], count))| AgentTokenTotals {
                 agent,
-                input_tokens: u64::try_from(inp).unwrap_or(0),
-                cached_input_tokens: u64::try_from(cached).unwrap_or(0),
-                cache_write_tokens: u64::try_from(cw).unwrap_or(0),
-                output_tokens: u64::try_from(out).unwrap_or(0),
-            });
-        }
-    }
-    {
-        let sql = format!(
-            "{DEDUP_CTE}
-             SELECT agent, SUM(input_tokens), SUM(cached_input_tokens),
-                    SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
-             FROM dedup
-             WHERE rn = 1
-               AND (?1 IS NULL OR day >= ?1)
-               AND (?2 IS NULL OR day <= ?2)
-               AND (?3 IS NULL OR project = ?3)
-             GROUP BY agent"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-            ))
-        })?;
-        for r in rows {
-            let (agent_str, inp, cached, cw, out, cnt) = r?;
-            let Some(agent) = parse_kind(&agent_str) else {
-                continue;
-            };
-            agent_token_totals.push(AgentTokenTotals {
-                agent,
-                input_tokens: u64::try_from(inp).unwrap_or(0),
-                cached_input_tokens: u64::try_from(cached).unwrap_or(0),
-                cache_write_tokens: u64::try_from(cw).unwrap_or(0),
-                output_tokens: u64::try_from(out).unwrap_or(0),
-                event_count: u64::try_from(cnt).unwrap_or(0),
-            });
-        }
-        agent_token_totals.sort_by_key(|t| kind_order(t.agent));
-    }
-    {
-        let sql = format!(
-            "{DEDUP_CTE}
-             SELECT agent, model, SUM(input_tokens), SUM(cached_input_tokens),
-                    SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
-             FROM dedup
-             WHERE rn = 1
-               AND (?1 IS NULL OR day >= ?1)
-               AND (?2 IS NULL OR day <= ?2)
-               AND (?3 IS NULL OR project = ?3)
-             GROUP BY agent, model"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, i64>(2)?,
-                row.get::<_, i64>(3)?,
-                row.get::<_, i64>(4)?,
-                row.get::<_, i64>(5)?,
-                row.get::<_, i64>(6)?,
-            ))
-        })?;
-        for r in rows {
-            let (agent_str, model, inp, cached, cw, out, cnt) = r?;
-            let Some(agent) = parse_kind(&agent_str) else {
-                continue;
-            };
-            model_token_totals.push(ModelTokenTotals {
+                input_tokens: inp,
+                cached_input_tokens: cached,
+                cache_write_tokens: cw,
+                output_tokens: out,
+                event_count: count,
+            },
+        )
+        .collect();
+    agent_token_totals.sort_by_key(|t| kind_order(t.agent));
+
+    let mut model_token_totals: Vec<ModelTokenTotals> = model_map
+        .into_iter()
+        .map(
+            |((agent, model), ([inp, cached, cw, out], count))| ModelTokenTotals {
                 agent,
                 model,
-                input_tokens: u64::try_from(inp).unwrap_or(0),
-                cached_input_tokens: u64::try_from(cached).unwrap_or(0),
-                cache_write_tokens: u64::try_from(cw).unwrap_or(0),
-                output_tokens: u64::try_from(out).unwrap_or(0),
-                event_count: u64::try_from(cnt).unwrap_or(0),
-            });
-        }
-        model_token_totals.sort_by(|a, b| {
-            let total_a =
-                a.input_tokens + a.cached_input_tokens + a.cache_write_tokens + a.output_tokens;
-            let total_b =
-                b.input_tokens + b.cached_input_tokens + b.cache_write_tokens + b.output_tokens;
-            total_b
-                .cmp(&total_a)
-                .then_with(|| kind_order(a.agent).cmp(&kind_order(b.agent)))
-                .then_with(|| a.model.cmp(&b.model))
-        });
-    }
+                input_tokens: inp,
+                cached_input_tokens: cached,
+                cache_write_tokens: cw,
+                output_tokens: out,
+                event_count: count,
+            },
+        )
+        .collect();
+    model_token_totals.sort_by(|a, b| {
+        let total_a =
+            a.input_tokens + a.cached_input_tokens + a.cache_write_tokens + a.output_tokens;
+        let total_b =
+            b.input_tokens + b.cached_input_tokens + b.cache_write_tokens + b.output_tokens;
+        total_b
+            .cmp(&total_a)
+            .then_with(|| kind_order(a.agent).cmp(&kind_order(b.agent)))
+            .then_with(|| a.model.cmp(&b.model))
+    });
 
     let first_day = active_day_set.iter().next().cloned();
     let last_day = active_day_set.iter().next_back().cloned();
@@ -1314,8 +1472,7 @@ mod tests {
         .unwrap();
 
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        let r1 =
-            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
+        let r1 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
         assert_eq!(r1.files_scanned, 1);
         assert_eq!(r1.files_updated, 1);
 
@@ -1331,8 +1488,7 @@ mod tests {
         assert_eq!(s1.projects, ["/work/repo-a"]);
 
         // Replay with unchanged file skips work and keeps totals identical.
-        let r2 =
-            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
+        let r2 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
         assert_eq!(r2.files_updated, 0);
         assert_eq!(summary(Some(&db), None, None, None).unwrap(), s1);
 
@@ -1347,8 +1503,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let r3 =
-            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
+        let r3 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
         assert_eq!(r3.files_updated, 1);
 
         let s3 = summary(Some(&db), None, None, None).unwrap();
@@ -1369,7 +1524,7 @@ mod tests {
         )
         .unwrap();
         let r_parent_trunc =
-            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
+            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
         assert_eq!(r_parent_trunc.files_updated, 1);
         let s_after_parent_trunc = summary(Some(&db), None, None, None).unwrap();
         assert_eq!(s_after_parent_trunc.agent_token_totals[0].input_tokens, 15);
@@ -1387,8 +1542,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let r4 =
-            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
+        let r4 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
         assert_eq!(r4.files_updated, 1);
         let s4 = summary(Some(&db), None, None, None).unwrap();
         assert!(s4.agent_token_totals.is_empty());
@@ -1433,13 +1587,7 @@ mod tests {
         fs::write(codex_dir.join("rollout-u.jsonl"), &codex_bytes).unwrap();
 
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        sync_tokens_in(
-            Some(&db),
-            Some(&root.join("claude")),
-            Some(&codex_dir),
-            &utc,
-        )
-        .unwrap();
+        sync_tokens_in(Some(&db), Some(&root.join("claude")), &[&codex_dir], &utc).unwrap();
         let s = summary(Some(&db), None, None, None).unwrap();
         let by_agent: HashMap<_, _> = s.agent_token_totals.iter().map(|a| (a.agent, a)).collect();
         assert_eq!(by_agent[&Agent::Claude].input_tokens, 40);
@@ -1486,13 +1634,7 @@ mod tests {
         )
         .unwrap();
 
-        sync_tokens_in(
-            Some(&db),
-            None,
-            Some(&root.join("codex-sessions")),
-            &tz_plus3,
-        )
-        .unwrap();
+        sync_tokens_in(Some(&db), None, &[&root.join("codex-sessions")], &tz_plus3).unwrap();
         let s = summary(Some(&db), None, None, None).unwrap();
 
         assert_eq!(s.daily_tokens.len(), 2);
@@ -1532,13 +1674,7 @@ mod tests {
         )
         .unwrap();
 
-        sync_tokens_in(
-            Some(&db),
-            None,
-            Some(&root.join("codex-sessions")),
-            &tz_plus3,
-        )
-        .unwrap();
+        sync_tokens_in(Some(&db), None, &[&root.join("codex-sessions")], &tz_plus3).unwrap();
         let s2 = summary(Some(&db), None, None, None).unwrap();
         let tot = &s2.agent_token_totals[0];
         // Call 1 (200/800/50) + Call 2 (100/500/30) + Call 3 (100/300/40)
@@ -1550,6 +1686,256 @@ mod tests {
         // Date filter works on token_events too.
         let dec16 = summary(Some(&db), Some("2026-12-16"), Some("2026-12-16"), None).unwrap();
         assert_eq!(dec16.agent_token_totals[0].output_tokens, 70);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn claude_token_sync_reads_only_new_lines_and_restarts_after_rewrite() {
+        use std::io::Write;
+        let root = temp_dir("agentz-tokens-incremental");
+        let db = root.join("stats.db");
+        let dir = root.join("claude").join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        let sync = || sync_tokens_in(Some(&db), Some(&root.join("claude")), &[], &utc).unwrap();
+        let append = |text: &str| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+        let totals = || {
+            let s = summary(Some(&db), None, None, None).unwrap();
+            s.agent_token_totals
+                .first()
+                .map(|t| (t.input_tokens, t.output_tokens, t.event_count))
+        };
+
+        // No cwd yet; the first streamed chunk of m1.
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-12-15T10:00:01Z","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":5}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(sync().events_written, 1);
+        assert_eq!(totals(), Some((10, 5, 1)));
+
+        // Unchanged file: skipped.
+        assert_eq!(sync().files_updated, 0);
+
+        // Appended: a larger chunk of m1, the cwd, m2, and a half-written line.
+        append(concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-15T10:00:02Z","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":40}}}"#,
+            "\n",
+            r#"{"type":"user","cwd":"/work/incremental","timestamp":"2026-12-15T10:00:03Z","message":{"content":"next"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-15T10:00:04Z","message":{"id":"m2","model":"claude-opus-4-6","usage":{"input_tokens":20,"output_tokens":30}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-15T10:00:05Z","message":{"id":"m3","model":"claude-opus-4-6","usage":{"input_tokens":1"#,
+        ));
+        // Only the new lines are parsed: m1's larger chunk and m2.
+        assert_eq!(sync().events_written, 2);
+        assert_eq!(totals(), Some((30, 70, 2)));
+        // The cwd found later also applies to the row written before it.
+        let in_project = summary(Some(&db), None, None, Some("/work/incremental")).unwrap();
+        assert_eq!(in_project.agent_token_totals[0].output_tokens, 70);
+
+        // m3 completes; a smaller later chunk of m1 never replaces the larger one.
+        append(concat!(
+            r#","output_tokens":1}}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2026-12-15T10:00:06Z","message":{"id":"m1","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":7}}}"#,
+            "\n",
+        ));
+        assert_eq!(sync().events_written, 2);
+        assert_eq!(totals(), Some((31, 71, 3)));
+
+        // Rewritten (longer, but different bytes at the old offset): starts over.
+        let mut rewritten = String::from(concat!(
+            r#"{"type":"assistant","timestamp":"2026-12-15T11:00:00Z","message":{"id":"m9","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":200}}}"#,
+            "\n",
+        ));
+        for _ in 0..20 {
+            rewritten.push_str(r#"{"type":"user","message":{"content":"filler"}}"#);
+            rewritten.push('\n');
+        }
+        fs::write(&file, rewritten).unwrap();
+        sync();
+        assert_eq!(totals(), Some((100, 200, 1)));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_token_sync_keeps_running_totals_and_model_across_syncs() {
+        use std::io::Write;
+        let root = temp_dir("agentz-tokens-codex-incremental");
+        let db = root.join("stats.db");
+        let dir = root.join("codex");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("rollout-x.jsonl");
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        let sync = || sync_tokens_in(Some(&db), None, &[&dir], &utc).unwrap();
+        let append = |text: &str| {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap()
+                .write_all(text.as_bytes())
+                .unwrap();
+        };
+
+        fs::write(
+            &file,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"cx","cwd":"/work/cx"}}"#, "\n",
+                r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(sync().events_written, 1);
+
+        // No last_token_usage here, so the delta must come from the running
+        // total saved by the previous sync (1600-1000, 1300-800, 80-50).
+        append(concat!(
+            r#"{"timestamp":"2026-12-15T10:00:02Z","type":"event_msg","payload":{"type":"thread_settings_applied","thread_settings":{"model":"gpt-5.4-mini"}}}"#,
+            "\n",
+            r#"{"timestamp":"2026-12-15T10:00:03Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1600,"cached_input_tokens":1300,"output_tokens":80}}}}"#,
+            "\n",
+        ));
+        assert_eq!(sync().events_written, 1);
+
+        // A repeated cumulative count in a later sync is still a duplicate.
+        append(concat!(
+            r#"{"timestamp":"2026-12-15T10:00:04Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1600,"cached_input_tokens":1300,"output_tokens":80}}}}"#,
+            "\n",
+        ));
+        let r3 = sync();
+        assert_eq!(r3.files_updated, 1);
+        assert_eq!(r3.events_written, 0);
+
+        let s = summary(Some(&db), None, None, None).unwrap();
+        let by_model: HashMap<_, _> = s
+            .model_token_totals
+            .iter()
+            .map(|m| (m.model.as_str(), m))
+            .collect();
+        assert_eq!(by_model["gpt-5.4"].input_tokens, 200);
+        assert_eq!(by_model["gpt-5.4"].cached_input_tokens, 800);
+        assert_eq!(by_model["gpt-5.4"].output_tokens, 50);
+        assert_eq!(by_model["gpt-5.4-mini"].input_tokens, 100);
+        assert_eq!(by_model["gpt-5.4-mini"].cached_input_tokens, 500);
+        assert_eq!(by_model["gpt-5.4-mini"].output_tokens, 30);
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_forks_with_new_timestamps_and_archived_moves_count_once() {
+        let root = temp_dir("agentz-tokens-codex-forks");
+        let db = root.join("stats.db");
+        let sessions = root.join("sessions").join("2026").join("12").join("15");
+        let archived = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        let sync =
+            || sync_tokens_in(Some(&db), None, &[&root.join("sessions"), &archived], &utc).unwrap();
+        let output = || {
+            let s = summary(Some(&db), None, None, None).unwrap();
+            s.agent_token_totals.first().map(|t| {
+                (
+                    t.input_tokens,
+                    t.cached_input_tokens,
+                    t.output_tokens,
+                    t.event_count,
+                )
+            })
+        };
+
+        // Parent: two calls. Totals 1000/800/50, then 1600/1300/80.
+        let parent = sessions.join("rollout-parent.jsonl");
+        fs::write(
+            &parent,
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"p1","cwd":"/work/forks"}}"#, "\n",
+                r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1600,"cached_input_tokens":1300,"output_tokens":80},"last_token_usage":{"input_tokens":600,"cached_input_tokens":500,"output_tokens":30}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        sync();
+        assert_eq!(output(), Some((300, 1300, 80, 2)));
+
+        // Fork: copies both calls with NEW timestamps, then adds a third.
+        fs::write(
+            sessions.join("rollout-fork.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"f1","forked_from_id":"p1","cwd":"/work/forks"}}"#, "\n",
+                r#"{"type":"turn_context","payload":{"model":"gpt-5.4"}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T12:30:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50},"last_token_usage":{"input_tokens":1000,"cached_input_tokens":800,"output_tokens":50}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T12:30:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1600,"cached_input_tokens":1300,"output_tokens":80},"last_token_usage":{"input_tokens":600,"cached_input_tokens":500,"output_tokens":30}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T12:31:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":2000,"cached_input_tokens":1500,"output_tokens":100},"last_token_usage":{"input_tokens":400,"cached_input_tokens":200,"output_tokens":20}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        sync();
+        // Only the third call is new: +200 fresh, +200 cached, +20 output.
+        assert_eq!(output(), Some((500, 1500, 100, 3)));
+
+        // Archiving moves the parent; its events are not counted again.
+        fs::rename(&parent, archived.join("rollout-parent.jsonl")).unwrap();
+        let r = sync();
+        assert_eq!(r.files_updated, 1);
+        assert_eq!(output(), Some((500, 1500, 100, 3)));
+
+        // A fresh index that sees the parent only in archived_sessions still counts it.
+        fs::remove_file(&db).unwrap();
+        let _ = fs::remove_file(root.join("stats.db-wal"));
+        let _ = fs::remove_file(root.join("stats.db-shm"));
+        sync();
+        assert_eq!(output(), Some((500, 1500, 100, 3)));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn antigravity_repeated_totals_do_not_open_the_database_for_writing() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_dir("agentz-tokens-agy-readonly");
+        let db = root.join("stats.db");
+        let record = |input, output| {
+            record_antigravity_tokens_on_day(
+                Some(&db),
+                "conv-ro",
+                Some("Gemini 4"),
+                Some("/repo/ro"),
+                input,
+                output,
+                "2026-12-15",
+            )
+        };
+        record(1000, 200).unwrap();
+
+        // With the database file read-only, any write attempt fails, so
+        // these succeed only by returning after the read-only check.
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o400)).unwrap();
+        record(1000, 200).unwrap();
+        record(900, 150).unwrap();
+        assert!(record(1100, 200).is_err());
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let s = summary(Some(&db), None, None, None).unwrap();
+        assert_eq!(s.agent_token_totals[0].input_tokens, 1000);
+        assert_eq!(s.agent_token_totals[0].output_tokens, 200);
 
         fs::remove_dir_all(root).unwrap();
     }

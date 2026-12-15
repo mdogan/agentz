@@ -77,6 +77,14 @@ enum TokenChartMetric: String, CaseIterable, Identifiable {
     }
 }
 
+/// One load's result: the summary, and whether a token sync ran before it
+/// and how it failed.
+private struct StatsLoad: Sendable {
+    let summary: StatsSummary
+    let syncTried: Bool
+    let syncFailure: String?
+}
+
 @MainActor @Observable
 final class StatsViewerStore {
     typealias SummaryLoader = @Sendable (String?, String?, String?, String?) throws -> StatsSummary
@@ -112,6 +120,9 @@ final class StatsViewerStore {
         lastDay: nil
     )
     private(set) var error: String?
+    /// Why the last token sync failed. The summary still loads, but its token
+    /// counts may be out of date. Cleared by the next sync that works.
+    private(set) var syncWarning: String?
     private(set) var loadedAt: Date?
 
     private static let refreshInterval: TimeInterval = 15
@@ -179,20 +190,33 @@ final class StatsViewerStore {
         let load = loader
         let sync = tokenSyncer
         tracker.flushThen(on: viewerQueue, { path in
+            var syncFailure: String?
             if syncTokens {
-                try? sync(path)
+                do {
+                    try sync(path)
+                } catch {
+                    syncFailure = errorMessage(error)
+                }
             }
-            return try load(path, range.from, range.to, project)
+            return StatsLoad(
+                summary: try load(path, range.from, range.to, project),
+                syncTried: syncTokens,
+                syncFailure: syncFailure
+            )
         }) { [weak self] result in
             guard let self else { return }
             inFlight = false
+            // Sync status does not depend on the period or project.
+            if case let .success(loaded) = result, loaded.syncTried {
+                syncWarning = loaded.syncFailure
+            }
             // Discard stale completions only when period/project changed.
             if version == queryVersion {
                 loadedAt = Date()
                 switch result {
                 case let .success(loaded):
-                    summary = loaded
-                    if let current = selectedProject, !loaded.projects.contains(current) {
+                    summary = loaded.summary
+                    if let current = selectedProject, !loaded.summary.projects.contains(current) {
                         selectedProject = nil
                     }
                     error = nil
@@ -361,7 +385,10 @@ struct StatsView: View {
 
     private var activeDaysSubtitle: String {
         if let first = store.summary.firstDay, let last = store.summary.lastDay {
-            return first == last ? shortDay(first) : "\(shortDay(first)) – \(shortDay(last))"
+            let withYear = first.prefix(4) != last.prefix(4)
+            return first == last
+                ? shortDay(first)
+                : "\(shortDay(first, withYear: withYear)) – \(shortDay(last, withYear: withYear))"
         }
         return "in selected period"
     }
@@ -431,11 +458,12 @@ struct StatsView: View {
             } else {
                 Chart(points) { point in
                     BarMark(
-                        x: .value("Day", shortDay(point.day)),
+                        x: .value("Day", point.day),
                         y: .value("Minutes", point.minutes)
                     )
                     .foregroundStyle(by: .value("Kind", point.kind.displayName))
                 }
+                .chartXAxis { dayAxis(points.map(\.day)) }
                 .chartForegroundStyleScale(
                     domain: legendKinds.map(\.displayName),
                     range: legendKinds.map { look.color(for: $0) }
@@ -549,8 +577,13 @@ struct StatsView: View {
         totalFreshInput &+ totalCachedInput &+ totalCacheWrite &+ totalOutputTokens
     }
 
-    private var totalTokenEvents: UInt64 {
-        store.summary.agentTokenTotals.reduce(0) { $0 &+ $1.eventCount }
+    /// Model calls from Claude and Codex. Antigravity reports only running
+    /// totals, stored per conversation, day, and model, so its rows are not
+    /// calls and are left out.
+    private var totalModelCalls: UInt64 {
+        store.summary.agentTokenTotals
+            .filter { $0.agent != .antigravity }
+            .reduce(0) { $0 &+ $1.eventCount }
     }
 
     private var antigravityHasTokens: Bool {
@@ -559,12 +592,31 @@ struct StatsView: View {
 
     private var tokensSection: some View {
         VStack(alignment: .leading, spacing: 18) {
+            if let warning = store.syncWarning {
+                syncWarningBanner(warning)
+            }
             tokenScopeBanner
             tokenSummaryCards
             dailyTokensChartCard
             agentTokenBreakdownCard
             modelTokenBreakdownCard
         }
+    }
+
+    private func syncWarningBanner(_ message: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(look.yellow)
+            Text("Token counts could not be updated, so they may be out of date: \(message)")
+                .font(.system(size: 11.5))
+                .foregroundStyle(look.text)
+                .textSelection(.enabled)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(look.yellow.opacity(0.6)))
     }
 
     private var tokenScopeBanner: some View {
@@ -617,7 +669,9 @@ struct StatsView: View {
             statCard(
                 title: "Output",
                 value: formatTokens(totalOutputTokens),
-                subtitle: "\(totalTokenEvents) model \(totalTokenEvents == 1 ? "call" : "calls")"
+                subtitle: antigravityHasTokens
+                    ? "\(totalModelCalls) Claude & Codex \(totalModelCalls == 1 ? "call" : "calls")"
+                    : "\(totalModelCalls) model \(totalModelCalls == 1 ? "call" : "calls")"
             )
         }
     }
@@ -680,11 +734,12 @@ struct StatsView: View {
             } else {
                 Chart(points) { point in
                     BarMark(
-                        x: .value("Day", shortDay(point.day)),
+                        x: .value("Day", point.day),
                         y: .value(unitLabel, point.value)
                     )
                     .foregroundStyle(by: .value("Agent", point.agent.displayName))
                 }
+                .chartXAxis { dayAxis(points.map(\.day)) }
                 .chartForegroundStyleScale(
                     domain: Agent.agents.map(\.displayName),
                     range: Agent.agents.map { look.color(for: $0) }
@@ -1054,9 +1109,30 @@ struct StatsView: View {
         return f
     }()
 
-    private func shortDay(_ iso: String) -> String {
+    private static let shortDayYearFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "MMM d, yyyy"
+        return f
+    }()
+
+    private func shortDay(_ iso: String, withYear: Bool = false) -> String {
         guard let date = Self.isoDayParser.date(from: iso) else { return iso }
-        return Self.shortDayFormatter.string(from: date)
+        return (withYear ? Self.shortDayYearFormatter : Self.shortDayFormatter).string(from: date)
+    }
+
+    /// X axis for the daily charts. Bars are keyed by the full `YYYY-MM-DD`
+    /// day, so the same month and day in two years stay separate bars; only
+    /// the labels are shortened, with the year added when the days span years.
+    private func dayAxis(_ days: [String]) -> some AxisContent {
+        let withYear = Set(days.map { $0.prefix(4) }).count > 1
+        return AxisMarks { value in
+            AxisValueLabel {
+                if let day = value.as(String.self) {
+                    Text(shortDay(day, withYear: withYear))
+                }
+            }
+        }
     }
 }
 
