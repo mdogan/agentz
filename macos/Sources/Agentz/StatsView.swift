@@ -33,6 +33,7 @@ enum StatsPeriod: String, CaseIterable, Identifiable {
 
 enum StatsSectionTab: String, CaseIterable, Identifiable {
     case time
+    case tokens
     case features
 
     var id: String { rawValue }
@@ -40,6 +41,7 @@ enum StatsSectionTab: String, CaseIterable, Identifiable {
     var title: String {
         switch self {
         case .time: "Time & Agents"
+        case .tokens: "Tokens"
         case .features: "Features"
         }
     }
@@ -59,23 +61,51 @@ enum StatsChartMetric: String, CaseIterable, Identifiable {
     }
 }
 
+enum TokenChartMetric: String, CaseIterable, Identifiable {
+    case total
+    case output
+    case freshInput
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .total: "Total"
+        case .output: "Output"
+        case .freshInput: "Fresh Input"
+        }
+    }
+}
+
 @MainActor @Observable
 final class StatsViewerStore {
     typealias SummaryLoader = @Sendable (String?, String?, String?, String?) throws -> StatsSummary
+    typealias TokenSyncer = @Sendable (String?) throws -> Void
 
     var period: StatsPeriod = .week {
-        didSet { if oldValue != period { reload() } }
+        didSet {
+            guard oldValue != period else { return }
+            queryVersion &+= 1
+            reload(syncTokens: false)
+        }
     }
 
     /// Nil means all projects.
     var selectedProject: String? = nil {
-        didSet { if oldValue != selectedProject { reload() } }
+        didSet {
+            guard oldValue != selectedProject else { return }
+            queryVersion &+= 1
+            reload(syncTokens: false)
+        }
     }
 
     private(set) var summary = StatsSummary(
         dailyActivity: [],
         kindTotals: [],
         features: [],
+        dailyTokens: [],
+        agentTokenTotals: [],
+        modelTokenTotals: [],
         projects: [],
         activeDays: 0,
         firstDay: nil,
@@ -88,24 +118,30 @@ final class StatsViewerStore {
 
     @ObservationIgnored private let tracker: UsageTracker
     @ObservationIgnored private let loader: SummaryLoader
+    @ObservationIgnored private let tokenSyncer: TokenSyncer
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var inFlight = false
     @ObservationIgnored private var needsReload = false
-    @ObservationIgnored private var requestGeneration: UInt64 = 0
+    @ObservationIgnored private var pendingSyncTokens = false
+    /// Incremented only when `period` or `selectedProject` changes so periodic
+    /// timer ticks never invalidate an in-flight load for the same query.
+    @ObservationIgnored private var queryVersion: UInt64 = 0
 
     init(
         tracker: UsageTracker? = nil,
+        tokenSyncer: @escaping TokenSyncer = { _ = try statsSyncTokens($0) },
         loader: @escaping SummaryLoader = { try statsSummary($0, $1, $2, $3) }
     ) {
         self.tracker = tracker ?? .shared
+        self.tokenSyncer = tokenSyncer
         self.loader = loader
     }
 
     func start() {
         guard timer == nil else { return }
-        reload()
+        reload(syncTokens: true)
         let timer = Timer(timeInterval: Self.refreshInterval, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reload() }
+            MainActor.assumeIsolated { self?.timerTick() }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -116,29 +152,41 @@ final class StatsViewerStore {
         timer = nil
     }
 
-    func reload() {
-        guard tracker.enabled else { return }
-        requestGeneration &+= 1
-        if inFlight {
-            needsReload = true
-            return
-        }
-        startLoad(generation: requestGeneration)
+    /// Periodic refresh: skips if a load is already running so slow syncs
+    /// still deliver their result instead of being invalidated every 15s.
+    func timerTick() {
+        guard !inFlight else { return }
+        reload(syncTokens: true)
     }
 
-    private func startLoad(generation: UInt64) {
+    func reload(syncTokens: Bool = true) {
+        guard tracker.enabled else { return }
+        if inFlight {
+            needsReload = true
+            pendingSyncTokens = pendingSyncTokens || syncTokens
+            return
+        }
+        startLoad(version: queryVersion, syncTokens: syncTokens)
+    }
+
+    private func startLoad(version: UInt64, syncTokens: Bool) {
         inFlight = true
         needsReload = false
+        pendingSyncTokens = false
         let range = period.dateRange()
         let project = selectedProject
         let load = loader
+        let sync = tokenSyncer
         tracker.flushThen({ path in
-            try load(path, range.from, range.to, project)
+            if syncTokens {
+                try? sync(path)
+            }
+            return try load(path, range.from, range.to, project)
         }) { [weak self] result in
             guard let self else { return }
             inFlight = false
-            // Discard stale completions superseded by a newer period/project change.
-            if generation == requestGeneration {
+            // Discard stale completions only when period/project changed.
+            if version == queryVersion {
                 loadedAt = Date()
                 switch result {
                 case let .success(loaded):
@@ -152,7 +200,7 @@ final class StatsViewerStore {
                 }
             }
             if needsReload {
-                startLoad(generation: requestGeneration)
+                startLoad(version: queryVersion, syncTokens: pendingSyncTokens)
             }
         }
     }
@@ -164,6 +212,7 @@ struct StatsView: View {
 
     @State private var section: StatsSectionTab = .time
     @State private var chartMetric: StatsChartMetric = .agentBusy
+    @State private var tokenMetric: TokenChartMetric = .total
     @State private var selectedCategory: String? = nil
 
     private static let allKinds: [Agent] = [.claude, .codex, .antigravity, .shell, .git]
@@ -181,6 +230,8 @@ struct StatsView: View {
                     switch section {
                     case .time:
                         timeSection
+                    case .tokens:
+                        tokensSection
                     case .features:
                         featuresSection
                     }
@@ -203,7 +254,7 @@ struct StatsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 240)
+            .frame(width: 300)
 
             Spacer()
 
@@ -475,6 +526,363 @@ struct StatsView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
     }
 
+    // MARK: - Tokens Section
+
+    private var totalFreshInput: UInt64 {
+        store.summary.agentTokenTotals.reduce(0) { $0 &+ $1.inputTokens }
+    }
+
+    private var totalCachedInput: UInt64 {
+        store.summary.agentTokenTotals.reduce(0) { $0 &+ $1.cachedInputTokens }
+    }
+
+    private var totalCacheWrite: UInt64 {
+        store.summary.agentTokenTotals.reduce(0) { $0 &+ $1.cacheWriteTokens }
+    }
+
+    private var totalOutputTokens: UInt64 {
+        store.summary.agentTokenTotals.reduce(0) { $0 &+ $1.outputTokens }
+    }
+
+    private var totalAllTokens: UInt64 {
+        totalFreshInput &+ totalCachedInput &+ totalCacheWrite &+ totalOutputTokens
+    }
+
+    private var totalTokenEvents: UInt64 {
+        store.summary.agentTokenTotals.reduce(0) { $0 &+ $1.eventCount }
+    }
+
+    private var antigravityHasTokens: Bool {
+        store.summary.agentTokenTotals.contains { $0.agent == .antigravity && $0.eventCount > 0 }
+    }
+
+    private var tokensSection: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            tokenScopeBanner
+            tokenSummaryCards
+            dailyTokensChartCard
+            agentTokenBreakdownCard
+            modelTokenBreakdownCard
+        }
+    }
+
+    private var tokenScopeBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle")
+                .foregroundStyle(look.secondary)
+            Text(
+                antigravityHasTokens
+                    ? "Scope: all local transcripts on this Mac."
+                    : "Scope: all local Claude Code & Codex transcripts on this Mac. Antigravity (agy) does not report token totals yet."
+            )
+            .font(.system(size: 11.5))
+            .foregroundStyle(look.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 6))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(look.divider))
+    }
+
+    private var tokenSummaryCards: some View {
+        let allInput = totalFreshInput &+ totalCachedInput &+ totalCacheWrite
+        let cachePct = allInput > 0 ? Int((Double(totalCachedInput) / Double(allInput) * 100.0).rounded()) : 0
+        let freshSubtitle = totalCacheWrite > 0
+            ? "+ \(formatTokens(totalCacheWrite)) cache write"
+            : "uncached prompt tokens"
+        let cachedSubtitle = allInput > 0 ? "\(cachePct)% of all input" : "cache reads"
+        let totalDays = Set(store.summary.dailyTokens.map(\.day)).count
+        let totalSubtitle = totalDays > 0
+            ? "across \(totalDays) \(totalDays == 1 ? "day" : "days")"
+            : "in selected period"
+
+        return HStack(spacing: 12) {
+            statCard(
+                title: "Total Tokens",
+                value: formatTokens(totalAllTokens),
+                subtitle: totalSubtitle
+            )
+            statCard(
+                title: "Fresh Input",
+                value: formatTokens(totalFreshInput),
+                subtitle: freshSubtitle
+            )
+            statCard(
+                title: "Cached Input",
+                value: formatTokens(totalCachedInput),
+                subtitle: cachedSubtitle
+            )
+            statCard(
+                title: "Output",
+                value: formatTokens(totalOutputTokens),
+                subtitle: "\(totalTokenEvents) model \(totalTokenEvents == 1 ? "call" : "calls")"
+            )
+        }
+    }
+
+    private struct TokenChartPoint: Identifiable {
+        let day: String
+        let agent: Agent
+        let value: Double
+        var id: String { "\(day)-\(agent.name)" }
+    }
+
+    private func tokenMetricValue(_ row: DailyTokens) -> UInt64 {
+        switch tokenMetric {
+        case .total:
+            row.inputTokens &+ row.cachedInputTokens &+ row.cacheWriteTokens &+ row.outputTokens
+        case .output:
+            row.outputTokens
+        case .freshInput:
+            row.inputTokens
+        }
+    }
+
+    private var dailyTokensChartCard: some View {
+        let totalsByDay = Dictionary(grouping: store.summary.dailyTokens, by: \.day)
+            .mapValues { rows in rows.reduce(UInt64(0)) { $0 &+ tokenMetricValue($1) } }
+        let maxDayTokens = totalsByDay.values.max() ?? 0
+        let (divisor, unitLabel): (Double, String) = if maxDayTokens >= 1_000_000 {
+            (1_000_000.0, "Million Tokens")
+        } else if maxDayTokens >= 1_000 {
+            (1_000.0, "Thousand Tokens")
+        } else {
+            (1.0, "Tokens")
+        }
+
+        let points: [TokenChartPoint] = store.summary.dailyTokens.compactMap { row in
+            let raw = tokenMetricValue(row)
+            guard raw > 0 else { return nil }
+            return TokenChartPoint(day: row.day, agent: row.agent, value: Double(raw) / divisor)
+        }
+
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Daily Tokens")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(look.text)
+                Spacer()
+                Picker("", selection: $tokenMetric) {
+                    ForEach(TokenChartMetric.allCases) { metric in
+                        Text(metric.title).tag(metric)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 240)
+            }
+
+            if points.isEmpty {
+                emptyBox("No token usage found in this range yet.")
+                    .frame(height: 180)
+            } else {
+                Chart(points) { point in
+                    BarMark(
+                        x: .value("Day", shortDay(point.day)),
+                        y: .value(unitLabel, point.value)
+                    )
+                    .foregroundStyle(by: .value("Agent", point.agent.displayName))
+                }
+                .chartForegroundStyleScale(
+                    domain: Agent.agents.map(\.displayName),
+                    range: Agent.agents.map { look.color(for: $0) }
+                )
+                .chartYAxisLabel(unitLabel)
+                .chartLegend(position: .bottom, spacing: 12)
+                .frame(height: 210)
+            }
+        }
+        .padding(14)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+    }
+
+    private var agentTokenBreakdownCard: some View {
+        let byAgent = Dictionary(uniqueKeysWithValues: store.summary.agentTokenTotals.map { ($0.agent, $0) })
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Tokens by Agent")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(look.text)
+
+            VStack(spacing: 0) {
+                HStack {
+                    Text("Agent")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text("Fresh Input")
+                        .frame(width: 96, alignment: .trailing)
+                    Text("Cache Read")
+                        .frame(width: 96, alignment: .trailing)
+                    Text("Cache Write")
+                        .frame(width: 96, alignment: .trailing)
+                    Text("Output")
+                        .frame(width: 96, alignment: .trailing)
+                    Text("Total")
+                        .frame(width: 96, alignment: .trailing)
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(look.secondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+
+                Divider()
+
+                ForEach(Agent.agents, id: \.self) { agent in
+                    let row = byAgent[agent]
+                    let isUnavailable = agent == .antigravity && (row?.eventCount ?? 0) == 0
+                    let total = row.map { $0.inputTokens &+ $0.cachedInputTokens &+ $0.cacheWriteTokens &+ $0.outputTokens } ?? 0
+
+                    HStack {
+                        HStack(spacing: 8) {
+                            Circle()
+                                .fill(look.color(for: agent))
+                                .frame(width: 8, height: 8)
+                            Text(agent.displayName)
+                                .foregroundStyle(look.text)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        if isUnavailable {
+                            Text("Unknown (not reported)")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(look.secondary)
+                                .frame(width: 480, alignment: .trailing)
+                        } else {
+                            Text(formatTokensOrDash(row?.inputTokens ?? 0))
+                                .monospacedDigit()
+                                .foregroundStyle((row?.inputTokens ?? 0) > 0 ? look.text : look.secondary)
+                                .frame(width: 96, alignment: .trailing)
+
+                            Text(formatTokensOrDash(row?.cachedInputTokens ?? 0))
+                                .monospacedDigit()
+                                .foregroundStyle((row?.cachedInputTokens ?? 0) > 0 ? look.text : look.secondary)
+                                .frame(width: 96, alignment: .trailing)
+
+                            Text(agent == .codex ? "—" : formatTokensOrDash(row?.cacheWriteTokens ?? 0))
+                                .monospacedDigit()
+                                .foregroundStyle((row?.cacheWriteTokens ?? 0) > 0 ? look.text : look.secondary)
+                                .frame(width: 96, alignment: .trailing)
+
+                            Text(formatTokensOrDash(row?.outputTokens ?? 0))
+                                .monospacedDigit()
+                                .foregroundStyle((row?.outputTokens ?? 0) > 0 ? look.text : look.secondary)
+                                .frame(width: 96, alignment: .trailing)
+
+                            Text(formatTokensOrDash(total))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(total > 0 ? look.text : look.secondary)
+                                .frame(width: 96, alignment: .trailing)
+                        }
+                    }
+                    .font(.system(size: 12.5))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+
+                    if agent != Agent.agents.last {
+                        Divider().opacity(0.6)
+                    }
+                }
+            }
+            .background(look.background.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+            .overlay(RoundedRectangle(cornerRadius: 6).stroke(look.divider))
+        }
+        .padding(14)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+    }
+
+    private var modelTokenBreakdownCard: some View {
+        let models = store.summary.modelTokenTotals
+        return VStack(alignment: .leading, spacing: 10) {
+            Text("Tokens by Model")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(look.text)
+
+            if models.isEmpty {
+                emptyBox("No model token data in this range.")
+                    .frame(height: 80)
+            } else {
+                VStack(spacing: 0) {
+                    HStack {
+                        Text("Model")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text("Fresh Input")
+                            .frame(width: 92, alignment: .trailing)
+                        Text("Cache Read")
+                            .frame(width: 92, alignment: .trailing)
+                        Text("Cache Write")
+                            .frame(width: 92, alignment: .trailing)
+                        Text("Output")
+                            .frame(width: 92, alignment: .trailing)
+                        Text("Total")
+                            .frame(width: 92, alignment: .trailing)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(look.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+
+                    Divider()
+
+                    ForEach(Array(models.enumerated()), id: \.offset) { index, row in
+                        let total = row.inputTokens &+ row.cachedInputTokens &+ row.cacheWriteTokens &+ row.outputTokens
+                        HStack {
+                            HStack(spacing: 8) {
+                                Circle()
+                                    .fill(look.color(for: row.agent))
+                                    .frame(width: 7, height: 7)
+                                Text(row.model)
+                                    .foregroundStyle(look.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Text(formatTokensOrDash(row.inputTokens))
+                                .monospacedDigit()
+                                .foregroundStyle(row.inputTokens > 0 ? look.text : look.secondary)
+                                .frame(width: 92, alignment: .trailing)
+
+                            Text(formatTokensOrDash(row.cachedInputTokens))
+                                .monospacedDigit()
+                                .foregroundStyle(row.cachedInputTokens > 0 ? look.text : look.secondary)
+                                .frame(width: 92, alignment: .trailing)
+
+                            Text(row.agent == .codex ? "—" : formatTokensOrDash(row.cacheWriteTokens))
+                                .monospacedDigit()
+                                .foregroundStyle(row.cacheWriteTokens > 0 ? look.text : look.secondary)
+                                .frame(width: 92, alignment: .trailing)
+
+                            Text(formatTokensOrDash(row.outputTokens))
+                                .monospacedDigit()
+                                .foregroundStyle(row.outputTokens > 0 ? look.text : look.secondary)
+                                .frame(width: 92, alignment: .trailing)
+
+                            Text(formatTokensOrDash(total))
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .monospacedDigit()
+                                .foregroundStyle(look.text)
+                                .frame(width: 92, alignment: .trailing)
+                        }
+                        .font(.system(size: 12))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+
+                        if index + 1 < models.count {
+                            Divider().opacity(0.6)
+                        }
+                    }
+                }
+                .background(look.background.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(look.divider))
+            }
+        }
+        .padding(14)
+        .background(look.sidebar, in: RoundedRectangle(cornerRadius: 8))
+        .overlay(RoundedRectangle(cornerRadius: 8).stroke(look.divider))
+    }
+
     // MARK: - Features Section
 
     private var availableCategories: [String] {
@@ -617,6 +1025,18 @@ struct StatsView: View {
 
     private func formatDurationOrDash(_ secs: Double) -> String {
         secs < 1 ? "—" : elapsed(secs)
+    }
+
+    private func formatTokens(_ n: UInt64) -> String {
+        if n >= 1_000_000_000 {
+            let value = Double(n) / 1_000_000_000.0
+            return String(format: "%.1fB", value)
+        }
+        return tokenCount(n)
+    }
+
+    private func formatTokensOrDash(_ n: UInt64) -> String {
+        n == 0 ? "—" : formatTokens(n)
     }
 
     private static let isoDayParser: DateFormatter = {

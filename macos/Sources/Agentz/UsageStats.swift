@@ -341,26 +341,101 @@ final class UsageTracker {
         }
     }
 
-    private static let maxBufferedKeys = 4096
+    private nonisolated static let maxBufferedKeys = 4096
+
+    /// Retry state owned exclusively by `writeQueue` so failed async writes are
+    /// retried synchronously by the next flush (including `flushSync` on quit)
+    /// without waiting for a MainActor hop.
+    private final class PendingRetryState: @unchecked Sendable {
+        var activity: [ActivityKey: ActivityAccum] = [:]
+        var features: [FeatureKey: UInt64] = [:]
+
+        func merge(_ batch: StatsBatch) {
+            for item in batch.activity {
+                let key = ActivityKey(day: item.day, kind: item.kind, project: item.project)
+                if activity[key] == nil, activity.count >= UsageTracker.maxBufferedKeys { continue }
+                var acc = activity[key] ?? ActivityAccum()
+                acc.busySecs += item.busySecs
+                acc.focusedSecs += item.focusedSecs
+                acc.busySpans += item.busySpans
+                activity[key] = acc
+            }
+            for item in batch.features {
+                let key = FeatureKey(
+                    day: item.day,
+                    category: item.category,
+                    source: item.source,
+                    name: item.name,
+                    project: item.project
+                )
+                if features[key] == nil, features.count >= UsageTracker.maxBufferedKeys { continue }
+                features[key, default: 0] += item.count
+            }
+        }
+
+        func snapshot() -> StatsBatch {
+            StatsBatch(
+                activity: activity.map { key, acc in
+                    ActivityDelta(
+                        day: key.day,
+                        kind: key.kind,
+                        project: key.project,
+                        busySecs: acc.busySecs,
+                        focusedSecs: acc.focusedSecs,
+                        busySpans: acc.busySpans
+                    )
+                },
+                features: features.map { key, count in
+                    FeatureDelta(
+                        day: key.day,
+                        category: key.category,
+                        source: key.source,
+                        name: key.name,
+                        project: key.project,
+                        count: count
+                    )
+                }
+            )
+        }
+
+        func clear() {
+            activity.removeAll(keepingCapacity: true)
+            features.removeAll(keepingCapacity: true)
+        }
+
+        var isEmpty: Bool { activity.isEmpty && features.isEmpty }
+    }
+
+    private let retryState = PendingRetryState()
+
+    private nonisolated static func writeWithRetry(
+        incoming: StatsBatch,
+        retryState: PendingRetryState,
+        path: String?,
+        writer: BatchWriter
+    ) {
+        retryState.merge(incoming)
+        guard !retryState.isEmpty else { return }
+        let combined = retryState.snapshot()
+        do {
+            try writer(path, combined)
+            retryState.clear()
+        } catch {
+            NSLog("agentz: could not save usage stats: %@", "\(error)")
+        }
+    }
 
     /// Drains the in-memory buffer and writes asynchronously on a background serial queue.
-    /// Failed writes (e.g. `SQLITE_BUSY`) are merged back into the buffer for the next retry.
+    /// Failed writes (e.g. `SQLITE_BUSY`) stay on the writer queue for the next flush or quit.
     func flushAsync() {
         guard enabled else { return }
         lastFlushMonotonic = monotonicClock()
         let batch = drainBatch()
-        guard !batch.activity.isEmpty || !batch.features.isEmpty else { return }
         let path = dbPath
         let write = writer
-        writeQueue.async { [weak self] in
-            do {
-                try write(path, batch)
-            } catch {
-                NSLog("agentz: could not save usage stats: %@", "\(error)")
-                Task { @MainActor [weak self] in
-                    self?.mergeBack(batch)
-                }
-            }
+        let retry = retryState
+        writeQueue.async {
+            Self.writeWithRetry(incoming: batch, retryState: retry, path: path, writer: write)
         }
     }
 
@@ -379,17 +454,9 @@ final class UsageTracker {
         }
         let path = dbPath
         let write = writer
-        writeQueue.async { [weak self] in
-            if !batch.activity.isEmpty || !batch.features.isEmpty {
-                do {
-                    try write(path, batch)
-                } catch {
-                    NSLog("agentz: could not save usage stats: %@", "\(error)")
-                    Task { @MainActor [weak self] in
-                        self?.mergeBack(batch)
-                    }
-                }
-            }
+        let retry = retryState
+        writeQueue.async {
+            Self.writeWithRetry(incoming: batch, retryState: retry, path: path, writer: write)
             let result = Result { try work(path) }
             Task { @MainActor in
                 completion(result)
@@ -397,51 +464,17 @@ final class UsageTracker {
         }
     }
 
-    /// Flushes any buffered stats synchronously. Intended only for app quit and tests.
+    /// Flushes any buffered stats (and any earlier failed async batches) synchronously.
+    /// Intended only for app quit and tests.
     func flushSync() {
         guard enabled else { return }
         lastFlushMonotonic = monotonicClock()
         let batch = drainBatch()
         let path = dbPath
         let write = writer
-        var failed = false
+        let retry = retryState
         writeQueue.sync {
-            guard !batch.activity.isEmpty || !batch.features.isEmpty else { return }
-            do {
-                try write(path, batch)
-            } catch {
-                failed = true
-                NSLog("agentz: could not save usage stats: %@", "\(error)")
-            }
-        }
-        if failed {
-            mergeBack(batch)
-        }
-    }
-
-    /// Re-merges a failed batch into the in-memory buffers so transient lock
-    /// errors do not drop stats. Bounded to avoid unbounded memory growth on a
-    /// permanently unwritable filesystem.
-    private func mergeBack(_ batch: StatsBatch) {
-        for item in batch.activity {
-            let key = ActivityKey(day: item.day, kind: item.kind, project: item.project)
-            if activityBuffer[key] == nil, activityBuffer.count >= Self.maxBufferedKeys { continue }
-            var acc = activityBuffer[key] ?? ActivityAccum()
-            acc.busySecs += item.busySecs
-            acc.focusedSecs += item.focusedSecs
-            acc.busySpans += item.busySpans
-            activityBuffer[key] = acc
-        }
-        for item in batch.features {
-            let key = FeatureKey(
-                day: item.day,
-                category: item.category,
-                source: item.source,
-                name: item.name,
-                project: item.project
-            )
-            if featureBuffer[key] == nil, featureBuffer.count >= Self.maxBufferedKeys { continue }
-            featureBuffer[key, default: 0] += item.count
+            Self.writeWithRetry(incoming: batch, retryState: retry, path: path, writer: write)
         }
     }
 

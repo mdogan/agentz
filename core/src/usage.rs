@@ -767,7 +767,24 @@ fn save_antigravity(v: &Value) {
     }
     // Empty until the first prompt.
     if let (Some(dir), Some(id)) = (antigravity_status_dir(), v["conversation_id"].as_str()) {
-        save_status(&dir, id, &LiveStatus::from_antigravity(v));
+        let status = LiveStatus::from_antigravity(v);
+        save_status(&dir, id, &status);
+        let window = &v["context_window"];
+        let total_in = window["total_input_tokens"].as_u64().unwrap_or(0);
+        let total_out = window["total_output_tokens"].as_u64().unwrap_or(0);
+        if total_in > 0 || total_out > 0 {
+            let cwd = v["workspace"]["current_dir"]
+                .as_str()
+                .or_else(|| v["cwd"].as_str());
+            crate::stats::record_antigravity_tokens(
+                None,
+                id,
+                status.model.as_deref(),
+                cwd,
+                total_in,
+                total_out,
+            );
+        }
     }
 }
 

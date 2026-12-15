@@ -305,6 +305,9 @@ struct UsageStatsTests {
                             sources: [FeatureSourceCount(source: "ui", count: 1)]
                         ),
                     ],
+                    dailyTokens: [],
+                    agentTokenTotals: [],
+                    modelTokenTotals: [],
                     projects: ["/repo/a", "/repo/b", "/repo/c"],
                     activeDays: 1,
                     firstDay: "2026-12-15",
@@ -315,7 +318,7 @@ struct UsageStatsTests {
 
         let gate = LoaderGate()
         let tracker = UsageTracker(enabled: true, flushInterval: 999, writer: { _, _ in })
-        let store = StatsViewerStore(tracker: tracker) { _, _, _, project in
+        let store = StatsViewerStore(tracker: tracker, tokenSyncer: { _ in }) { _, _, _, project in
             gate.load(project: project)
         }
 
@@ -341,6 +344,114 @@ struct UsageStatsTests {
         #expect(store.selectedProject == "/repo/c")
         #expect(store.summary.features.first?.name == "from_c")
         #expect(gate.requestedProjects == ["/repo/a", "/repo/c"])
+    }
+
+    @Test
+    func asyncFailureFollowedImmediatelyByFlushSyncRetriesOnQuit() {
+        let cal = Self.utcCalendar()
+        let now = Self.date(2026, 12, 15, 14, 0, 0)
+
+        struct SimulatedBusyError: Error {}
+        final class FlakyWriter: @unchecked Sendable {
+            let lock = NSLock()
+            var attempts = 0
+            var saved: [StatsBatch] = []
+
+            func write(_ batch: StatsBatch) throws {
+                lock.lock()
+                defer { lock.unlock() }
+                attempts += 1
+                if attempts == 1 { throw SimulatedBusyError() }
+                saved.append(batch)
+            }
+        }
+
+        let flaky = FlakyWriter()
+        let tracker = UsageTracker(
+            enabled: true,
+            wallClock: { now },
+            calendar: cal,
+            flushInterval: 999,
+            writer: { _, batch in try flaky.write(batch) }
+        )
+
+        tracker.recordFeature(category: "git", source: "menu", name: "fetch", project: "/repo/a")
+        // Async flush fails on the writer queue; immediate flushSync (simulating quit)
+        // must retry the failed batch even though the main-actor buffer is now empty.
+        tracker.flushAsync()
+        tracker.flushSync()
+
+        #expect(flaky.attempts == 2)
+        #expect(flaky.saved.count == 1)
+        #expect(flaky.saved[0].features.first?.name == "fetch")
+        #expect(flaky.saved[0].features.first?.count == 1)
+    }
+
+    @Test
+    func timerTickDuringSlowLoadDoesNotInvalidateInFlightResult() async {
+        final class SlowLoader: @unchecked Sendable {
+            let release = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var callCount = 0
+
+            var started: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return callCount > 0
+            }
+
+            func load() -> StatsSummary {
+                lock.lock()
+                callCount += 1
+                lock.unlock()
+                _ = release.wait(timeout: .now() + 5)
+                return StatsSummary(
+                    dailyActivity: [],
+                    kindTotals: [],
+                    features: [
+                        FeatureStat(
+                            category: "menu",
+                            name: "slow_ok",
+                            count: 1,
+                            sources: [FeatureSourceCount(source: "menu", count: 1)]
+                        ),
+                    ],
+                    dailyTokens: [],
+                    agentTokenTotals: [],
+                    modelTokenTotals: [],
+                    projects: [],
+                    activeDays: 1,
+                    firstDay: "2026-12-15",
+                    lastDay: "2026-12-15"
+                )
+            }
+        }
+
+        let loader = SlowLoader()
+        let tracker = UsageTracker(enabled: true, flushInterval: 999, writer: { _, _ in })
+        let store = StatsViewerStore(tracker: tracker, tokenSyncer: { _ in }) { _, _, _, _ in
+            loader.load()
+        }
+
+        store.reload(syncTokens: true)
+        for _ in 0 ..< 100 where !loader.started {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(loader.started)
+
+        // Simulate multiple 15s timer ticks firing while the slow load is in flight.
+        store.timerTick()
+        store.timerTick()
+
+        loader.release.signal()
+
+        for _ in 0 ..< 100 {
+            if store.summary.features.first?.name == "slow_ok" { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(store.summary.features.first?.name == "slow_ok")
+        #expect(loader.callCount == 1)
     }
 
     @Test

@@ -27,6 +27,7 @@ mod project;
 mod sessions;
 mod state;
 mod stats;
+mod tokens;
 mod turns;
 mod usage;
 mod worktree;
@@ -36,7 +37,7 @@ use models::ModelChoice;
 use procs::{Leftover, RunningElsewhere};
 use sessions::{Agent, Session, SessionKey};
 use state::SavedState;
-use stats::{StatsBatch, StatsSummary};
+use stats::{StatsBatch, StatsSummary, TokenSyncReport};
 use turns::{TerminalSignal, TurnUpdate};
 use usage::Limits;
 use worktree::{Branch, Cleanup, NewWorktree, Worktree};
@@ -864,6 +865,13 @@ pub fn stats_record_batch(db_path: Option<PathBuf>, batch: StatsBatch) -> Result
 #[uniffi::export]
 pub fn stats_record_cli_feature(category: String, name: String, project: Option<PathBuf>) {
     stats::record_cli_feature(&category, &name, project.as_deref());
+}
+
+/// Scans all local Claude Code and Codex transcripts and updates token stats
+/// in SQLite. Unchanged files are skipped.
+#[uniffi::export]
+pub fn stats_sync_tokens(db_path: Option<PathBuf>) -> Result<TokenSyncReport, CoreError> {
+    Ok(stats::sync_tokens(db_path.as_deref())?)
 }
 
 /// Reads aggregated usage stats for an optional local date range (`YYYY-MM-DD`)
