@@ -5,8 +5,14 @@
 //! (override with `AGENTZ_STATS_DB`). Opened in WAL mode with a busy timeout
 //! so multiple windows and CLI helpers (`agentz msg`, `agentz statusline`) can
 //! share it safely.
+//!
+//! Token usage is kept per event for the last [`SEAL_AFTER_DAYS`] days, so
+//! recent transcripts can still be corrected (streamed updates, forks,
+//! rewrites). Older days are sealed: only their daily totals
+//! (`token_daily`) and a hash of each event key (`token_sealed`, so a later
+//! copy of the event is never counted again) are kept.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -24,6 +30,9 @@ use crate::tokens::{self, FileStamp, ParseState, ParsedTokenFile};
 pub const STATS_DB_ENV: &str = "AGENTZ_STATS_DB";
 
 const SCHEMA_VERSION: i64 = 1;
+
+/// Days of token usage kept per event before being sealed into daily totals.
+pub const SEAL_AFTER_DAYS: u64 = 30;
 
 #[derive(Clone, Debug, PartialEq, uniffi::Record)]
 pub struct ActivityDelta {
@@ -298,6 +307,10 @@ fn open_rw(path: &Path) -> Result<Connection> {
     .with_context(|| format!("opening stats database {}", path.display()))?;
     if !existed {
         let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        // Sealing frees many pages at once; incremental auto-vacuum lets it
+        // give them back to the file system. It can be turned on only in a
+        // new file, before WAL mode and the first table.
+        conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     }
     conn.busy_timeout(Duration::from_millis(2000))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
@@ -380,6 +393,35 @@ fn init_schema(conn: &Connection) -> Result<()> {
         );
         CREATE INDEX IF NOT EXISTS idx_token_usage_day ON token_usage(day);
         CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project, day);
+
+        -- Token totals per day, agent, model and project: what summaries read.
+        -- Kept in step with token_usage on every write, and after sealing the
+        -- only record of days older than SEAL_AFTER_DAYS.
+        CREATE TABLE IF NOT EXISTS token_daily (
+            day                 TEXT NOT NULL,
+            agent               TEXT NOT NULL,
+            model               TEXT NOT NULL,
+            project             TEXT NOT NULL,
+            input_tokens        INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
+            output_tokens       INTEGER NOT NULL DEFAULT 0,
+            event_count         INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (day, agent, model, project)
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS idx_token_daily_project ON token_daily(project, day);
+
+        -- 64-bit FNV-1a hashes of sealed event keys. Their tokens stay in
+        -- token_daily; a later copy of the event (in a fork, or a file read
+        -- again) is skipped. The hash is the rowid, so no extra index.
+        CREATE TABLE IF NOT EXISTS token_sealed (
+            key_hash INTEGER PRIMARY KEY
+        );
+
+        CREATE TABLE IF NOT EXISTS stats_meta (
+            key   TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        ) WITHOUT ROWID;
 
         -- One row per transcript file, and per Antigravity conversation (as
         -- `agy:<conversation id>`, with no stamp or parse state), giving
@@ -532,7 +574,13 @@ pub fn sync_tokens(db_path: Option<&Path>) -> Result<TokenSyncReport> {
         .map(|home| vec![home.join("sessions"), home.join("archived_sessions")])
         .unwrap_or_default();
     let codex_refs: Vec<&Path> = codex_dirs.iter().map(PathBuf::as_path).collect();
-    sync_tokens_in(db_path, claude_dir.as_deref(), &codex_refs, &local_day)
+    sync_tokens_in(
+        db_path,
+        claude_dir.as_deref(),
+        &codex_refs,
+        &local_day,
+        SystemTime::now(),
+    )
 }
 
 fn sync_tokens_in(
@@ -540,6 +588,7 @@ fn sync_tokens_in(
     claude_projects: Option<&Path>,
     codex_dirs: &[&Path],
     day_fn: &impl Fn(SystemTime) -> String,
+    now: SystemTime,
 ) -> Result<TokenSyncReport> {
     let path = match db_path {
         Some(p) => p.to_path_buf(),
@@ -562,6 +611,10 @@ fn sync_tokens_in(
         }
     }
 
+    let on_disk: HashSet<String> = candidates
+        .iter()
+        .map(|(_, p)| p.to_string_lossy().into_owned())
+        .collect();
     let mut report = TokenSyncReport {
         files_scanned: candidates.len() as u64,
         ..TokenSyncReport::default()
@@ -609,7 +662,92 @@ fn sync_tokens_in(
     if !chunk.is_empty() {
         write_token_chunk(&path, &mut conn, &chunk, &mut report)?;
     }
+
+    // Seal days older than the window, at most once per day.
+    let cutoff = day_fn(now - Duration::from_secs(SEAL_AFTER_DAYS * 86_400));
+    if path.is_file() && read_meta(&path, SEALED_BEFORE_KEY).as_deref() < Some(cutoff.as_str()) {
+        if conn.is_none() {
+            conn = Some(open_rw(&path)?);
+        }
+        if let Some(conn) = conn.as_mut() {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            seal_tokens_before(&tx, &cutoff)?;
+            prune_token_files(&tx, &stored, &on_disk)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO stats_meta (key, value) VALUES (?1, ?2)",
+                params![SEALED_BEFORE_KEY, cutoff],
+            )?;
+            tx.commit()?;
+            // Return the pages sealing freed (a no-op without auto-vacuum).
+            // Each step frees one page, so step until it is done.
+            let mut vacuum = conn.prepare("PRAGMA incremental_vacuum")?;
+            let mut steps = vacuum.query([])?;
+            while steps.next()?.is_some() {}
+        }
+    }
     Ok(report)
+}
+
+/// `stats_meta` key: days before this one are sealed.
+const SEALED_BEFORE_KEY: &str = "token_sealed_before";
+
+/// Moves days before `cutoff` out of the per-event tables: their totals stay
+/// in `token_daily`, and their keys go to `token_sealed`.
+fn seal_tokens_before(conn: &Connection, cutoff: &str) -> Result<()> {
+    let keys: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT event_key FROM token_usage WHERE day < ?1")?;
+        stmt.query_map(params![cutoff], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut seal =
+        conn.prepare_cached("INSERT OR IGNORE INTO token_sealed (key_hash) VALUES (?1)")?;
+    let mut drop_events = conn.prepare_cached("DELETE FROM token_events WHERE event_key = ?1")?;
+    for key in &keys {
+        seal.execute(params![key_hash(key)])?;
+        // Every copy goes, including a fork's copy with a later day.
+        drop_events.execute(params![key])?;
+    }
+    conn.execute("DELETE FROM token_usage WHERE day < ?1", params![cutoff])?;
+    Ok(())
+}
+
+/// Drops `token_files` rows that have no events left and whose file is gone
+/// (deleted, or moved and read again under its new path), and Antigravity
+/// conversation rows with no events left.
+fn prune_token_files(
+    conn: &Connection,
+    stored: &HashMap<String, StoredTokenFile>,
+    on_disk: &HashSet<String>,
+) -> Result<()> {
+    let mut prune = conn.prepare_cached(
+        "DELETE FROM token_files WHERE source_path = ?1
+           AND NOT EXISTS (SELECT 1 FROM token_events WHERE file_id = token_files.id)",
+    )?;
+    for path in stored.keys().filter(|p| !on_disk.contains(*p)) {
+        prune.execute(params![path])?;
+    }
+    Ok(())
+}
+
+/// 64-bit FNV-1a. Fixed, so hashes stored in `token_sealed` stay valid in
+/// every later version.
+fn key_hash(key: &str) -> i64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in key.bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    i64::from_ne_bytes(hash.to_ne_bytes())
+}
+
+fn read_meta(path: &Path, key: &str) -> Option<String> {
+    let conn = open_ro(path).ok()?;
+    conn.query_row(
+        "SELECT value FROM stats_meta WHERE key = ?1",
+        params![key],
+        |row| row.get(0),
+    )
+    .ok()
 }
 
 /// Files parsed and written per transaction, so the first backfill neither
@@ -644,6 +782,7 @@ fn write_token_chunk(
         let mut file_keys =
             tx.prepare_cached("SELECT event_key FROM token_events WHERE file_id = ?1")?;
         let mut delete_events = tx.prepare_cached("DELETE FROM token_events WHERE file_id = ?1")?;
+        let mut sealed = tx.prepare_cached("SELECT 1 FROM token_sealed WHERE key_hash = ?1")?;
         let mut set_project =
             tx.prepare_cached("UPDATE token_events SET project = ?2 WHERE file_id = ?1")?;
         // A message already stored from this file is replaced only by a
@@ -729,6 +868,10 @@ fn write_token_chunk(
                 set_project.execute(params![file_id, item.project])?;
             }
             for ev in &parsed.events {
+                // Already counted in a sealed day.
+                if sealed.exists(params![key_hash(&ev.event_key)])? {
+                    continue;
+                }
                 upsert_event.execute(params![
                     file_id,
                     ev.event_key,
@@ -755,7 +898,13 @@ fn write_token_chunk(
 /// Recomputes `token_usage` for each event key: the largest copy of the event
 /// across files (ties: the file synced first), so a fork neither counts its
 /// parent's messages twice nor loses them when the parent file is cut down.
+/// `token_daily` moves with it: the old copy is taken out, the new one added.
 fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()> {
+    let mut current = conn.prepare_cached(
+        "SELECT day, agent, model, project,
+                input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
+         FROM token_usage WHERE event_key = ?1",
+    )?;
     let mut delete = conn.prepare_cached("DELETE FROM token_usage WHERE event_key = ?1")?;
     let mut pick = conn.prepare_cached(
         "INSERT INTO token_usage (
@@ -770,9 +919,49 @@ fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()>
                   file_id ASC
          LIMIT 1",
     )?;
+    let mut add_daily = conn.prepare_cached(
+        "INSERT INTO token_daily (
+            day, agent, model, project,
+            input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, event_count
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+         ON CONFLICT(day, agent, model, project) DO UPDATE SET
+            input_tokens = input_tokens + excluded.input_tokens,
+            cached_input_tokens = cached_input_tokens + excluded.cached_input_tokens,
+            cache_write_tokens = cache_write_tokens + excluded.cache_write_tokens,
+            output_tokens = output_tokens + excluded.output_tokens,
+            event_count = event_count + excluded.event_count",
+    )?;
+    let mut drop_empty_daily = conn.prepare_cached(
+        "DELETE FROM token_daily
+         WHERE day = ?1 AND agent = ?2 AND model = ?3 AND project = ?4 AND event_count <= 0",
+    )?;
+    type Row = (String, String, String, String, i64, i64, i64, i64);
+    let read = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Row> {
+        Ok((
+            row.get(0)?,
+            row.get(1)?,
+            row.get(2)?,
+            row.get(3)?,
+            row.get(4)?,
+            row.get(5)?,
+            row.get(6)?,
+            row.get(7)?,
+        ))
+    };
     for key in keys {
+        if let Some((day, agent, model, project, i, c, w, o)) =
+            current.query_row(params![key], read).optional()?
+        {
+            add_daily.execute(params![day, agent, model, project, -i, -c, -w, -o, -1])?;
+            drop_empty_daily.execute(params![day, agent, model, project])?;
+        }
         delete.execute(params![key])?;
         pick.execute(params![key])?;
+        if let Some((day, agent, model, project, i, c, w, o)) =
+            current.query_row(params![key], read).optional()?
+        {
+            add_daily.execute(params![day, agent, model, project, i, c, w, o, 1])?;
+        }
     }
     Ok(())
 }
@@ -1034,7 +1223,7 @@ pub fn summary(
              UNION
              SELECT DISTINCT project FROM feature_daily WHERE project != ''
              UNION
-             SELECT DISTINCT project FROM token_usage WHERE project != ''",
+             SELECT DISTINCT project FROM token_daily WHERE project != ''",
         )?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
         for r in rows {
@@ -1170,8 +1359,8 @@ pub fn summary(
     {
         let mut stmt = conn.prepare(
             "SELECT day, agent, model, SUM(input_tokens), SUM(cached_input_tokens),
-                    SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
-             FROM token_usage
+                    SUM(cache_write_tokens), SUM(output_tokens), SUM(event_count)
+             FROM token_daily
              WHERE (?1 IS NULL OR day >= ?1)
                AND (?2 IS NULL OR day <= ?2)
                AND (?3 IS NULL OR project = ?3)
@@ -1475,6 +1664,11 @@ mod tests {
         assert_eq!(&today[7..8], "-");
     }
 
+    /// A fixed "now" for token syncs, so sealing never depends on the real date.
+    fn test_now() -> SystemTime {
+        sessions::parse_time("2026-12-16T12:00:00Z").unwrap()
+    }
+
     fn temp_dir(prefix: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("{prefix}-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
@@ -1504,7 +1698,14 @@ mod tests {
         .unwrap();
 
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        let r1 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
+        let r1 = sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude-projects")),
+            &[],
+            &utc,
+            test_now(),
+        )
+        .unwrap();
         assert_eq!(r1.files_scanned, 1);
         assert_eq!(r1.files_updated, 1);
 
@@ -1520,7 +1721,14 @@ mod tests {
         assert_eq!(s1.projects, ["/work/repo-a"]);
 
         // Replay with unchanged file skips work and keeps totals identical.
-        let r2 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
+        let r2 = sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude-projects")),
+            &[],
+            &utc,
+            test_now(),
+        )
+        .unwrap();
         assert_eq!(r2.files_updated, 0);
         assert_eq!(summary(Some(&db), None, None, None).unwrap(), s1);
 
@@ -1535,7 +1743,14 @@ mod tests {
             ),
         )
         .unwrap();
-        let r3 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
+        let r3 = sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude-projects")),
+            &[],
+            &utc,
+            test_now(),
+        )
+        .unwrap();
         assert_eq!(r3.files_updated, 1);
 
         let s3 = summary(Some(&db), None, None, None).unwrap();
@@ -1555,8 +1770,14 @@ mod tests {
             ),
         )
         .unwrap();
-        let r_parent_trunc =
-            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
+        let r_parent_trunc = sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude-projects")),
+            &[],
+            &utc,
+            test_now(),
+        )
+        .unwrap();
         assert_eq!(r_parent_trunc.files_updated, 1);
         let s_after_parent_trunc = summary(Some(&db), None, None, None).unwrap();
         assert_eq!(s_after_parent_trunc.agent_token_totals[0].input_tokens, 15);
@@ -1574,7 +1795,14 @@ mod tests {
             ),
         )
         .unwrap();
-        let r4 = sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), &[], &utc).unwrap();
+        let r4 = sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude-projects")),
+            &[],
+            &utc,
+            test_now(),
+        )
+        .unwrap();
         assert_eq!(r4.files_updated, 1);
         let s4 = summary(Some(&db), None, None, None).unwrap();
         assert!(s4.agent_token_totals.is_empty());
@@ -1619,7 +1847,14 @@ mod tests {
         fs::write(codex_dir.join("rollout-u.jsonl"), &codex_bytes).unwrap();
 
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        sync_tokens_in(Some(&db), Some(&root.join("claude")), &[&codex_dir], &utc).unwrap();
+        sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude")),
+            &[&codex_dir],
+            &utc,
+            test_now(),
+        )
+        .unwrap();
         let s = summary(Some(&db), None, None, None).unwrap();
         let by_agent: HashMap<_, _> = s.agent_token_totals.iter().map(|a| (a.agent, a)).collect();
         assert_eq!(by_agent[&Agent::Claude].input_tokens, 40);
@@ -1666,7 +1901,14 @@ mod tests {
         )
         .unwrap();
 
-        sync_tokens_in(Some(&db), None, &[&root.join("codex-sessions")], &tz_plus3).unwrap();
+        sync_tokens_in(
+            Some(&db),
+            None,
+            &[&root.join("codex-sessions")],
+            &tz_plus3,
+            test_now(),
+        )
+        .unwrap();
         let s = summary(Some(&db), None, None, None).unwrap();
 
         assert_eq!(s.daily_tokens.len(), 2);
@@ -1706,7 +1948,14 @@ mod tests {
         )
         .unwrap();
 
-        sync_tokens_in(Some(&db), None, &[&root.join("codex-sessions")], &tz_plus3).unwrap();
+        sync_tokens_in(
+            Some(&db),
+            None,
+            &[&root.join("codex-sessions")],
+            &tz_plus3,
+            test_now(),
+        )
+        .unwrap();
         let s2 = summary(Some(&db), None, None, None).unwrap();
         let tot = &s2.agent_token_totals[0];
         // Call 1 (200/800/50) + Call 2 (100/500/30) + Call 3 (100/300/40)
@@ -1731,7 +1980,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("s.jsonl");
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        let sync = || sync_tokens_in(Some(&db), Some(&root.join("claude")), &[], &utc).unwrap();
+        let sync = || {
+            sync_tokens_in(Some(&db), Some(&root.join("claude")), &[], &utc, test_now()).unwrap()
+        };
         let append = |text: &str| {
             fs::OpenOptions::new()
                 .append(true)
@@ -1813,7 +2064,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let file = dir.join("rollout-x.jsonl");
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        let sync = || sync_tokens_in(Some(&db), None, &[&dir], &utc).unwrap();
+        let sync = || sync_tokens_in(Some(&db), None, &[&dir], &utc, test_now()).unwrap();
         let append = |text: &str| {
             fs::OpenOptions::new()
                 .append(true)
@@ -1878,8 +2129,16 @@ mod tests {
         fs::create_dir_all(&sessions).unwrap();
         fs::create_dir_all(&archived).unwrap();
         let utc = |t: SystemTime| day_with_offset(t, 0);
-        let sync =
-            || sync_tokens_in(Some(&db), None, &[&root.join("sessions"), &archived], &utc).unwrap();
+        let sync = || {
+            sync_tokens_in(
+                Some(&db),
+                None,
+                &[&root.join("sessions"), &archived],
+                &utc,
+                test_now(),
+            )
+            .unwrap()
+        };
         let output = || {
             let s = summary(Some(&db), None, None, None).unwrap();
             s.agent_token_totals.first().map(|t| {
@@ -1935,6 +2194,97 @@ mod tests {
         let _ = fs::remove_file(root.join("stats.db-shm"));
         sync();
         assert_eq!(output(), Some((500, 1500, 100, 3)));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sealing_keeps_old_totals_and_never_counts_sealed_events_again() {
+        let root = temp_dir("agentz-tokens-seal");
+        let db = root.join("stats.db");
+        let dir = root.join("claude").join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.jsonl");
+        let b = dir.join("b.jsonl");
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        let sync = |now: SystemTime| {
+            sync_tokens_in(Some(&db), Some(&root.join("claude")), &[], &utc, now).unwrap()
+        };
+        let rows = |table: &str| -> i64 {
+            Connection::open(&db)
+                .unwrap()
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap()
+        };
+        let totals = || {
+            let s = summary(Some(&db), None, None, None).unwrap();
+            s.agent_token_totals
+                .first()
+                .map(|t| (t.input_tokens, t.output_tokens, t.event_count))
+        };
+        let early = sessions::parse_time("2026-10-02T12:00:00Z").unwrap();
+        let day = Duration::from_secs(86_400);
+
+        fs::write(
+            &a,
+            concat!(
+                r#"{"type":"user","cwd":"/work/seal","timestamp":"2026-10-01T09:00:00Z","message":{"content":"hi"}}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-10-01T09:00:01Z","message":{"id":"m_old","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":20}}}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-15T09:00:00Z","message":{"id":"m_new","model":"claude-opus-4-6","usage":{"input_tokens":1,"output_tokens":2}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+
+        // Nothing is old yet on Oct 2.
+        sync(early);
+        assert_eq!(rows("token_sealed"), 0);
+        let before = summary(Some(&db), None, None, None).unwrap();
+
+        // On Dec 16, Oct 1 is sealed: same summary, fewer per-event rows.
+        sync(test_now());
+        assert_eq!(summary(Some(&db), None, None, None).unwrap(), before);
+        assert_eq!(totals(), Some((11, 22, 2)));
+        assert_eq!(rows("token_events"), 1);
+        assert_eq!(rows("token_usage"), 1);
+        assert_eq!(rows("token_sealed"), 1);
+        let oct1 = summary(
+            Some(&db),
+            Some("2026-10-01"),
+            Some("2026-10-01"),
+            Some("/work/seal"),
+        )
+        .unwrap();
+        assert_eq!(oct1.agent_token_totals[0].output_tokens, 20);
+
+        // A fork copying the sealed message counts only its new one.
+        fs::write(
+            &b,
+            concat!(
+                r#"{"type":"user","cwd":"/work/seal","timestamp":"2026-12-15T10:00:00Z","message":{"content":"fork"}}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-10-01T09:00:01Z","message":{"id":"m_old","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":20}}}"#, "\n",
+                r#"{"type":"assistant","timestamp":"2026-12-15T10:00:01Z","message":{"id":"m_fork","model":"claude-opus-4-6","usage":{"input_tokens":100,"output_tokens":200}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        sync(test_now());
+        assert_eq!(totals(), Some((111, 222, 3)));
+
+        // Cutting a.jsonl down removes its recent message; the sealed day stays.
+        fs::write(
+            &a,
+            concat!(
+                r#"{"type":"user","cwd":"/work/seal","timestamp":"2026-10-01T09:00:00Z","message":{"content":"hi"}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        sync(test_now());
+        assert_eq!(totals(), Some((110, 220, 2)));
+
+        // Once a.jsonl is gone and has no events left, the next seal drops its row.
+        fs::remove_file(&a).unwrap();
+        sync(test_now() + day);
+        assert_eq!(rows("token_files"), 1);
+        assert_eq!(totals(), Some((110, 220, 2)));
 
         fs::remove_dir_all(root).unwrap();
     }
