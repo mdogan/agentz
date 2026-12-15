@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -67,6 +68,10 @@ pub struct ParseState {
     /// Codex: the file's first cumulative `total_token_usage`, shared by a
     /// session and every fork copied from it (part of the event key).
     pub first_total: Option<(u64, u64, u64)>,
+    /// Codex: fingerprint of the first token_count's `rate_limits` (part of
+    /// the event key). Copies keep it byte for byte; unrelated sessions that
+    /// happen to start with the same totals differ here.
+    pub first_limits: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
@@ -75,6 +80,8 @@ pub struct ParsedTokenFile {
     pub stamp: FileStamp,
     /// State after this parse.
     pub state: ParseState,
+    /// The first [`TAIL_LEN`] bytes of the file (at most `state.offset`).
+    pub head: Vec<u8>,
     /// The last [`TAIL_LEN`] bytes before `state.offset`.
     pub tail: Vec<u8>,
     /// True when parsing started at byte 0, so rows from earlier parses of
@@ -84,14 +91,22 @@ pub struct ParsedTokenFile {
     pub events: Vec<ParsedTokenEvent>,
 }
 
-/// What an earlier parse saved: its state and the bytes before its offset.
-pub type Resume<'a> = (&'a ParseState, &'a [u8]);
+/// What an earlier parse saved: its state, the file's first bytes, and the
+/// bytes just before its offset.
+#[derive(Clone, Copy, Debug)]
+pub struct Resume<'a> {
+    pub state: &'a ParseState,
+    pub head: &'a [u8],
+    pub tail: &'a [u8],
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileStamp {
     pub len: u64,
     pub mtime_secs: i64,
     pub mtime_nanos: u32,
+    /// Changes when the file is replaced, as most tools do when rewriting.
+    pub inode: u64,
 }
 
 pub fn file_stamp(path: &Path) -> Option<(FileStamp, SystemTime)> {
@@ -105,6 +120,7 @@ pub fn file_stamp(path: &Path) -> Option<(FileStamp, SystemTime)> {
         len: meta.len(),
         mtime_secs: i64::try_from(dur.as_secs()).unwrap_or(0),
         mtime_nanos: dur.subsec_nanos(),
+        inode: meta.ino(),
     };
     Some((stamp, mtime))
 }
@@ -134,36 +150,52 @@ fn walk_into(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// True when `file` still holds `tail` just before `offset`, so it was only
-/// appended to since the parse that saved them.
-fn still_appended(file: &mut File, len: u64, offset: u64, tail: &[u8]) -> bool {
+/// 64-bit FNV-1a. Fixed, so stored hashes stay valid in every later version.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+fn read_at(file: &mut File, at: u64, len: usize) -> Option<Vec<u8>> {
+    let mut buf = vec![0; len];
+    file.seek(SeekFrom::Start(at)).ok()?;
+    file.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// True when `file` still starts with `resume.head` and holds `resume.tail`
+/// just before the saved offset, so it was only appended to since.
+fn still_appended(file: &mut File, len: u64, resume: &Resume<'_>) -> bool {
+    let offset = resume.state.offset;
     if offset == 0 {
         return true;
     }
-    if offset > len || tail.is_empty() || tail.len() as u64 > offset {
+    let (head, tail) = (resume.head, resume.tail);
+    if offset > len || head.is_empty() || tail.is_empty() || tail.len() as u64 > offset {
         return false;
     }
-    let mut buf = vec![0; tail.len()];
-    file.seek(SeekFrom::Start(offset - tail.len() as u64))
-        .is_ok()
-        && file.read_exact(&mut buf).is_ok()
-        && buf == tail
+    read_at(file, 0, head.len()).is_some_and(|b| b == head)
+        && read_at(file, offset - tail.len() as u64, tail.len()).is_some_and(|b| b == tail)
 }
 
 /// Reads the complete lines of `path` after `resume` (or from byte 0 when
 /// the file was rewritten or there is nothing to resume) and hands each valid
 /// UTF-8 line to `on_line` with its 1-based line number.
-/// Returns the new state, the new tail, and whether it started at byte 0.
+/// Returns the new state, head and tail, and whether it started at byte 0.
 fn scan_lines(
     path: &Path,
     resume: Option<Resume<'_>>,
     mut on_line: impl FnMut(&mut ParseState, u64, &str),
-) -> Option<(ParseState, Vec<u8>, bool)> {
+) -> Option<(ParseState, Vec<u8>, Vec<u8>, bool)> {
     let mut file = File::open(path).ok()?;
     let len = file.metadata().ok()?.len();
-    let resume = resume.filter(|&(state, tail)| still_appended(&mut file, len, state.offset, tail));
+    let resume = resume.filter(|r| still_appended(&mut file, len, r));
     let (mut state, mut tail, reset) = match resume {
-        Some((state, tail)) => (state.clone(), tail.to_vec(), false),
+        Some(r) => (r.state.clone(), r.tail.to_vec(), false),
         None => (ParseState::default(), Vec::new(), true),
     };
     file.seek(SeekFrom::Start(state.offset)).ok()?;
@@ -200,7 +232,11 @@ fn scan_lines(
         let line_no = state.lines;
         on_line(&mut state, line_no, line);
     }
-    Some((state, tail, reset))
+    let head_len = usize::try_from(state.offset)
+        .unwrap_or(usize::MAX)
+        .min(TAIL_LEN);
+    let head = read_at(reader.get_mut(), 0, head_len)?;
+    Some((state, head, tail, reset))
 }
 
 /// Parses a Claude Code JSONL transcript, deduplicating streamed updates by
@@ -215,7 +251,7 @@ pub fn parse_claude_file(
     let source_path = path.to_string_lossy().into_owned();
     let mut by_key: HashMap<String, ParsedTokenEvent> = HashMap::new();
 
-    let (state, tail, reset) = scan_lines(path, resume, |state, line_no, line| {
+    let (state, head, tail, reset) = scan_lines(path, resume, |state, line_no, line| {
         let needs_cwd = state.cwd.is_empty() && line.contains("\"cwd\"");
         let has_usage = line.contains("\"type\":\"assistant\"")
             && line.contains("\"usage\":{")
@@ -299,6 +335,7 @@ pub fn parse_claude_file(
         source_path,
         stamp,
         state,
+        head,
         tail,
         reset,
         events: by_key.into_values().collect(),
@@ -318,7 +355,7 @@ pub fn parse_codex_file(
     let source_path = path.to_string_lossy().into_owned();
     let mut events = Vec::new();
 
-    let (state, tail, reset) = scan_lines(path, resume, |state, line_no, line| {
+    let (state, head, tail, reset) = scan_lines(path, resume, |state, line_no, line| {
         let is_meta = line.contains("\"session_meta\"");
         let is_turn_ctx = line.contains("\"turn_context\"");
         let is_settings = line.contains("\"thread_settings_applied\"");
@@ -419,11 +456,18 @@ pub fn parse_codex_file(
             };
             state.prev_total = Some(cur);
 
-            // Keyed by running totals, not the timestamp: a fork copies its
-            // parent's token_count lines, sometimes with new timestamps, but
-            // always with the same totals from the same first total.
+            // Keyed by running totals, not the timestamp: a fork or a review
+            // subagent copies its parent's token_count lines, sometimes with
+            // new timestamps, but always with the same totals from the same
+            // first total. The first rate_limits snapshot, also copied as is,
+            // keeps unrelated sessions with equal first totals apart.
             let (f_in, f_cached, f_out) = *state.first_total.get_or_insert(cur);
-            let key = format!("codex:{f_in}:{f_cached}:{f_out}:{tot_in}:{tot_cached}:{tot_out}");
+            let limits = *state
+                .first_limits
+                .get_or_insert_with(|| fnv1a64(payload["rate_limits"].to_string().as_bytes()));
+            let key = format!(
+                "codex:{f_in}:{f_cached}:{f_out}:{limits:016x}:{tot_in}:{tot_cached}:{tot_out}"
+            );
             (d_in, d_cached, d_out, key)
         } else if let Some((l_in, l_cached, l_out)) = last_usage() {
             let key = if let Some(ts) = ts_str {
@@ -463,6 +507,7 @@ pub fn parse_codex_file(
         source_path,
         stamp,
         state,
+        head,
         tail,
         reset,
         events,

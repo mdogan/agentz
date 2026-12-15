@@ -444,6 +444,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
             first_input   INTEGER,
             first_cached  INTEGER,
             first_output  INTEGER,
+            first_limits  INTEGER,
+            inode         INTEGER NOT NULL DEFAULT 0,
+            head          BLOB NOT NULL DEFAULT x'',
             tail          BLOB NOT NULL DEFAULT x''
         );
 
@@ -630,7 +633,16 @@ fn sync_tokens_in(
         if prior.is_some_and(|p| p.stamp == stamp) {
             continue;
         }
-        let resume = prior.map(|p| (&p.state, p.tail.as_slice()));
+        // Continue only after a pure append: same file (inode) and longer.
+        // Any other change (a rewrite in place, a replaced file, a touch)
+        // parses the file again from byte 0.
+        let resume = prior
+            .filter(|p| p.stamp.inode == stamp.inode && stamp.len > p.stamp.len)
+            .map(|p| tokens::Resume {
+                state: &p.state,
+                head: &p.head,
+                tail: &p.tail,
+            });
         let fallback_day = day_fn(mtime);
         let parsed = match agent {
             Agent::Claude => {
@@ -729,15 +741,9 @@ fn prune_token_files(
     Ok(())
 }
 
-/// 64-bit FNV-1a. Fixed, so hashes stored in `token_sealed` stay valid in
-/// every later version.
+/// Hash of an event key stored in `token_sealed` (FNV-1a, fixed forever).
 fn key_hash(key: &str) -> i64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in key.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    i64::from_ne_bytes(hash.to_ne_bytes())
+    i64::from_ne_bytes(tokens::fnv1a64(key.as_bytes()).to_ne_bytes())
 }
 
 fn read_meta(path: &Path, key: &str) -> Option<String> {
@@ -811,8 +817,8 @@ fn write_token_chunk(
             "INSERT INTO token_files (
                 source_path, len, mtime_secs, mtime_nanos, parsed_offset, parsed_lines,
                 cwd, model, prev_input, prev_cached, prev_output,
-                first_input, first_cached, first_output, tail
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                first_input, first_cached, first_output, first_limits, inode, head, tail
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
              ON CONFLICT(source_path) DO UPDATE SET
                 len = excluded.len,
                 mtime_secs = excluded.mtime_secs,
@@ -827,6 +833,9 @@ fn write_token_chunk(
                 first_input = excluded.first_input,
                 first_cached = excluded.first_cached,
                 first_output = excluded.first_output,
+                first_limits = excluded.first_limits,
+                inode = excluded.inode,
+                head = excluded.head,
                 tail = excluded.tail
              RETURNING id",
         )?;
@@ -852,6 +861,11 @@ fn write_token_chunk(
                     first.map(|p| to_i64(p.0)),
                     first.map(|p| to_i64(p.1)),
                     first.map(|p| to_i64(p.2)),
+                    state
+                        .first_limits
+                        .map(|h| i64::from_ne_bytes(h.to_ne_bytes())),
+                    i64::from_ne_bytes(parsed.stamp.inode.to_ne_bytes()),
+                    parsed.head,
                     parsed.tail,
                 ],
                 |row| row.get(0),
@@ -896,9 +910,11 @@ fn write_token_chunk(
 }
 
 /// Recomputes `token_usage` for each event key: the largest copy of the event
-/// across files (ties: the file synced first), so a fork neither counts its
+/// across files, so a fork neither counts its
 /// parent's messages twice nor loses them when the parent file is cut down.
-/// `token_daily` moves with it: the old copy is taken out, the new one added.
+/// Ties go to the earliest day (a copy with rewritten timestamps never moves
+/// an event later), then to the file synced first. `token_daily` moves with
+/// it: the old copy is taken out, the new one added.
 fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()> {
     let mut current = conn.prepare_cached(
         "SELECT day, agent, model, project,
@@ -916,6 +932,7 @@ fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()>
          FROM token_events
          WHERE event_key = ?1
          ORDER BY input_tokens + cached_input_tokens + cache_write_tokens + output_tokens DESC,
+                  day ASC,
                   file_id ASC
          LIMIT 1",
     )?;
@@ -970,6 +987,7 @@ fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()>
 struct StoredTokenFile {
     stamp: FileStamp,
     state: ParseState,
+    head: Vec<u8>,
     tail: Vec<u8>,
 }
 
@@ -990,7 +1008,7 @@ fn read_token_files(path: &Path) -> HashMap<String, StoredTokenFile> {
     let Ok(mut stmt) = conn.prepare(
         "SELECT source_path, len, mtime_secs, mtime_nanos, parsed_offset, parsed_lines,
                 cwd, model, prev_input, prev_cached, prev_output,
-                first_input, first_cached, first_output, tail
+                first_input, first_cached, first_output, first_limits, inode, head, tail
          FROM token_files",
     ) else {
         return map;
@@ -1013,6 +1031,7 @@ fn read_token_files(path: &Path) -> HashMap<String, StoredTokenFile> {
                     len: to_u64(row.get(1)?),
                     mtime_secs: row.get(2)?,
                     mtime_nanos: u32::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
+                    inode: u64::from_ne_bytes(row.get::<_, i64>(15)?.to_ne_bytes()),
                 },
                 state: ParseState {
                     offset: to_u64(row.get(4)?),
@@ -1021,8 +1040,12 @@ fn read_token_files(path: &Path) -> HashMap<String, StoredTokenFile> {
                     model: row.get(7)?,
                     prev_total,
                     first_total,
+                    first_limits: row
+                        .get::<_, Option<i64>>(14)?
+                        .map(|h| u64::from_ne_bytes(h.to_ne_bytes())),
                 },
-                tail: row.get(14)?,
+                head: row.get(16)?,
+                tail: row.get(17)?,
             },
         ))
     }) else {
@@ -2285,6 +2308,186 @@ mod tests {
         sync(test_now() + day);
         assert_eq!(rows("token_files"), 1);
         assert_eq!(totals(), Some((110, 220, 2)));
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn codex_keys_keep_unrelated_sessions_apart_and_merge_unlinked_copies() {
+        let root = temp_dir("agentz-tokens-codex-limits");
+        let db = root.join("stats.db");
+        let dir = root.join("codex");
+        fs::create_dir_all(&dir).unwrap();
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        let line = |ts: &str, total: (u64, u64, u64), used: &str| {
+            format!(
+                r#"{{"timestamp":"{ts}","type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":{},"cached_input_tokens":{},"output_tokens":{}}}}},"rate_limits":{{"primary":{{"used_percent":{used}}}}}}}}}"#,
+                total.0, total.1, total.2
+            ) + "\n"
+        };
+        let meta = |id: &str, source: &str| {
+            format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{id}","source":{source},"cwd":"/work/limits"}}}}"#
+            ) + "\n"
+        };
+
+        // Two unrelated sessions start with the same totals, at different
+        // rate-limit readings: both calls count.
+        fs::write(
+            dir.join("rollout-a.jsonl"),
+            meta("a", r#""cli""#) + &line("2026-12-15T10:00:00Z", (1000, 0, 50), "10.0"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("rollout-b.jsonl"),
+            meta("b", r#""cli""#) + &line("2026-12-15T11:00:00Z", (1000, 0, 50), "12.0"),
+        )
+        .unwrap();
+        // A review subagent copies session a's history (new timestamp, no
+        // link field) and adds one call: only that call is new.
+        fs::write(
+            dir.join("rollout-review.jsonl"),
+            meta("r", r#"{"subagent":"review"}"#)
+                + &line("2026-12-15T10:05:00Z", (1000, 0, 50), "10.0")
+                + &line("2026-12-15T10:06:00Z", (1500, 0, 80), "11.0"),
+        )
+        .unwrap();
+        sync_tokens_in(Some(&db), None, &[&dir], &utc, test_now()).unwrap();
+
+        let s = summary(Some(&db), None, None, None).unwrap();
+        let t = &s.agent_token_totals[0];
+        assert_eq!(
+            (t.input_tokens, t.output_tokens, t.event_count),
+            (2500, 130, 3)
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn equal_copies_count_on_the_earliest_day() {
+        let root = temp_dir("agentz-tokens-earliest");
+        let db = root.join("stats.db");
+        let sessions = root.join("sessions");
+        let archived = root.join("archived_sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::create_dir_all(&archived).unwrap();
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        // The parent (Dec 1) is archived; its fork (Dec 15) copies its call
+        // with a new timestamp. sessions/ is read first, so the fork's copy
+        // is written first, but the event belongs to Dec 1.
+        fs::write(
+            archived.join("rollout-parent.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"p","cwd":"/work/e"}}"#, "\n",
+                r#"{"timestamp":"2026-12-01T10:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":50}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        fs::write(
+            sessions.join("rollout-fork.jsonl"),
+            concat!(
+                r#"{"type":"session_meta","payload":{"id":"f","forked_from_id":"p","cwd":"/work/e"}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T09:00:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1000,"cached_input_tokens":0,"output_tokens":50}}}}"#, "\n",
+                r#"{"timestamp":"2026-12-15T09:01:00Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":1200,"cached_input_tokens":0,"output_tokens":60}}}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        sync_tokens_in(Some(&db), None, &[&sessions, &archived], &utc, test_now()).unwrap();
+
+        let s = summary(Some(&db), None, None, None).unwrap();
+        let days: Vec<_> = s
+            .daily_tokens
+            .iter()
+            .map(|d| (d.day.as_str(), d.input_tokens, d.output_tokens))
+            .collect();
+        assert_eq!(
+            days,
+            vec![("2026-12-01", 1000, 50), ("2026-12-15", 200, 10)]
+        );
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rewrites_that_keep_the_tail_are_parsed_again_from_the_start() {
+        let root = temp_dir("agentz-tokens-rewrite");
+        let db = root.join("stats.db");
+        let dir = root.join("claude").join("p");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("s.jsonl");
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        let sync = || {
+            sync_tokens_in(Some(&db), Some(&root.join("claude")), &[], &utc, test_now()).unwrap()
+        };
+        let input = || {
+            summary(Some(&db), None, None, None)
+                .unwrap()
+                .agent_token_totals[0]
+                .input_tokens
+        };
+        let assistant = |id: &str, pad: char, input: u64| {
+            // The usage sits after a 150-byte pad: outside the first 128
+            // bytes of the file.
+            format!(
+                r#"{{"type":"assistant","pad":"{}","timestamp":"2026-12-15T09:00:00Z","message":{{"id":"{id}","model":"claude-opus-4-6","usage":{{"input_tokens":{input},"output_tokens":5}}}}}}"#,
+                pad.to_string().repeat(150)
+            ) + "\n"
+        };
+        // A last line longer than 128 bytes, so the saved tail is all its own.
+        let last = format!(
+            r#"{{"type":"user","cwd":"/work/rw","message":{{"content":"{}"}}}}"#,
+            "z".repeat(200)
+        ) + "\n";
+
+        fs::write(&file, assistant("h1", 'a', 100) + &last).unwrap();
+        sync();
+        assert_eq!(input(), 100);
+
+        // 1. Rewritten in place with the same length (same inode, same head
+        //    and tail): the length did not grow, so it starts over.
+        fs::write(&file, assistant("h1", 'a', 900) + &last).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(test_now())
+            .unwrap();
+        assert_eq!(sync().events_written, 1);
+        assert_eq!(input(), 900);
+
+        // 2. Replaced by a new file that is longer and keeps head and tail:
+        //    the inode changed, so it starts over.
+        let replacement = dir.join("s.jsonl.tmp");
+        fs::write(
+            &replacement,
+            assistant("h1", 'a', 300) + &last + &assistant("h2", 'a', 1),
+        )
+        .unwrap();
+        fs::rename(&replacement, &file).unwrap();
+        assert_eq!(sync().events_written, 2);
+        assert_eq!(input(), 301);
+
+        // 3. Rewritten in place, longer, same tail at the old end, but the
+        //    first bytes changed: starts over.
+        fs::write(
+            &file,
+            assistant("h1", 'b', 300) + &last + &assistant("h2", 'a', 1) + &assistant("h3", 'a', 2),
+        )
+        .unwrap();
+        assert_eq!(sync().events_written, 3);
+        assert_eq!(input(), 303);
+
+        // A pure append still continues where the last parse stopped.
+        use std::io::Write;
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(assistant("h4", 'a', 4).as_bytes())
+            .unwrap();
+        assert_eq!(sync().events_written, 1);
+        assert_eq!(input(), 307);
 
         fs::remove_dir_all(root).unwrap();
     }
