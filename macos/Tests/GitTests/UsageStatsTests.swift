@@ -204,6 +204,143 @@ struct UsageStatsTests {
         paneItem.tag = PaneSide.allCases.firstIndex(of: .left)!
         let resolvedPane = MenuActionID.resolve(action: #selector(AppDelegate.focusPaneSide(_:)), sender: paneItem)
         #expect(resolvedPane?.name == "focus_pane_left")
+
+        // Fetch, Pull, and Push are recorded once in RepositoryStore with the dispatch source.
+        #expect(MenuActionID.resolve(action: #selector(AppDelegate.gitFetch(_:)), sender: nil) == nil)
+        #expect(MenuActionID.resolve(action: #selector(AppDelegate.gitPull(_:)), sender: nil) == nil)
+        #expect(MenuActionID.resolve(action: #selector(AppDelegate.gitPush(_:)), sender: nil) == nil)
+    }
+
+    @Test
+    func retainsFailedBatchForRetryOnNextFlush() async {
+        let cal = Self.utcCalendar()
+        var mono: TimeInterval = 10
+        let now = Self.date(2026, 12, 15, 14, 0, 0)
+
+        struct SimulatedBusyError: Error {}
+        final class FlakyWriter: @unchecked Sendable {
+            let lock = NSLock()
+            var attempts = 0
+            var failFirst = true
+            var saved: [StatsBatch] = []
+
+            func write(_ batch: StatsBatch) throws {
+                lock.lock()
+                defer { lock.unlock() }
+                attempts += 1
+                if failFirst {
+                    failFirst = false
+                    throw SimulatedBusyError()
+                }
+                saved.append(batch)
+            }
+        }
+
+        let flaky = FlakyWriter()
+        let tracker = UsageTracker(
+            enabled: true,
+            monotonicClock: { mono },
+            wallClock: { now },
+            calendar: cal,
+            flushInterval: 999,
+            writer: { _, batch in try flaky.write(batch) }
+        )
+
+        let token = TabToken()
+        let id = ObjectIdentifier(token)
+        let tabs = [TabActivitySample(id: id, kind: .claude, project: "/repo/a", isBusy: true, isRunning: true)]
+        tracker.sample(tabs: tabs, activeTabId: id, present: true)
+        mono += 1.0
+        tracker.sample(tabs: tabs, activeTabId: id, present: true)
+        tracker.recordFeature(category: "git", source: "menu", name: "fetch", project: "/repo/a")
+
+        // First flush fails -> batch must be merged back, not dropped.
+        tracker.flushSync()
+        #expect(flaky.saved.isEmpty)
+
+        // Add another feature before retry; second flush should persist both.
+        tracker.recordFeature(category: "git", source: "menu", name: "fetch", project: "/repo/a")
+        tracker.flushSync()
+
+        #expect(flaky.attempts == 2)
+        #expect(flaky.saved.count == 1)
+        let savedActivity = flaky.saved[0].activity.first { $0.kind == .claude }
+        let savedFeature = flaky.saved[0].features.first { $0.name == "fetch" }
+        #expect(abs((savedActivity?.busySecs ?? 0) - 1.0) < 1e-6)
+        #expect(savedFeature?.count == 2)
+    }
+
+    @Test
+    func viewerCoalescesRapidFilterChangesAndDiscardsStaleResults() async {
+        final class LoaderGate: @unchecked Sendable {
+            let releaseFirst = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var requestedProjects: [String?] = []
+
+            var firstStarted: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return !requestedProjects.isEmpty
+            }
+
+            func load(project: String?) -> StatsSummary {
+                lock.lock()
+                let isFirst = requestedProjects.isEmpty
+                requestedProjects.append(project)
+                lock.unlock()
+
+                if isFirst {
+                    _ = releaseFirst.wait(timeout: .now() + 5)
+                }
+
+                let name = project == "/repo/a" ? "from_a" : "from_c"
+                return StatsSummary(
+                    dailyActivity: [],
+                    kindTotals: [],
+                    features: [
+                        FeatureStat(
+                            category: "git",
+                            name: name,
+                            count: 1,
+                            sources: [FeatureSourceCount(source: "ui", count: 1)]
+                        ),
+                    ],
+                    projects: ["/repo/a", "/repo/b", "/repo/c"],
+                    activeDays: 1,
+                    firstDay: "2026-12-15",
+                    lastDay: "2026-12-15"
+                )
+            }
+        }
+
+        let gate = LoaderGate()
+        let tracker = UsageTracker(enabled: true, flushInterval: 999, writer: { _, _ in })
+        let store = StatsViewerStore(tracker: tracker) { _, _, _, project in
+            gate.load(project: project)
+        }
+
+        // Start loading project A.
+        store.selectedProject = "/repo/a"
+        for _ in 0 ..< 100 where !gate.firstStarted {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gate.firstStarted)
+
+        // While A is blocked in-flight, rapidly switch to B then C.
+        store.selectedProject = "/repo/b"
+        store.selectedProject = "/repo/c"
+
+        // Let A finish; its stale result must be discarded and C must load next.
+        gate.releaseFirst.signal()
+
+        for _ in 0 ..< 100 {
+            if store.summary.features.first?.name == "from_c" { break }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(store.selectedProject == "/repo/c")
+        #expect(store.summary.features.first?.name == "from_c")
+        #expect(gate.requestedProjects == ["/repo/a", "/repo/c"])
     }
 
     @Test

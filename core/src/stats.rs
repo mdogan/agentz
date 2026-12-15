@@ -276,7 +276,49 @@ fn init_schema(conn: &Connection) -> Result<()> {
 
 /// Records a batch of activity and feature deltas in a single transaction.
 pub fn record_batch(db_path: Option<&Path>, batch: &StatsBatch) -> Result<()> {
-    if batch.activity.is_empty() && batch.features.is_empty() {
+    // Filter and resolve repository keys BEFORE opening the transaction so
+    // `git rev-parse` never runs while holding the SQLite write lock.
+    let mut activity = Vec::with_capacity(batch.activity.len());
+    for item in &batch.activity {
+        let day = item.day.trim();
+        if day.is_empty() {
+            continue;
+        }
+        let busy = sanitize_secs(item.busy_secs);
+        let focused = sanitize_secs(item.focused_secs);
+        if busy == 0.0 && focused == 0.0 && item.busy_spans == 0 {
+            continue;
+        }
+        let project = resolve_project(&item.project);
+        activity.push((
+            day,
+            kind_as_str(item.kind),
+            project,
+            busy,
+            focused,
+            i64::try_from(item.busy_spans).unwrap_or(i64::MAX),
+        ));
+    }
+
+    let mut features = Vec::with_capacity(batch.features.len());
+    for item in &batch.features {
+        let day = item.day.trim();
+        let name = item.name.trim();
+        if day.is_empty() || name.is_empty() || item.count == 0 {
+            continue;
+        }
+        let project = resolve_project(&item.project);
+        features.push((
+            day,
+            item.category.trim(),
+            item.source.trim(),
+            name,
+            project,
+            i64::try_from(item.count).unwrap_or(i64::MAX),
+        ));
+    }
+
+    if activity.is_empty() && features.is_empty() {
         return Ok(());
     }
     let path = match db_path {
@@ -295,24 +337,8 @@ pub fn record_batch(db_path: Option<&Path>, batch: &StatsBatch) -> Result<()> {
                 focused_secs = focused_secs + excluded.focused_secs,
                 busy_spans = busy_spans + excluded.busy_spans",
         )?;
-        for item in &batch.activity {
-            if item.day.trim().is_empty() {
-                continue;
-            }
-            let busy = sanitize_secs(item.busy_secs);
-            let focused = sanitize_secs(item.focused_secs);
-            if busy == 0.0 && focused == 0.0 && item.busy_spans == 0 {
-                continue;
-            }
-            let project = resolve_project(&item.project);
-            stmt.execute(params![
-                item.day.trim(),
-                kind_as_str(item.kind),
-                project,
-                busy,
-                focused,
-                i64::try_from(item.busy_spans).unwrap_or(i64::MAX),
-            ])?;
+        for (day, kind, project, busy, focused, spans) in &activity {
+            stmt.execute(params![day, kind, project, busy, focused, spans])?;
         }
     }
 
@@ -323,19 +349,8 @@ pub fn record_batch(db_path: Option<&Path>, batch: &StatsBatch) -> Result<()> {
              ON CONFLICT(day, category, source, name, project) DO UPDATE SET
                 count = count + excluded.count",
         )?;
-        for item in &batch.features {
-            if item.day.trim().is_empty() || item.name.trim().is_empty() || item.count == 0 {
-                continue;
-            }
-            let project = resolve_project(&item.project);
-            stmt.execute(params![
-                item.day.trim(),
-                item.category.trim(),
-                item.source.trim(),
-                item.name.trim(),
-                project,
-                i64::try_from(item.count).unwrap_or(i64::MAX),
-            ])?;
+        for (day, category, source, name, project, count) in &features {
+            stmt.execute(params![day, category, source, name, project, count])?;
         }
     }
 
@@ -718,9 +733,9 @@ mod tests {
             ],
         };
         record_batch(Some(&db), &batch).unwrap();
+        assert!(!db.exists());
         let res = summary(Some(&db), None, None, None).unwrap();
         assert_eq!(res, StatsSummary::default());
-        fs::remove_dir_all(db.parent().unwrap()).unwrap();
     }
 
     #[test]

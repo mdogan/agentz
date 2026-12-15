@@ -76,6 +76,7 @@ final class RepositoryStore: ObservableObject {
     private var queuedPick: (() -> Void)?
     @Published private(set) var worktreePendingForceDelete: GitWorktree?
     @Published private(set) var pendingPushPlan: GitPushPlan?
+    private var pendingPushSource = "ui"
     @Published private(set) var pendingBranchMove: GitBranchMove?
     @Published var isConfirmingPush = false
     @Published var isShowingBranchPicker = false
@@ -854,13 +855,13 @@ final class RepositoryStore: ObservableObject {
     }
 
     func fetch() {
-        mutate("Fetching all remotes", stat: "fetch") { root in
+        mutate("Fetching all remotes", stat: "fetch", statSource: AgentzApplication.currentActionSource ?? "ui") { root in
             try await self.client.fetch(at: root)
         }
     }
 
     func pull() {
-        mutate("Pulling \(upstream ?? "upstream")", stat: "pull") { root in
+        mutate("Pulling \(upstream ?? "upstream")", stat: "pull", statSource: AgentzApplication.currentActionSource ?? "ui") { root in
             try await self.client.pull(at: root)
         }
     }
@@ -870,8 +871,10 @@ final class RepositoryStore: ObservableObject {
             errorMessage = "Choose a local branch to push first."
             return
         }
+        let source = pendingPushSource
         pendingPushPlan = nil
-        mutate("Pushing \(plan.branchName)", stat: "push") { root in
+        pendingPushSource = "ui"
+        mutate("Pushing \(plan.branchName)", stat: "push", statSource: source) { root in
             try await self.client.push(
                 at: root,
                 target: plan.target,
@@ -896,6 +899,7 @@ final class RepositoryStore: ObservableObject {
             }
             return
         }
+        pendingPushSource = AgentzApplication.currentActionSource ?? "ui"
         pendingPushPlan = GitPushPlan(
             branchName: branch,
             sourceRef: "HEAD",
@@ -909,6 +913,7 @@ final class RepositoryStore: ObservableObject {
         guard reference.kind == .localBranch else { return }
         guard let root = repositoryURL else { return }
         pendingPushPlan = nil
+        pendingPushSource = AgentzApplication.currentActionSource ?? "ui"
 
         let preparation = startOperation("Preparing to push \(reference.name)") {
             let target = try await self.client.pushTarget(at: root, for: reference)
@@ -944,6 +949,7 @@ final class RepositoryStore: ObservableObject {
 
     func cancelPushConfirmation() {
         pendingPushPlan = nil
+        pendingPushSource = "ui"
     }
 
     /// Switches to `reference`. With agents working in the worktree,
@@ -1279,6 +1285,7 @@ final class RepositoryStore: ObservableObject {
         _ label: String,
         reloadScope: ReloadScope = .full,
         stat: String? = nil,
+        statSource: String = "ui",
         action: @escaping @MainActor (URL) async throws -> Void
     ) {
         guard let root = repositoryURL else { return }
@@ -1294,7 +1301,7 @@ final class RepositoryStore: ObservableObject {
                 throw error
             }
             if let stat {
-                UsageTracker.shared.recordFeature(category: "git", source: "ui", name: stat, project: root.path)
+                UsageTracker.shared.recordFeature(category: "git", source: statSource, name: stat, project: root.path)
             }
             try await self.reload(
                 root: root,

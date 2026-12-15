@@ -128,9 +128,6 @@ enum MenuActionID {
         case #selector(AppDelegate.newBranch(_:)): return ("git", "new_branch_sheet")
         case #selector(AppDelegate.pathHistory(_:)): return ("git", "path_history")
         case #selector(AppDelegate.openCommit(_:)): return ("git", "open_commit")
-        case #selector(AppDelegate.gitFetch(_:)): return ("git", "fetch_menu")
-        case #selector(AppDelegate.gitPull(_:)): return ("git", "pull_menu")
-        case #selector(AppDelegate.gitPush(_:)): return ("git", "push_menu")
         case #selector(AppDelegate.gitRefresh(_:)): return ("git", "refresh")
         case #selector(AppDelegate.gitCommandLog(_:)): return ("git", "command_log")
         case #selector(AppDelegate.toggleSessionWindow(_:)): return ("menu", "toggle_session_window")
@@ -147,17 +144,25 @@ final class AgentzApplication: NSApplication {
     /// Set briefly by `PaletteCommand.perform()` around `sendAction` so
     /// palette invocations are counted once with `source = "palette"`.
     static var pendingActionSource: String?
+    /// Active source while `super.sendAction` is executing, so handlers that
+    /// delegate to another store (such as Git Fetch/Pull/Push) can record one
+    /// event with the true trigger source (`palette`, `shortcut`, or `menu`).
+    private(set) static var currentActionSource: String?
 
     override func sendAction(_ action: Selector, to target: Any?, from sender: Any?) -> Bool {
         let overrideSource = Self.pendingActionSource
         Self.pendingActionSource = nil
+        let source = overrideSource ?? (currentEvent?.type == .keyDown ? "shortcut" : "menu")
+        let previousSource = Self.currentActionSource
+        Self.currentActionSource = source
+        defer { Self.currentActionSource = previousSource }
+
         let resolvedTarget: AnyObject? = target as AnyObject?
             ?? self.target(forAction: action, to: nil, from: sender) as AnyObject?
         let handled = super.sendAction(action, to: target, from: sender)
         if handled, let delegate, resolvedTarget === delegate,
            let (category, name) = MenuActionID.resolve(action: action, sender: sender)
         {
-            let source = overrideSource ?? (currentEvent?.type == .keyDown ? "shortcut" : "menu")
             UsageTracker.shared.recordFeature(category: category, source: source, name: name)
         }
         return handled
@@ -336,7 +341,10 @@ final class UsageTracker {
         }
     }
 
+    private static let maxBufferedKeys = 4096
+
     /// Drains the in-memory buffer and writes asynchronously on a background serial queue.
+    /// Failed writes (e.g. `SQLITE_BUSY`) are merged back into the buffer for the next retry.
     func flushAsync() {
         guard enabled else { return }
         lastFlushMonotonic = monotonicClock()
@@ -344,29 +352,96 @@ final class UsageTracker {
         guard !batch.activity.isEmpty || !batch.features.isEmpty else { return }
         let path = dbPath
         let write = writer
-        writeQueue.async {
+        writeQueue.async { [weak self] in
             do {
                 try write(path, batch)
             } catch {
                 NSLog("agentz: could not save usage stats: %@", "\(error)")
+                Task { @MainActor [weak self] in
+                    self?.mergeBack(batch)
+                }
             }
         }
     }
 
-    /// Flushes any buffered stats synchronously (used on quit and before loading the Stats UI).
+    /// Drains pending stats and runs `[flush -> work]` sequentially on the background
+    /// writer queue so callers like the Stats window never block the main actor.
+    func flushThen<T: Sendable>(
+        _ work: @escaping @Sendable (String?) throws -> T,
+        completion: @escaping @MainActor (Result<T, Error>) -> Void
+    ) {
+        let batch: StatsBatch
+        if enabled {
+            lastFlushMonotonic = monotonicClock()
+            batch = drainBatch()
+        } else {
+            batch = StatsBatch(activity: [], features: [])
+        }
+        let path = dbPath
+        let write = writer
+        writeQueue.async { [weak self] in
+            if !batch.activity.isEmpty || !batch.features.isEmpty {
+                do {
+                    try write(path, batch)
+                } catch {
+                    NSLog("agentz: could not save usage stats: %@", "\(error)")
+                    Task { @MainActor [weak self] in
+                        self?.mergeBack(batch)
+                    }
+                }
+            }
+            let result = Result { try work(path) }
+            Task { @MainActor in
+                completion(result)
+            }
+        }
+    }
+
+    /// Flushes any buffered stats synchronously. Intended only for app quit and tests.
     func flushSync() {
         guard enabled else { return }
         lastFlushMonotonic = monotonicClock()
         let batch = drainBatch()
         let path = dbPath
         let write = writer
+        var failed = false
         writeQueue.sync {
             guard !batch.activity.isEmpty || !batch.features.isEmpty else { return }
             do {
                 try write(path, batch)
             } catch {
+                failed = true
                 NSLog("agentz: could not save usage stats: %@", "\(error)")
             }
+        }
+        if failed {
+            mergeBack(batch)
+        }
+    }
+
+    /// Re-merges a failed batch into the in-memory buffers so transient lock
+    /// errors do not drop stats. Bounded to avoid unbounded memory growth on a
+    /// permanently unwritable filesystem.
+    private func mergeBack(_ batch: StatsBatch) {
+        for item in batch.activity {
+            let key = ActivityKey(day: item.day, kind: item.kind, project: item.project)
+            if activityBuffer[key] == nil, activityBuffer.count >= Self.maxBufferedKeys { continue }
+            var acc = activityBuffer[key] ?? ActivityAccum()
+            acc.busySecs += item.busySecs
+            acc.focusedSecs += item.focusedSecs
+            acc.busySpans += item.busySpans
+            activityBuffer[key] = acc
+        }
+        for item in batch.features {
+            let key = FeatureKey(
+                day: item.day,
+                category: item.category,
+                source: item.source,
+                name: item.name,
+                project: item.project
+            )
+            if featureBuffer[key] == nil, featureBuffer.count >= Self.maxBufferedKeys { continue }
+            featureBuffer[key, default: 0] += item.count
         }
     }
 
@@ -512,9 +587,6 @@ enum UsageLabels {
         "new_branch_sheet": "New Branch Sheet",
         "path_history": "File / Folder History",
         "open_commit": "Open Commit",
-        "fetch_menu": "Git Fetch (Menu)",
-        "pull_menu": "Git Pull (Menu)",
-        "push_menu": "Git Push (Menu)",
         "refresh": "Git Refresh",
         "command_log": "Git Command Log",
         "stage": "Git Stage",

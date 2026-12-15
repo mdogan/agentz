@@ -61,6 +61,8 @@ enum StatsChartMetric: String, CaseIterable, Identifiable {
 
 @MainActor @Observable
 final class StatsViewerStore {
+    typealias SummaryLoader = @Sendable (String?, String?, String?, String?) throws -> StatsSummary
+
     var period: StatsPeriod = .week {
         didSet { if oldValue != period { reload() } }
     }
@@ -84,9 +86,20 @@ final class StatsViewerStore {
 
     private static let refreshInterval: TimeInterval = 15
 
+    @ObservationIgnored private let tracker: UsageTracker
+    @ObservationIgnored private let loader: SummaryLoader
     @ObservationIgnored private var timer: Timer?
-    @ObservationIgnored private var loading = false
-    @ObservationIgnored private let queue = DispatchQueue(label: "io.dogan.agentz.stats-viewer", qos: .utility)
+    @ObservationIgnored private var inFlight = false
+    @ObservationIgnored private var needsReload = false
+    @ObservationIgnored private var requestGeneration: UInt64 = 0
+
+    init(
+        tracker: UsageTracker? = nil,
+        loader: @escaping SummaryLoader = { try statsSummary($0, $1, $2, $3) }
+    ) {
+        self.tracker = tracker ?? .shared
+        self.loader = loader
+    }
 
     func start() {
         guard timer == nil else { return }
@@ -104,18 +117,28 @@ final class StatsViewerStore {
     }
 
     func reload() {
-        guard !loading else { return }
-        guard UsageTracker.shared.enabled else { return }
-        loading = true
-        UsageTracker.shared.flushSync()
+        guard tracker.enabled else { return }
+        requestGeneration &+= 1
+        if inFlight {
+            needsReload = true
+            return
+        }
+        startLoad(generation: requestGeneration)
+    }
+
+    private func startLoad(generation: UInt64) {
+        inFlight = true
+        needsReload = false
         let range = period.dateRange()
         let project = selectedProject
-        let dbPath = UsageTracker.shared.dbPath
-        queue.async { [weak self] in
-            let result = Result { try statsSummary(dbPath, range.from, range.to, project) }
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                loading = false
+        let load = loader
+        tracker.flushThen({ path in
+            try load(path, range.from, range.to, project)
+        }) { [weak self] result in
+            guard let self else { return }
+            inFlight = false
+            // Discard stale completions superseded by a newer period/project change.
+            if generation == requestGeneration {
                 loadedAt = Date()
                 switch result {
                 case let .success(loaded):
@@ -127,6 +150,9 @@ final class StatsViewerStore {
                 case let .failure(failure):
                     error = errorMessage(failure)
                 }
+            }
+            if needsReload {
+                startLoad(generation: requestGeneration)
             }
         }
     }
@@ -460,7 +486,9 @@ struct StatsView: View {
     }
 
     private var visibleFeatures: [FeatureStat] {
-        guard let selectedCategory else { return store.summary.features }
+        guard let selectedCategory, availableCategories.contains(selectedCategory) else {
+            return store.summary.features
+        }
         return store.summary.features.filter { $0.category == selectedCategory }
     }
 
@@ -475,9 +503,14 @@ struct StatsView: View {
                 }
                 Spacer()
                 let total = items.reduce(UInt64(0)) { $0 + $1.count }
-                Text("\(total) total actions")
+                Text("\(total) \(total == 1 ? "event" : "events")")
                     .font(.system(size: 11.5))
                     .foregroundStyle(look.secondary)
+            }
+            .onChange(of: availableCategories) { _, categories in
+                if let current = selectedCategory, !categories.contains(current) {
+                    selectedCategory = nil
+                }
             }
 
             if items.isEmpty {

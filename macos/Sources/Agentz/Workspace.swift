@@ -1789,7 +1789,6 @@ final class Workspace {
     /// and a split on screen stays as it is.
     func newSession(_ agent: Agent, cwd: String, inPlaceOfShell: Bool = false, in windowID: UUID? = nil) {
         if agent == .git {
-            UsageTracker.shared.recordFeature(category: "session", source: "app", name: "start_git", project: cwd)
             openGit(cwd)
             return
         }
@@ -2281,6 +2280,9 @@ final class Workspace {
             return false
         }
         let started = startGit(root, focus: true)
+        if started {
+            UsageTracker.shared.recordFeature(category: "session", source: "app", name: "start_git", project: root)
+        }
         prune()
         return started
     }
