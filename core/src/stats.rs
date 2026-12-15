@@ -346,10 +346,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_activity_daily_day ON activity_daily(day);
         CREATE INDEX IF NOT EXISTS idx_activity_daily_project ON activity_daily(project, day);
 
-        -- One row per (transcript file, event). A forked session copies its
+        -- One row per (token_files.id, event). A forked session copies its
         -- parent's events, so the same event_key can appear in several files.
+        -- WITHOUT ROWID stores rows in key order, so the key needs no
+        -- separate index, and file_id keeps the long path out of every row.
         CREATE TABLE IF NOT EXISTS token_events (
-            source_path         TEXT NOT NULL,
+            file_id             INTEGER NOT NULL,
             event_key           TEXT NOT NULL,
             day                 TEXT NOT NULL,
             agent               TEXT NOT NULL,
@@ -359,8 +361,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
             cached_input_tokens INTEGER NOT NULL DEFAULT 0,
             cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
             output_tokens       INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (source_path, event_key)
-        );
+            PRIMARY KEY (file_id, event_key)
+        ) WITHOUT ROWID;
         CREATE INDEX IF NOT EXISTS idx_token_events_key ON token_events(event_key);
 
         -- One row per event_key: its largest copy in token_events, kept up to
@@ -379,10 +381,14 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_token_usage_day ON token_usage(day);
         CREATE INDEX IF NOT EXISTS idx_token_usage_project ON token_usage(project, day);
 
-        -- Per transcript: the stamp seen at the last sync and where its parse
-        -- stopped (tokens::ParseState), so the next sync reads only new lines.
+        -- One row per transcript file, and per Antigravity conversation (as
+        -- `agy:<conversation id>`, with no stamp or parse state), giving
+        -- token_events a small id instead of the path. For files: the stamp
+        -- seen at the last sync and where its parse stopped
+        -- (tokens::ParseState), so the next sync reads only new lines.
         CREATE TABLE IF NOT EXISTS token_files (
-            source_path   TEXT PRIMARY KEY,
+            id            INTEGER PRIMARY KEY,
+            source_path   TEXT NOT NULL UNIQUE,
             len           INTEGER NOT NULL,
             mtime_secs    INTEGER NOT NULL,
             mtime_nanos   INTEGER NOT NULL,
@@ -636,19 +642,18 @@ fn write_token_chunk(
     let mut touched = BTreeSet::new();
     {
         let mut file_keys =
-            tx.prepare_cached("SELECT event_key FROM token_events WHERE source_path = ?1")?;
-        let mut delete_events =
-            tx.prepare_cached("DELETE FROM token_events WHERE source_path = ?1")?;
+            tx.prepare_cached("SELECT event_key FROM token_events WHERE file_id = ?1")?;
+        let mut delete_events = tx.prepare_cached("DELETE FROM token_events WHERE file_id = ?1")?;
         let mut set_project =
-            tx.prepare_cached("UPDATE token_events SET project = ?2 WHERE source_path = ?1")?;
+            tx.prepare_cached("UPDATE token_events SET project = ?2 WHERE file_id = ?1")?;
         // A message already stored from this file is replaced only by a
         // larger copy (a later streamed chunk of the same message).
         let mut upsert_event = tx.prepare_cached(
             "INSERT INTO token_events (
-                source_path, event_key, day, agent, model, project,
+                file_id, event_key, day, agent, model, project,
                 input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(source_path, event_key) DO UPDATE SET
+             ON CONFLICT(file_id, event_key) DO UPDATE SET
                 day = excluded.day,
                 agent = excluded.agent,
                 model = excluded.model,
@@ -662,30 +667,70 @@ fn write_token_chunk(
                 >= token_events.input_tokens + token_events.cached_input_tokens
                      + token_events.cache_write_tokens + token_events.output_tokens",
         )?;
+        // Updates in place (never INSERT OR REPLACE), so the file keeps its id.
         let mut upsert_file = tx.prepare_cached(
-            "INSERT OR REPLACE INTO token_files (
+            "INSERT INTO token_files (
                 source_path, len, mtime_secs, mtime_nanos, parsed_offset, parsed_lines,
                 cwd, model, prev_input, prev_cached, prev_output,
                 first_input, first_cached, first_output, tail
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+             ON CONFLICT(source_path) DO UPDATE SET
+                len = excluded.len,
+                mtime_secs = excluded.mtime_secs,
+                mtime_nanos = excluded.mtime_nanos,
+                parsed_offset = excluded.parsed_offset,
+                parsed_lines = excluded.parsed_lines,
+                cwd = excluded.cwd,
+                model = excluded.model,
+                prev_input = excluded.prev_input,
+                prev_cached = excluded.prev_cached,
+                prev_output = excluded.prev_output,
+                first_input = excluded.first_input,
+                first_cached = excluded.first_cached,
+                first_output = excluded.first_output,
+                tail = excluded.tail
+             RETURNING id",
         )?;
 
         for item in chunk {
             let parsed = &item.parsed;
+            let state = &parsed.state;
+            let prev = state.prev_total;
+            let first = state.first_total;
+            let file_id: i64 = upsert_file.query_row(
+                params![
+                    parsed.source_path,
+                    to_i64(parsed.stamp.len),
+                    parsed.stamp.mtime_secs,
+                    i64::from(parsed.stamp.mtime_nanos),
+                    to_i64(state.offset),
+                    to_i64(state.lines),
+                    state.cwd,
+                    state.model,
+                    prev.map(|p| to_i64(p.0)),
+                    prev.map(|p| to_i64(p.1)),
+                    prev.map(|p| to_i64(p.2)),
+                    first.map(|p| to_i64(p.0)),
+                    first.map(|p| to_i64(p.1)),
+                    first.map(|p| to_i64(p.2)),
+                    parsed.tail,
+                ],
+                |row| row.get(0),
+            )?;
             if parsed.reset || item.cwd_found {
-                let keys = file_keys.query_map(params![parsed.source_path], |row| row.get(0))?;
+                let keys = file_keys.query_map(params![file_id], |row| row.get(0))?;
                 for key in keys {
                     touched.insert(key?);
                 }
             }
             if parsed.reset {
-                delete_events.execute(params![parsed.source_path])?;
+                delete_events.execute(params![file_id])?;
             } else if item.cwd_found {
-                set_project.execute(params![parsed.source_path, item.project])?;
+                set_project.execute(params![file_id, item.project])?;
             }
             for ev in &parsed.events {
                 upsert_event.execute(params![
-                    parsed.source_path,
+                    file_id,
                     ev.event_key,
                     ev.day,
                     kind_as_str(ev.agent),
@@ -699,26 +744,6 @@ fn write_token_chunk(
                 touched.insert(ev.event_key.clone());
                 report.events_written += 1;
             }
-            let state = &parsed.state;
-            let prev = state.prev_total;
-            let first = state.first_total;
-            upsert_file.execute(params![
-                parsed.source_path,
-                to_i64(parsed.stamp.len),
-                parsed.stamp.mtime_secs,
-                i64::from(parsed.stamp.mtime_nanos),
-                to_i64(state.offset),
-                to_i64(state.lines),
-                state.cwd,
-                state.model,
-                prev.map(|p| to_i64(p.0)),
-                prev.map(|p| to_i64(p.1)),
-                prev.map(|p| to_i64(p.2)),
-                first.map(|p| to_i64(p.0)),
-                first.map(|p| to_i64(p.1)),
-                first.map(|p| to_i64(p.2)),
-                parsed.tail,
-            ])?;
             report.files_updated += 1;
         }
     }
@@ -728,7 +753,7 @@ fn write_token_chunk(
 }
 
 /// Recomputes `token_usage` for each event key: the largest copy of the event
-/// across files (ties: the first `source_path`), so a fork neither counts its
+/// across files (ties: the file synced first), so a fork neither counts its
 /// parent's messages twice nor loses them when the parent file is cut down.
 fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()> {
     let mut delete = conn.prepare_cached("DELETE FROM token_usage WHERE event_key = ?1")?;
@@ -742,7 +767,7 @@ fn refresh_token_usage(conn: &Connection, keys: &BTreeSet<String>) -> Result<()>
          FROM token_events
          WHERE event_key = ?1
          ORDER BY input_tokens + cached_input_tokens + cache_write_tokens + output_tokens DESC,
-                  source_path ASC
+                  file_id ASC
          LIMIT 1",
     )?;
     for key in keys {
@@ -921,18 +946,25 @@ fn record_antigravity_tokens_on_day(
     )?;
 
     let event_key = format!("agy:{conversation_id}:{day}:{model_name}");
-    let source_path = format!("agy:{conversation_id}");
+    let file_id: i64 = tx.query_row(
+        "INSERT INTO token_files (source_path, len, mtime_secs, mtime_nanos)
+         VALUES (?1, 0, 0, 0)
+         ON CONFLICT(source_path) DO UPDATE SET len = 0
+         RETURNING id",
+        params![format!("agy:{conversation_id}")],
+        |row| row.get(0),
+    )?;
     tx.execute(
         "INSERT INTO token_events (
-            source_path, event_key, day, agent, model, project,
+            file_id, event_key, day, agent, model, project,
             input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
          ) VALUES (?1, ?2, ?3, 'antigravity', ?4, ?5, ?6, 0, 0, ?7)
-         ON CONFLICT(source_path, event_key) DO UPDATE SET
+         ON CONFLICT(file_id, event_key) DO UPDATE SET
             input_tokens = input_tokens + excluded.input_tokens,
             output_tokens = output_tokens + excluded.output_tokens,
             project = CASE WHEN excluded.project != '' THEN excluded.project ELSE token_events.project END",
         params![
-            source_path,
+            file_id,
             event_key,
             day,
             model_name,
