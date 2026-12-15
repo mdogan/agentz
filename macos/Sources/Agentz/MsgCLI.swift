@@ -253,7 +253,7 @@ private func cmdSend(_ args: [String]) throws {
     statsRecordCliFeature("mailbox", "mailbox_send", repo)
 
     var reply: MailboxMessage?
-    if let waitSecs, !result.hopLimitReached {
+    if let waitSecs, result.message.status != .paused {
         reply = try mailboxWaitReply(
             result.message.id,
             result.message.threadId,
@@ -276,7 +276,9 @@ private func cmdSend(_ args: [String]) throws {
 
     let shortTarget = String(result.target.tabId.prefix(8))
     let statusNote: String
-    if result.hopLimitReached {
+    if result.message.status == .paused && !result.hopLimitReached {
+        statusNote = "paused (thread paused)"
+    } else if result.hopLimitReached {
         statusNote = "paused (hop limit \(mailboxMaxHops()) reached; human input needed)"
     } else {
         statusNote = "queued for wake"
@@ -286,7 +288,7 @@ private func cmdSend(_ args: [String]) throws {
         print("")
         print("Reply #\(reply.id) from \(reply.fromLabel):")
         print(reply.body)
-    } else if waitSecs != nil, !result.hopLimitReached {
+    } else if waitSecs != nil, result.message.status != .paused {
         print("No reply within \(waitSecs!)s. Check later with `agentz msg inbox`.")
     }
 }

@@ -80,6 +80,17 @@ final class MailboxTests: XCTestCase {
         let wakes = try mailboxPendingWakes(pid)
         XCTAssertEqual(wakes.map(\.id), [sent.message.id])
 
+        let thread = sent.message.threadId
+        try mailboxSetThreadPaused(thread, true)
+        XCTAssertEqual(try mailboxPausedThreads(), [thread])
+        let threads = try mailboxTabThreads(pid)
+        XCTAssertEqual(Set(threads.map(\.tabId)), ["aaaa1111", "bbbb2222"])
+        XCTAssertTrue(threads.allSatisfy { $0.threadId == thread && $0.paused })
+        XCTAssertTrue(try mailboxPendingWakes(pid).isEmpty)
+        try mailboxSetThreadPaused(thread, false)
+        XCTAssertTrue(try mailboxPausedThreads().isEmpty)
+        XCTAssertEqual(try mailboxPendingWakes(pid).map(\.id), [sent.message.id])
+
         try mailboxMarkInjected([sent.message.id], false)
         XCTAssertTrue(try mailboxPendingWakes(pid).isEmpty)
 

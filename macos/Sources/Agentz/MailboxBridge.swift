@@ -30,6 +30,21 @@ final class MailboxBridge {
     private var draftGuard: [String: DraftBlock] = [:]
     private var lastPoll = Date.distantPast
     private var pollInFlight = false
+    private var lastThreadPoll = Date.distantPast
+    var onThreadsChanged: (([MailboxThread]) -> Void)?
+    private var threadRevision = 0
+
+    func setThreadPaused(_ id: String, paused: Bool, completion: @escaping @MainActor (String?) -> Void) {
+        updateThreads({
+            try mailboxSetThreadPaused(id, paused)
+        }) { result in
+            switch result {
+            case .success: completion(nil)
+            case .failure(let error): completion(errorMessage(error))
+            }
+        }
+    }
+
     /// Pause autonomous wake delivery (messages stay queued in SQLite).
     var paused = false
     /// Called on the main actor whenever unread/paused counts by `tabId` change.
@@ -128,30 +143,47 @@ final class MailboxBridge {
 
     /// Resumes paused messages for `tabId` and triggers an immediate re-poll.
     func resumePaused(tabId: String, completion: @escaping @MainActor (UInt32) -> Void) {
-        guard enabled else {
-            completion(0)
-            return
+        updateThreads({ try mailboxResumePaused(tabId) }) { [weak self] result in
+            switch result {
+            case .success(let resumed):
+                self?.clearError(for: "resume")
+                completion(resumed)
+            case .failure(let error):
+                self?.reportError(errorMessage(error), for: "resume")
+                completion(0)
+            }
         }
+    }
+
+    // Serialize both windows' controls with delivery. Publish the updated menus
+    // before completing the action, without waiting for the next periodic poll.
+    private func updateThreads<T: Sendable>(
+        _ change: @escaping @Sendable () throws -> T,
+        completion: @escaping @MainActor (Result<T, Error>) -> Void
+    ) {
+        guard enabled else { return }
         let pid = appPid
         ioQueue.async { [weak self] in
-            do {
-                let resumed = try mailboxResumePaused(tabId)
-                let counts = try mailboxTabCounts(pid)
-                Task { @MainActor [weak self] in
-                    self?.clearError(for: "resume")
-                    if let self, counts != self.lastCounts {
-                        self.lastCounts = counts
-                        self.onCountsChanged?(counts)
+            let result = Result { try change() }
+            let snapshot = Result { try (mailboxTabThreads(pid), mailboxTabCounts(pid)) }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                threadRevision &+= 1
+                lastPoll = .distantPast
+                switch snapshot {
+                case let .success((threads, counts)):
+                    lastThreadPoll = Date()
+                    onThreadsChanged?(threads)
+                    if counts != lastCounts {
+                        lastCounts = counts
+                        onCountsChanged?(counts)
                     }
-                    self?.lastPoll = .distantPast
-                    completion(resumed)
+                    clearError(for: "threads")
+                case .failure(let error):
+                    lastThreadPoll = .distantPast
+                    reportError(errorMessage(error), for: "threads")
                 }
-            } catch {
-                let message = errorMessage(error)
-                Task { @MainActor [weak self] in
-                    self?.reportError(message, for: "resume")
-                    completion(0)
-                }
+                completion(result)
             }
         }
     }
@@ -304,6 +336,8 @@ final class MailboxBridge {
         }
         let shouldWake = !paused && tabs.contains { isQuietForWake($0, now: now) }
 
+        let revision = threadRevision
+        let refreshThreads = now.timeIntervalSince(lastThreadPoll) >= 2
         lastPoll = now
         pollInFlight = true
         let pid = appPid
@@ -311,10 +345,16 @@ final class MailboxBridge {
             do {
                 let counts = try mailboxTabCounts(pid)
                 let wakes = shouldWake ? try mailboxPendingWakes(pid) : []
+                let threads = refreshThreads ? try mailboxTabThreads(pid) : nil
                 Task { @MainActor [weak self] in
                     guard let self else { return }
                     self.pollInFlight = false
+                    guard revision == self.threadRevision else { return }
                     self.clearError(for: "poll")
+                    if let threads {
+                        self.lastThreadPoll = now
+                        self.onThreadsChanged?(threads)
+                    }
                     if counts != self.lastCounts {
                         self.lastCounts = counts
                         self.onCountsChanged?(counts)
@@ -438,11 +478,50 @@ final class MailboxBridge {
             return
         }
 
+        // Claim the whole batch before Enter. A later pause can hold future
+        // replies but cannot put this paste back in the delivery queue.
+        let claimed: Bool = await withCheckedContinuation { continuation in
+            ioQueue.async { [weak self] in
+                do {
+                    continuation.resume(returning: try mailboxClaimWakes(ids))
+                    Task { @MainActor [weak self] in self?.clearError(for: "claim") }
+                } catch {
+                    let message = errorMessage(error)
+                    Task { @MainActor [weak self] in self?.reportError(message, for: "claim") }
+                    continuation.resume(returning: false)
+                }
+            }
+        }
+        guard tab.isRunning else {
+            if claimed { releaseWakes(ids) }
+            return
+        }
+        guard (typingGen[tab.tabId] ?? 0) == gen else {
+            if !claimed { markInjected(ids: ids, markRead: false) }
+            return
+        }
+        guard claimed, !paused, !tab.isBusy else {
+            terminal.deleteBackward(line.count)
+            if claimed { releaseWakes(ids) }
+            return
+        }
         draftGuard[tab.tabId] = nil
         terminal.pressEnter()
         // Reset idle timer so another wake waits for the new turn to finish.
         idleSince[tab.tabId] = nil
-        markInjected(ids: ids, markRead: inlined)
+        if inlined { markInjected(ids: ids, markRead: true) }
+    }
+
+    private func releaseWakes(_ ids: [Int64]) {
+        ioQueue.async { [weak self] in
+            do {
+                try mailboxReleaseWakes(ids)
+                Task { @MainActor [weak self] in self?.clearError(for: "release") }
+            } catch {
+                let message = errorMessage(error)
+                Task { @MainActor [weak self] in self?.reportError(message, for: "release") }
+            }
+        }
     }
 
     private func markInjected(ids: [Int64], markRead: Bool) {

@@ -12,8 +12,16 @@ extension MailboxMessage: Identifiable {}
 /// background queue, once a second while the viewer window is open.
 @MainActor @Observable
 final class MailboxViewerStore {
+    private let bridge: MailboxBridge
+
+    init(bridge: MailboxBridge) {
+        self.bridge = bridge
+    }
+
     private(set) var peers: [Peer] = []
     private(set) var messages: [MailboxMessage] = []
+    private(set) var pausedThreads = Set<String>()
+    private(set) var actionError: String?
     private(set) var error: String?
     private(set) var loadedAt: Date?
 
@@ -23,6 +31,7 @@ final class MailboxViewerStore {
 
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var loading = false
+    @ObservationIgnored private var reloadAfterChange = false
     @ObservationIgnored private let queue = DispatchQueue(label: "io.dogan.agentz.mailbox-viewer", qos: .utility)
 
     func start() {
@@ -40,19 +49,33 @@ final class MailboxViewerStore {
         timer = nil
     }
 
+    func setThreadPaused(_ id: String, paused: Bool) {
+        bridge.setThreadPaused(id, paused: paused) { [weak self] error in
+            guard let self else { return }
+            actionError = error
+            if loading { reloadAfterChange = true } else { reload() }
+        }
+    }
+
     func reload() {
         guard !loading else { return }
         // Smoke tests keep away from the user's shared database, as the bridge does.
         guard MailboxBridge.isEnabled else { return }
         loading = true
         queue.async { [weak self] in
-            let result = Result { try (mailboxListPeers(nil, true), mailboxListMessages(Self.messageLimit)) }
+            let result = Result { try (mailboxListPeers(nil, true), mailboxListMessages(Self.messageLimit), Set(mailboxPausedThreads())) }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 loading = false
+                if reloadAfterChange {
+                    reloadAfterChange = false
+                    reload()
+                    return
+                }
                 loadedAt = Date()
                 switch result {
-                case let .success((peers, messages)):
+                case let .success((peers, messages, paused)):
+                    if pausedThreads != paused { pausedThreads = paused }
                     if peers != self.peers { self.peers = peers }
                     if messages != self.messages { self.messages = messages }
                     error = nil
@@ -118,7 +141,7 @@ struct MailboxView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
             Spacer(minLength: 8)
-            if let error = store.error {
+            if let error = store.actionError ?? store.error {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(look.red)
@@ -292,6 +315,10 @@ struct MailboxView: View {
         .lookListBackground(look.background)
         .contextMenu(forSelectionType: MailboxMessage.ID.self) { ids in
             if let message = store.messages.first(where: { $0.id == ids.first }) {
+                if message.channel == nil {
+                    MailboxThreadButton(message: message, store: store)
+                    Divider()
+                }
                 Button("Copy Message") { copy(message.body) }
                 Button("Copy Thread ID") { copy(message.threadId) }
             }
@@ -373,6 +400,21 @@ private struct MailboxMessageStatusLabel: View {
     }
 }
 
+private struct MailboxThreadButton: View {
+    let message: MailboxMessage
+    let store: MailboxViewerStore
+
+    var body: some View {
+        let paused = store.pausedThreads.contains(message.threadId)
+        Button {
+            store.setThreadPaused(message.threadId, paused: !paused)
+        } label: {
+            Label(paused ? "Resume Thread" : "Pause Thread", systemImage: paused ? "play.fill" : "pause.fill")
+        }
+        .help(paused ? "Resume delivery in both directions" : "Hold queued messages and future replies in both directions")
+    }
+}
+
 private struct MailboxMessageDetail: View {
     let message: MailboxMessage
     let store: MailboxViewerStore
@@ -388,8 +430,14 @@ private struct MailboxMessageDetail: View {
                             + (message.toTabId.map { "  ·  \($0)" } ?? ""))
                     }
                     row("Thread") {
-                        Text(message.threadId + (message.replyTo.map { "  ·  reply to #\($0)" } ?? ""))
-                            .font(.system(.callout, design: .monospaced))
+                        HStack(spacing: 12) {
+                            Text(message.threadId + (message.replyTo.map { "  ·  reply to #\($0)" } ?? ""))
+                                .font(.system(.callout, design: .monospaced))
+                            if message.channel == nil {
+                                MailboxThreadButton(message: message, store: store)
+                                    .controlSize(.small)
+                            }
+                        }
                     }
                     row("Sent") { Text(MailboxFormat.full(message.createdAt)) }
                     if let delivered = message.deliveredAt {
@@ -468,9 +516,10 @@ enum MailboxFormat {
 
 @MainActor
 final class MailboxWindowController: NSWindowController, NSWindowDelegate {
-    private let store = MailboxViewerStore()
+    private let store: MailboxViewerStore
 
-    init() {
+    init(bridge: MailboxBridge) {
+        store = MailboxViewerStore(bridge: bridge)
         let content = NSHostingController(rootView: MailboxView(store: store).lookWindowStyle())
         content.sizingOptions = []
         let window = NSWindow(contentViewController: content)

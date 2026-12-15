@@ -527,7 +527,26 @@ struct SidebarView: View {
         if let left = workspace.leftovers[key], !left.isEmpty {
             Button("Stop Leftover Processes") { actions.stopLeftovers(left) }
         }
-        if running, let counts = workspace.messageCounts[key], counts.paused > 0 {
+        let threads = workspace.tabs.first { $0.shows(key) && $0.isRunning }
+            .flatMap { workspace.mailboxThreads[$0.tabId] } ?? []
+        if !threads.isEmpty {
+            if threads.count == 1, let thread = threads.first {
+                Button(thread.paused ? "Resume Thread" : "Pause Thread") {
+                    workspace.setThreadPaused(thread, paused: !thread.paused)
+                }
+            } else {
+                Menu("Message Threads") {
+                    ForEach(threads, id: \.threadId) { thread in
+                        let action = thread.paused ? "Resume" : "Pause"
+                        Button("\(action) #\(thread.latestId) · \(MailboxFormat.oneLine(thread.preview))") {
+                            workspace.setThreadPaused(thread, paused: !thread.paused)
+                        }
+                    }
+                }
+            }
+        }
+        if running, let counts = workspace.messageCounts[key], counts.paused > 0,
+           threads.count != 1 || threads.first?.paused != true {
             Button("Resume Paused Messages (\(counts.paused))") { workspace.resumePausedMessages(for: key) }
         }
         Divider()
@@ -828,8 +847,8 @@ private struct RowView: View {
                         }
                         .buttonStyle(.plain)
                         .help(messages.paused == 1
-                            ? "1 paused message (hop limit reached). Click to resume."
-                            : "\(messages.paused) paused messages (hop limit reached). Click to resume.")
+                            ? "1 paused message. Click to resume its thread."
+                            : "\(messages.paused) paused messages. Click to resume their threads.")
                         .accessibilityLabel("Resume paused messages")
                     }
                     if let messages, messages.unread > 0 {

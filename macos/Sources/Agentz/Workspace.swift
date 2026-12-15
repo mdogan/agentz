@@ -361,6 +361,7 @@ final class Workspace {
     /// in their folder when they started.
     private(set) var leftovers: [SessionKey: [Leftover]] = [:]
     /// Unread and paused inter-agent mailbox messages per running session.
+    private(set) var mailboxThreads: [String: [MailboxThread]] = [:]
     private(set) var messageCounts: [SessionKey: TabMessageCounts] = [:]
     /// Auto-wake delivery for inter-agent messages is paused.
     private(set) var messagingPaused = false
@@ -469,6 +470,10 @@ final class Workspace {
             }
         }
         self.bookmarks.onChange = { [weak self] in self?.rebuildRows() }
+        mailbox.onThreadsChanged = { [weak self] threads in
+            let grouped = Dictionary(grouping: threads, by: \.tabId)
+            if self?.mailboxThreads != grouped { self?.mailboxThreads = grouped }
+        }
         mailbox.onCountsChanged = { [weak self] counts in
             self?.rawMessageCounts = counts
             self?.syncMessageCounts()
@@ -491,6 +496,12 @@ final class Workspace {
 
     func toggleMessagingPaused() {
         setMessagingPaused(!messagingPaused, announce: true)
+    }
+
+    func setThreadPaused(_ thread: MailboxThread, paused: Bool) {
+        mailbox.setThreadPaused(thread.threadId, paused: paused) { [weak self] error in
+            self?.setStatus(error ?? (paused ? "Thread paused." : "Thread resumed."))
+        }
     }
 
     func resumePausedMessages(for key: SessionKey) {

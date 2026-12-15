@@ -812,6 +812,16 @@ pub fn mailbox_pending_wakes(app_pid: u32) -> Result<Vec<MailboxMessage>, CoreEr
 }
 
 #[uniffi::export]
+pub fn mailbox_claim_wakes(ids: Vec<i64>) -> Result<bool, CoreError> {
+    Ok(mailbox::claim_wakes(None, &ids)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_release_wakes(ids: Vec<i64>) -> Result<(), CoreError> {
+    Ok(mailbox::release_wakes(None, &ids)?)
+}
+
+#[uniffi::export]
 pub fn mailbox_mark_injected(ids: Vec<i64>, mark_read: bool) -> Result<(), CoreError> {
     Ok(mailbox::mark_injected(None, &ids, mark_read)?)
 }
@@ -829,6 +839,21 @@ pub fn mailbox_reset_thread_hops(tab_id: String) -> Result<(), CoreError> {
 #[uniffi::export]
 pub fn mailbox_tab_counts(app_pid: u32) -> Result<HashMap<String, TabMessageCounts>, CoreError> {
     Ok(mailbox::tab_message_counts(None, app_pid)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_set_thread_paused(thread_id: String, paused: bool) -> Result<(), CoreError> {
+    Ok(mailbox::set_thread_paused(None, &thread_id, paused)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_paused_threads() -> Result<Vec<String>, CoreError> {
+    Ok(mailbox::paused_threads(None)?)
+}
+
+#[uniffi::export]
+pub fn mailbox_tab_threads(app_pid: u32) -> Result<Vec<mailbox::MailboxThread>, CoreError> {
+    Ok(mailbox::tab_threads(None, app_pid)?)
 }
 
 #[uniffi::export]

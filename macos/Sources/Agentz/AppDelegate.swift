@@ -489,7 +489,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
 
     /// The inter-agent mailbox: its peers and messages, in their own window.
     @objc func showMailbox(_: Any?) {
-        if mailboxWindow == nil { mailboxWindow = MailboxWindowController() }
+        guard let workspace else { return }
+        if mailboxWindow == nil { mailboxWindow = MailboxWindowController(bridge: workspace.mailbox) }
         mailboxWindow?.show()
     }
 

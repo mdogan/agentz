@@ -132,7 +132,7 @@ pub struct SendResult {
 pub struct TabMessageCounts {
     /// Queued or injected (not yet read) messages addressed to this tab.
     pub unread: u32,
-    /// Messages paused because the thread reached the hop limit.
+    /// Messages held manually or by the hop limit.
     pub paused: u32,
 }
 
@@ -281,6 +281,13 @@ fn open_db(path: Option<&Path>) -> Result<Connection> {
              CREATE INDEX IF NOT EXISTS idx_messages_to_status ON messages(to_tab_id, status);
              CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(thread_id, id);
              CREATE INDEX IF NOT EXISTS idx_messages_channel ON messages(channel, id);
+             CREATE INDEX IF NOT EXISTS idx_messages_sender ON messages(from_tab_id, thread_id);
+             CREATE INDEX IF NOT EXISTS idx_messages_paused ON messages(thread_id) WHERE status = 'paused';
+             CREATE TABLE IF NOT EXISTS thread_controls (
+                 thread_id    TEXT PRIMARY KEY,
+                 paused       INTEGER NOT NULL,
+                 after_msg_id INTEGER NOT NULL DEFAULT 0
+             );
              CREATE TABLE IF NOT EXISTS human_resets (
                  tab_id       TEXT PRIMARY KEY,
                  after_msg_id INTEGER NOT NULL
@@ -722,6 +729,15 @@ pub fn send_message(
         None => (uuid::Uuid::new_v4().to_string(), 0),
     };
 
+    let (paused, thread_reset): (bool, i64) = tx
+        .query_row(
+            "SELECT paused, after_msg_id FROM thread_controls WHERE thread_id = ?1",
+            [&thread_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+
     // Enforce hop limit across fresh sends between the same pair of tabs too
     // (not just `--reply-to` chains), reset when a human types in either tab.
     let pair_wakes = if max_hops > 0
@@ -742,7 +758,7 @@ pub fn send_message(
                AND status != 'paused'
                AND ((from_tab_id = ?2 AND to_tab_id = ?3)
                     OR (from_tab_id = ?3 AND to_tab_id = ?2))",
-            params![reset_after, from_id, peer.tab_id],
+            params![reset_after.max(thread_reset), from_id, peer.tab_id],
             |row| row.get(0),
         )?;
         u32::try_from(count).unwrap_or(u32::MAX)
@@ -752,7 +768,7 @@ pub fn send_message(
 
     let hop_count = reply_hops.max(pair_wakes);
     let hop_limit_reached = max_hops > 0 && hop_count >= max_hops;
-    let status = if hop_limit_reached {
+    let status = if paused || hop_limit_reached {
         MessageStatus::Paused
     } else {
         MessageStatus::Queued
@@ -794,7 +810,7 @@ pub fn send_message(
 
 /// Reads messages addressed to `tab_id`. When `unread_only` is true, returns
 /// `queued`, `injected`, and `paused` messages; if `mark_read` is true, marks
-/// returned messages as `read`.
+/// returned messages as `read`, skipping manually held messages until resume.
 pub fn read_inbox(
     db_path: Option<&Path>,
     tab_id: &str,
@@ -811,6 +827,11 @@ pub fn read_inbox(
     );
     if unread_only {
         sql.push_str(" AND status IN ('queued', 'injected', 'paused')");
+    }
+    // An unrelated wake must not consume messages held by a manual pause.
+    if mark_read {
+        // Already delivered notifications still need to be readable.
+        sql.push_str(" AND (status != 'paused' OR thread_id NOT IN (SELECT thread_id FROM thread_controls WHERE paused))");
     }
     if thread_id.is_some() {
         sql.push_str(" AND thread_id = ?2");
@@ -878,6 +899,7 @@ pub fn wait_for_reply(
                         status, hop_count, created_at, delivered_at, read_at
                  FROM messages
                  WHERE id > ?1
+                   AND thread_id NOT IN (SELECT thread_id FROM thread_controls WHERE paused)
                    AND (reply_to = ?1 OR (thread_id = ?2 AND from_tab_id = ?3))
                  ORDER BY id ASC
                  LIMIT 1",
@@ -891,10 +913,15 @@ pub fn wait_for_reply(
                 && msg.status != MessageStatus::Read
             {
                 let now = now_secs();
-                conn.execute(
-                    "UPDATE messages SET status = 'read', read_at = ?1 WHERE id = ?2",
+                // A pause may have committed since we selected the reply.
+                if conn.execute(
+                    "UPDATE messages SET status = 'read', read_at = ?1 WHERE id = ?2
+                     AND thread_id NOT IN (SELECT thread_id FROM thread_controls WHERE paused)",
                     params![now, msg.id],
-                )?;
+                )? == 0
+                {
+                    continue;
+                }
                 msg.status = MessageStatus::Read;
                 msg.read_at = Some(now);
             }
@@ -1015,6 +1042,47 @@ pub fn pending_wakes(db_path: Option<&Path>, app_pid: u32) -> Result<Vec<Mailbox
     Ok(out)
 }
 
+/// Reserve the whole pasted batch before submitting it. A pause and a claim
+/// serialize on the SQLite write lock. A failed claim rolls back every row.
+pub fn claim_wakes(db_path: Option<&Path>, ids: &[i64]) -> Result<bool> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let mut conn = open_db(db_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let now = now_secs();
+    for id in ids {
+        if tx.execute(
+            "UPDATE messages SET status = 'injected', delivered_at = ?1
+             WHERE id = ?2 AND deliver = 'wake' AND status = 'queued'",
+            params![now, id],
+        )? != 1
+        {
+            return Ok(false);
+        }
+    }
+    tx.commit()?;
+    Ok(true)
+}
+
+/// The paste was removed without submitting. Respect a concurrent pause
+/// and never requeue a message already consumed by the recipient.
+pub fn release_wakes(db_path: Option<&Path>, ids: &[i64]) -> Result<()> {
+    let mut conn = open_db(db_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    for id in ids {
+        tx.execute(
+            "UPDATE messages SET delivered_at = NULL, status = CASE
+                WHEN thread_id IN (SELECT thread_id FROM thread_controls WHERE paused)
+                THEN 'paused' ELSE 'queued' END
+             WHERE id = ?1 AND status = 'injected'",
+            [id],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 /// Marks wake messages as injected into the peer's terminal. When `mark_read`
 /// is true (e.g. the full message was inlined directly into the prompt), marks
 /// them `read` so the sidebar unread badge clears immediately.
@@ -1026,21 +1094,16 @@ pub fn mark_injected(db_path: Option<&Path>, ids: &[i64], mark_read: bool) -> Re
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let now = now_secs();
     for &id in ids {
-        if mark_read {
-            tx.execute(
-                "UPDATE messages
-                 SET status = 'read', delivered_at = ?1, read_at = ?1
-                 WHERE id = ?2 AND status = 'queued'",
-                params![now, id],
-            )?;
-        } else {
-            tx.execute(
-                "UPDATE messages
-                 SET status = 'injected', delivered_at = ?1
-                 WHERE id = ?2 AND status = 'queued'",
-                params![now, id],
-            )?;
-        }
+        // If typing interrupts verification the pasted text stays visible,
+        // even if a pause won the race. Never paste that text a second time.
+        tx.execute(
+            "UPDATE messages
+             SET status = CASE WHEN ?1 THEN 'read' ELSE 'injected' END,
+                 delivered_at = COALESCE(delivered_at, ?2),
+                 read_at = CASE WHEN ?1 THEN ?2 ELSE NULL END
+             WHERE id = ?3 AND status IN ('queued', 'paused', 'injected')",
+            params![mark_read, now, id],
+        )?;
     }
     tx.commit()?;
     Ok(())
@@ -1165,6 +1228,98 @@ pub fn tab_id_in_use(db_path: Option<&Path>, tab_id: &str, app_pid: u32) -> bool
         .is_some_and(|pid| pid != app_pid && pid_alive(pid))
 }
 
+/// Manual pauses outlive individual messages, including when all have been read.
+pub fn paused_threads(db_path: Option<&Path>) -> Result<Vec<String>> {
+    let conn = open_db(db_path)?;
+    let mut stmt = conn.prepare(
+        "SELECT thread_id FROM thread_controls WHERE paused
+         UNION SELECT thread_id FROM messages WHERE status = 'paused'",
+    )?;
+    Ok(stmt
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+#[derive(uniffi::Record)]
+pub struct MailboxThread {
+    pub tab_id: String,
+    pub thread_id: String,
+    pub latest_id: i64,
+    pub preview: String,
+    pub paused: bool,
+}
+
+/// Sidebar menus need only a short preview for each running participant.
+pub fn tab_threads(db_path: Option<&Path>, app_pid: u32) -> Result<Vec<MailboxThread>> {
+    let conn = open_db(db_path)?;
+    let mut stmt = conn.prepare(
+        "WITH latest AS (
+             SELECT p.tab_id, m.thread_id, MAX(m.id) AS id
+             FROM peers p JOIN messages m ON (p.tab_id = m.to_tab_id OR p.tab_id = m.from_tab_id)
+             WHERE p.app_pid = ?1 AND m.deliver = 'wake'
+             GROUP BY p.tab_id, m.thread_id
+         )
+         SELECT l.tab_id, l.thread_id, l.id, substr(m.body, 1, 48),
+                (EXISTS (SELECT 1 FROM thread_controls WHERE thread_id = l.thread_id AND paused)
+                 OR EXISTS (SELECT 1 FROM messages WHERE thread_id = l.thread_id AND status = 'paused'))
+         FROM latest l JOIN messages m ON m.id = l.id ORDER BY l.id DESC",
+    )?;
+    let rows = stmt.query_map([app_pid], |row| {
+        Ok(MailboxThread {
+            tab_id: row.get(0)?,
+            thread_id: row.get(1)?,
+            latest_id: row.get(2)?,
+            preview: row.get(3)?,
+            paused: row.get(4)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+pub fn set_thread_paused(db_path: Option<&Path>, thread_id: &str, paused: bool) -> Result<()> {
+    let mut conn = open_db(db_path)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    if !tx
+        .prepare("SELECT 1 FROM messages WHERE thread_id = ?1 AND deliver = 'wake'")?
+        .exists([thread_id])?
+    {
+        bail!("direct message thread not found");
+    }
+    if paused {
+        tx.execute(
+            "INSERT INTO thread_controls (thread_id, paused) VALUES (?1, 1)
+             ON CONFLICT(thread_id) DO UPDATE SET paused = 1",
+            [thread_id],
+        )?;
+        tx.execute(
+            "UPDATE messages SET status = 'paused' WHERE thread_id = ?1 AND status = 'queued'",
+            [thread_id],
+        )?;
+    } else {
+        resume_thread(&tx, thread_id)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Reset the pair budget for replies in this thread only. Other threads
+/// between the same agents still obey their existing safety limits.
+fn resume_thread(conn: &Connection, thread_id: &str) -> Result<usize> {
+    conn.execute(
+        "INSERT OR REPLACE INTO thread_controls (thread_id, paused, after_msg_id)
+         VALUES (?1, 0, (SELECT COALESCE(MAX(id), 0) FROM messages))",
+        [thread_id],
+    )?;
+    conn.execute(
+        "UPDATE messages SET hop_count = 0 WHERE thread_id = ?1 AND hop_count > 0",
+        [thread_id],
+    )?;
+    Ok(conn.execute(
+        "UPDATE messages SET status = 'queued' WHERE thread_id = ?1 AND status = 'paused'",
+        [thread_id],
+    )?)
+}
+
 /// Resumes all paused messages for `tab_id` by resetting their hop counts and
 /// pair wake budget, and returning them to `queued`. Returns how many messages
 /// were resumed.
@@ -1186,12 +1341,16 @@ pub fn resume_paused(db_path: Option<&Path>, tab_id: &str) -> Result<u32> {
          ON CONFLICT(tab_id) DO UPDATE SET after_msg_id = excluded.after_msg_id",
         params![tab_id, max_id],
     )?;
-    let changed = tx.execute(
-        "UPDATE messages
-         SET status = 'queued', hop_count = 0
-         WHERE to_tab_id = ?1 AND status = 'paused'",
-        [tab_id],
-    )?;
+    let mut changed = 0;
+    let threads = tx
+        .prepare(
+            "SELECT DISTINCT thread_id FROM messages WHERE to_tab_id = ?1 AND status = 'paused'",
+        )?
+        .query_map([tab_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for thread in threads {
+        changed += resume_thread(&tx, &thread)?;
+    }
     tx.commit()?;
     Ok(u32::try_from(changed).unwrap_or(u32::MAX))
 }
@@ -1528,6 +1687,118 @@ mod tests {
         let newest = list_messages(Some(&db), 1).unwrap();
         assert_eq!(newest.len(), 1);
         assert_eq!(newest[0].id, m3.id);
+    }
+
+    #[test]
+    fn wake_claim_serializes_with_pause_and_rolls_back_mixed_batches() {
+        let path = temp_db();
+        let db = Some(path.as_path());
+        let pid = std::process::id();
+        let peer = sample_peer("2222bbbb", Agent::Codex, "/repo/a", None, "JWT");
+        sync_peers(db, pid, &[peer]).unwrap();
+        let send = || {
+            send_message(db, "2222bbbb", "hello", None, None, None, None, 8)
+                .unwrap()
+                .message
+        };
+        let a = send();
+        let b = send();
+        let ids = [a.id, b.id];
+        set_thread_paused(db, &b.thread_id, true).unwrap();
+        assert!(!claim_wakes(db, &ids).unwrap());
+        assert_eq!(
+            pending_wakes(db, pid).unwrap().as_slice(),
+            std::slice::from_ref(&a)
+        );
+        set_thread_paused(db, &b.thread_id, false).unwrap();
+        assert!(claim_wakes(db, &ids).unwrap());
+        assert!(!claim_wakes(db, &ids).unwrap());
+        set_thread_paused(db, &b.thread_id, true).unwrap();
+        set_thread_paused(db, &b.thread_id, false).unwrap();
+        assert!(pending_wakes(db, pid).unwrap().is_empty());
+        mark_injected(db, &[a.id], true).unwrap();
+        set_thread_paused(db, &b.thread_id, true).unwrap();
+        release_wakes(db, &ids).unwrap();
+        assert!(pending_wakes(db, pid).unwrap().is_empty());
+        set_thread_paused(db, &b.thread_id, false).unwrap();
+        assert_eq!(
+            pending_wakes(db, pid).unwrap().as_slice(),
+            std::slice::from_ref(&b)
+        );
+        assert!(claim_wakes(db, &[b.id]).unwrap());
+        release_wakes(db, &[b.id]).unwrap();
+        assert_eq!(
+            pending_wakes(db, pid).unwrap().as_slice(),
+            std::slice::from_ref(&b)
+        );
+
+        // The user typed into the pasted line while a pause was in flight.
+        set_thread_paused(db, &b.thread_id, true).unwrap();
+        mark_injected(db, &[b.id], false).unwrap();
+        set_thread_paused(db, &b.thread_id, false).unwrap();
+        assert!(pending_wakes(db, pid).unwrap().is_empty());
+        let inbox = read_inbox(db, "2222bbbb", true, None, false).unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(inbox[0].status, MessageStatus::Injected);
+    }
+
+    #[test]
+    fn manual_pause_holds_future_replies_and_isolates_threads() {
+        let path = temp_db();
+        let db = Some(path.as_path());
+        let pid = std::process::id();
+        let a = "1111aaaa";
+        let b = "2222bbbb";
+        sync_peers(
+            db,
+            pid,
+            &[
+                sample_peer(a, Agent::Claude, "/repo/a", None, "Auth"),
+                sample_peer(b, Agent::Codex, "/repo/a", None, "JWT"),
+            ],
+        )
+        .unwrap();
+        let send = |from, to, parent, limit| {
+            send_message(db, to, "hello", Some(from), None, None, parent, limit)
+                .unwrap()
+                .message
+        };
+        let first = send(a, b, None, 8);
+        mark_injected(db, &[first.id], true).unwrap();
+        set_thread_paused(db, &first.thread_id, true).unwrap();
+        assert_eq!(
+            paused_threads(db).unwrap().as_slice(),
+            std::slice::from_ref(&first.thread_id)
+        );
+        let held = send(b, a, Some(first.id), 8);
+        assert_eq!(held.status, MessageStatus::Paused);
+        assert!(
+            wait_for_reply(db, first.id, &first.thread_id, b, Some(a), 0)
+                .unwrap()
+                .is_none()
+        );
+        let other = send(b, a, None, 8);
+        assert_eq!(
+            pending_wakes(db, pid).unwrap().as_slice(),
+            std::slice::from_ref(&other)
+        );
+        let read = read_inbox(db, a, true, None, true).unwrap();
+        assert_eq!(read.len(), 1);
+        assert_eq!(read[0].id, other.id);
+        let capped = send(a, b, Some(other.id), 1);
+        assert_eq!(capped.status, MessageStatus::Paused);
+        set_thread_paused(db, &first.thread_id, false).unwrap();
+        assert_eq!(
+            paused_threads(db).unwrap().as_slice(),
+            std::slice::from_ref(&other.thread_id)
+        );
+        let wakes = pending_wakes(db, pid).unwrap();
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].id, held.id);
+        assert_eq!(send(a, b, Some(held.id), 2).status, MessageStatus::Queued);
+        set_thread_paused(db, &other.thread_id, false).unwrap();
+        assert_eq!(send(b, a, Some(capped.id), 2).status, MessageStatus::Queued);
+        assert!(paused_threads(db).unwrap().is_empty());
     }
 
     #[test]
