@@ -845,43 +845,8 @@ private struct RowView: View {
                             : "\(messages.unread) unread agent messages")
                     }
                 }
-                if let attention {
-                    // What it wants, in place of where and when it ran.
-                    HStack(spacing: 0) {
-                        Text(attention.message)
-                            .foregroundStyle(attention.color)
-                            .lineLimit(1)
-                        if limitText == nil {
-                            Text(" · \(age(now: now, row.updated))")
-                                .foregroundStyle(look.secondary)
-                                .fixedSize()
-                        }
-                        continueLink
-                    }
-                    .font(look.listFont(11, weight: .medium))
-                } else if let snoozed {
-                    Text("Reminds you \(atTime(snoozed, now: now))")
-                        .font(look.listFont(11))
-                        .foregroundStyle(look.secondary)
-                        .lineLimit(1)
-                } else if let limitText {
-                    HStack(spacing: 0) {
-                        Text(limitText)
-                            .foregroundStyle(look.yellow)
-                            .lineLimit(1)
-                        continueLink
-                    }
-                    .font(look.listFont(11))
-                } else if working {
-                    activity
-                } else if row.missing {
-                    Text("Session unavailable · \(tilde(row.cwd))")
-                        .font(look.listFont(11))
-                        .foregroundStyle(look.secondary)
-                        .lineLimit(1)
-                } else {
-                    details
-                }
+                details
+                status
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .clipped()
@@ -906,8 +871,9 @@ private struct RowView: View {
         .help(row.help)
     }
 
-    /// Where and when it last ran, and its pull request. The place and
-    /// branch are cut short first.
+    /// Where and when it last ran, its pull request and how full its
+    /// context is. Always shown, so the repo and branch of every session
+    /// can be seen. The place and branch are cut short first.
     private var details: some View {
         HStack(spacing: 0) {
             Group {
@@ -925,7 +891,8 @@ private struct RowView: View {
                         .fixedSize()
                         .help(git.help)
                 }
-            } else {
+            } else if !working || row.turnStarted == nil {
+                // A working turn tells how long it has gone on below.
                 Text(" · \(age(now: now, row.updated))")
                     .fixedSize()
             }
@@ -956,9 +923,44 @@ private struct RowView: View {
         row.key.agent != .shell && (busy || elsewhere?.busy == true)
     }
 
-    /// What the agent does, in place of where and when it ran: the last
-    /// tool it called, how long the turn has gone on, and how full its
-    /// context is.
+    /// A line under `details` for what goes on now: what it wants from the
+    /// user, a stop at the rate limit, or the tool its agent works with.
+    /// Left out when nothing goes on, so a quiet session takes two lines.
+    @ViewBuilder
+    private var status: some View {
+        if let attention {
+            HStack(spacing: 0) {
+                Text(attention.message)
+                    .foregroundStyle(attention.color)
+                    .lineLimit(1)
+                continueLink
+            }
+            .font(look.listFont(11, weight: .medium))
+        } else if let snoozed {
+            Text("Reminds you \(atTime(snoozed, now: now))")
+                .font(look.listFont(11))
+                .foregroundStyle(look.secondary)
+                .lineLimit(1)
+        } else if let limitText {
+            HStack(spacing: 0) {
+                Text(limitText)
+                    .foregroundStyle(look.yellow)
+                    .lineLimit(1)
+                continueLink
+            }
+            .font(look.listFont(11))
+        } else if working {
+            activity
+        } else if row.missing {
+            Text("Session unavailable · \(tilde(row.cwd))")
+                .font(look.listFont(11))
+                .foregroundStyle(look.secondary)
+                .lineLimit(1)
+        }
+    }
+
+    /// What the agent does: the last tool it called and how long the turn
+    /// has gone on.
     private var activity: some View {
         HStack(spacing: 0) {
             Group {
@@ -974,10 +976,6 @@ private struct RowView: View {
                 Text(" · \(goingOn(now.timeIntervalSince(started)))")
                     .fixedSize()
                     .help("Working since \(clockTime(started, now: now))")
-            }
-            if let context {
-                Text(" · ").fixedSize()
-                ContextGauge(context: context, agent: row.key.agent, look: look)
             }
         }
         .font(look.listFont(11))
