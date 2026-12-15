@@ -455,6 +455,74 @@ struct UsageStatsTests {
     }
 
     @Test
+    func flushSyncReturnsImmediatelyWhileSlowTokenSyncIsBlocked() async {
+        final class SyncGate: @unchecked Sendable {
+            let release = DispatchSemaphore(value: 0)
+            let lock = NSLock()
+            var syncStarted = false
+            var writtenBatches: [StatsBatch] = []
+
+            var isStarted: Bool {
+                lock.lock()
+                defer { lock.unlock() }
+                return syncStarted
+            }
+
+            func blockSync() {
+                lock.lock()
+                syncStarted = true
+                lock.unlock()
+                _ = release.wait(timeout: .now() + 5)
+            }
+
+            func recordWrite(_ batch: StatsBatch) {
+                lock.lock()
+                writtenBatches.append(batch)
+                lock.unlock()
+            }
+        }
+
+        let gate = SyncGate()
+        let tracker = UsageTracker(
+            enabled: true,
+            flushInterval: 999,
+            writer: { _, batch in gate.recordWrite(batch) }
+        )
+        let store = StatsViewerStore(
+            tracker: tracker,
+            tokenSyncer: { _ in gate.blockSync() },
+            loader: { _, _, _, _ in
+                StatsSummary(
+                    dailyActivity: [],
+                    kindTotals: [],
+                    features: [],
+                    dailyTokens: [],
+                    agentTokenTotals: [],
+                    modelTokenTotals: [],
+                    projects: [],
+                    activeDays: 0,
+                    firstDay: nil,
+                    lastDay: nil
+                )
+            }
+        )
+
+        store.reload(syncTokens: true)
+        for _ in 0 ..< 100 where !gate.isStarted {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(gate.isStarted)
+
+        // While tokenSyncer is blocked on viewerQueue, flushSync (simulating quit)
+        // must NOT block waiting for tokenSyncer and must persist the new feature.
+        tracker.recordFeature(category: "menu", source: "shortcut", name: "split_right", project: "/repo/a")
+        tracker.flushSync()
+
+        #expect(gate.writtenBatches.flatMap(\.features).contains { $0.name == "split_right" })
+        gate.release.signal()
+    }
+
+    @Test
     func periodDateRangesAreInclusiveLocalDays() {
         let cal = Self.utcCalendar()
         let now = Self.date(2026, 12, 15, 16, 0, 0)

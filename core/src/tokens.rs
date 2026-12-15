@@ -103,20 +103,26 @@ pub fn parse_claude_file(
     let source_path = path.to_string_lossy().into_owned();
     let mut cwd = String::new();
     let mut by_key: HashMap<String, ParsedTokenEvent> = HashMap::new();
-    let mut line = String::new();
+    let mut buf = Vec::new();
     let mut line_idx: usize = 0;
 
     loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
             Ok(n) => n,
+            // Abort on real I/O errors so the file is not stamped complete.
+            Err(_) => return None,
         };
         // Skip incomplete trailing line still being written.
-        if n == 0 || !line.ends_with('\n') {
+        if n == 0 || !buf.ends_with(b"\n") {
             break;
         }
         line_idx += 1;
+        // Skip a single malformed non-UTF-8 record instead of truncating the rest of the file.
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
 
         let needs_cwd = cwd.is_empty() && line.contains("\"cwd\"");
         let has_usage = line.contains("\"type\":\"assistant\"")
@@ -126,7 +132,7 @@ pub fn parse_claude_file(
             continue;
         }
 
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
 
@@ -238,20 +244,26 @@ pub fn parse_codex_file(
     let mut current_model = "unknown".to_string();
     let mut prev_total: Option<(u64, u64, u64)> = None;
     let mut events = Vec::new();
-    let mut line = String::new();
+    let mut buf = Vec::new();
     let mut line_idx: usize = 0;
 
     loop {
-        line.clear();
-        let n = match reader.read_line(&mut line) {
-            Ok(0) | Err(_) => break,
+        buf.clear();
+        let n = match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
             Ok(n) => n,
+            // Abort on real I/O errors so the file is not stamped complete.
+            Err(_) => return None,
         };
         // Skip incomplete trailing line still being written.
-        if n == 0 || !line.ends_with('\n') {
+        if n == 0 || !buf.ends_with(b"\n") {
             break;
         }
         line_idx += 1;
+        // Skip a single malformed non-UTF-8 record instead of truncating the rest of the file.
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
 
         let is_meta = line.contains("\"session_meta\"");
         let is_turn_ctx = line.contains("\"turn_context\"");
@@ -261,7 +273,7 @@ pub fn parse_codex_file(
             continue;
         }
 
-        let Ok(v) = serde_json::from_str::<Value>(&line) else {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
             continue;
         };
         let payload = &v["payload"];

@@ -119,6 +119,7 @@ final class StatsViewerStore {
     @ObservationIgnored private let tracker: UsageTracker
     @ObservationIgnored private let loader: SummaryLoader
     @ObservationIgnored private let tokenSyncer: TokenSyncer
+    @ObservationIgnored private let viewerQueue = DispatchQueue(label: "io.dogan.agentz.stats-viewer", qos: .utility)
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var inFlight = false
     @ObservationIgnored private var needsReload = false
@@ -177,7 +178,7 @@ final class StatsViewerStore {
         let project = selectedProject
         let load = loader
         let sync = tokenSyncer
-        tracker.flushThen({ path in
+        tracker.flushThen(on: viewerQueue, { path in
             if syncTokens {
                 try? sync(path)
             }

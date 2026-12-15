@@ -347,8 +347,8 @@ fn init_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_activity_daily_project ON activity_daily(project, day);
 
         CREATE TABLE IF NOT EXISTS token_events (
-            event_key           TEXT PRIMARY KEY,
             source_path         TEXT NOT NULL,
+            event_key           TEXT NOT NULL,
             day                 TEXT NOT NULL,
             agent               TEXT NOT NULL,
             model               TEXT NOT NULL,
@@ -356,9 +356,10 @@ fn init_schema(conn: &Connection) -> Result<()> {
             input_tokens        INTEGER NOT NULL DEFAULT 0,
             cached_input_tokens INTEGER NOT NULL DEFAULT 0,
             cache_write_tokens  INTEGER NOT NULL DEFAULT 0,
-            output_tokens       INTEGER NOT NULL DEFAULT 0
+            output_tokens       INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (source_path, event_key)
         );
-        CREATE INDEX IF NOT EXISTS idx_token_events_source ON token_events(source_path);
+        CREATE INDEX IF NOT EXISTS idx_token_events_key ON token_events(event_key);
         CREATE INDEX IF NOT EXISTS idx_token_events_day ON token_events(day);
         CREATE INDEX IF NOT EXISTS idx_token_events_project ON token_events(project, day);
 
@@ -569,23 +570,10 @@ fn sync_tokens_in(
             let mut delete_events =
                 tx.prepare_cached("DELETE FROM token_events WHERE source_path = ?1")?;
             let mut upsert_event = tx.prepare_cached(
-                "INSERT INTO token_events (
-                    event_key, source_path, day, agent, model, project,
+                "INSERT OR REPLACE INTO token_events (
+                    source_path, event_key, day, agent, model, project,
                     input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(event_key) DO UPDATE SET
-                    source_path = excluded.source_path,
-                    day = excluded.day,
-                    model = excluded.model,
-                    project = excluded.project,
-                    input_tokens = excluded.input_tokens,
-                    cached_input_tokens = excluded.cached_input_tokens,
-                    cache_write_tokens = excluded.cache_write_tokens,
-                    output_tokens = excluded.output_tokens
-                 WHERE (excluded.input_tokens + excluded.cached_input_tokens
-                        + excluded.cache_write_tokens + excluded.output_tokens)
-                     > (token_events.input_tokens + token_events.cached_input_tokens
-                        + token_events.cache_write_tokens + token_events.output_tokens)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
             let mut upsert_file = tx.prepare_cached(
                 "INSERT OR REPLACE INTO token_files (source_path, len, mtime_secs, mtime_nanos)
@@ -596,8 +584,8 @@ fn sync_tokens_in(
                 delete_events.execute(params![parsed.source_path])?;
                 for ev in &parsed.events {
                     upsert_event.execute(params![
-                        ev.event_key,
                         parsed.source_path,
+                        ev.event_key,
                         ev.day,
                         kind_as_str(ev.agent),
                         ev.model,
@@ -732,13 +720,13 @@ fn record_antigravity_tokens_on_day(
         )
         .ok();
 
-    let (delta_in, delta_out) = match prev {
-        Some((p_in, p_out)) if total_input >= p_in && total_output >= p_out => {
-            (total_input - p_in, total_output - p_out)
-        }
-        Some(_) => (total_input, total_output),
-        None => (total_input, total_output),
-    };
+    let (prev_in, prev_out) = prev.unwrap_or((0, 0));
+    // Independent monotonic high-water marks so out-of-order lower snapshots
+    // (e.g. 100 -> 80 -> 110) never reset the baseline or over-count.
+    let new_in = total_input.max(prev_in);
+    let new_out = total_output.max(prev_out);
+    let delta_in = new_in - prev_in;
+    let delta_out = new_out - prev_out;
 
     if delta_in == 0 && delta_out == 0 {
         return Ok(());
@@ -749,8 +737,8 @@ fn record_antigravity_tokens_on_day(
          VALUES (?1, ?2, ?3)",
         params![
             conversation_id,
-            i64::try_from(total_input).unwrap_or(i64::MAX),
-            i64::try_from(total_output).unwrap_or(i64::MAX),
+            i64::try_from(new_in).unwrap_or(i64::MAX),
+            i64::try_from(new_out).unwrap_or(i64::MAX),
         ],
     )?;
 
@@ -758,16 +746,16 @@ fn record_antigravity_tokens_on_day(
     let source_path = format!("agy:{conversation_id}");
     tx.execute(
         "INSERT INTO token_events (
-            event_key, source_path, day, agent, model, project,
+            source_path, event_key, day, agent, model, project,
             input_tokens, cached_input_tokens, cache_write_tokens, output_tokens
          ) VALUES (?1, ?2, ?3, 'antigravity', ?4, ?5, ?6, 0, 0, ?7)
-         ON CONFLICT(event_key) DO UPDATE SET
+         ON CONFLICT(source_path, event_key) DO UPDATE SET
             input_tokens = input_tokens + excluded.input_tokens,
             output_tokens = output_tokens + excluded.output_tokens,
             project = CASE WHEN excluded.project != '' THEN excluded.project ELSE token_events.project END",
         params![
-            event_key,
             source_path,
+            event_key,
             day,
             model_name,
             project,
@@ -941,21 +929,37 @@ pub fn summary(
             .then_with(|| a.name.cmp(&b.name))
     });
 
-    // 4. Token usage.
+    // 4. Token usage (deduplicated across files by `event_key`, picking the
+    // largest contribution per event so forked files neither double-count nor
+    // lose shared messages when a parent file is truncated).
+    const DEDUP_CTE: &str = "WITH dedup AS (
+        SELECT day, agent, model, project,
+               input_tokens, cached_input_tokens, cache_write_tokens, output_tokens,
+               ROW_NUMBER() OVER (
+                   PARTITION BY event_key
+                   ORDER BY (input_tokens + cached_input_tokens + cache_write_tokens + output_tokens) DESC,
+                            source_path ASC
+               ) AS rn
+        FROM token_events
+    )";
+
     let mut daily_tokens = Vec::new();
     let mut agent_token_totals = Vec::new();
     let mut model_token_totals = Vec::new();
     {
-        let mut stmt = conn.prepare(
-            "SELECT day, agent, SUM(input_tokens), SUM(cached_input_tokens),
+        let sql = format!(
+            "{DEDUP_CTE}
+             SELECT day, agent, SUM(input_tokens), SUM(cached_input_tokens),
                     SUM(cache_write_tokens), SUM(output_tokens)
-             FROM token_events
-             WHERE (?1 IS NULL OR day >= ?1)
+             FROM dedup
+             WHERE rn = 1
+               AND (?1 IS NULL OR day >= ?1)
                AND (?2 IS NULL OR day <= ?2)
                AND (?3 IS NULL OR project = ?3)
              GROUP BY day, agent
-             ORDER BY day ASC, agent ASC",
-        )?;
+             ORDER BY day ASC, agent ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -982,15 +986,18 @@ pub fn summary(
         }
     }
     {
-        let mut stmt = conn.prepare(
-            "SELECT agent, SUM(input_tokens), SUM(cached_input_tokens),
+        let sql = format!(
+            "{DEDUP_CTE}
+             SELECT agent, SUM(input_tokens), SUM(cached_input_tokens),
                     SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
-             FROM token_events
-             WHERE (?1 IS NULL OR day >= ?1)
+             FROM dedup
+             WHERE rn = 1
+               AND (?1 IS NULL OR day >= ?1)
                AND (?2 IS NULL OR day <= ?2)
                AND (?3 IS NULL OR project = ?3)
-             GROUP BY agent",
-        )?;
+             GROUP BY agent"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1018,15 +1025,18 @@ pub fn summary(
         agent_token_totals.sort_by_key(|t| kind_order(t.agent));
     }
     {
-        let mut stmt = conn.prepare(
-            "SELECT agent, model, SUM(input_tokens), SUM(cached_input_tokens),
+        let sql = format!(
+            "{DEDUP_CTE}
+             SELECT agent, model, SUM(input_tokens), SUM(cached_input_tokens),
                     SUM(cache_write_tokens), SUM(output_tokens), COUNT(*)
-             FROM token_events
-             WHERE (?1 IS NULL OR day >= ?1)
+             FROM dedup
+             WHERE rn = 1
+               AND (?1 IS NULL OR day >= ?1)
                AND (?2 IS NULL OR day <= ?2)
                AND (?3 IS NULL OR project = ?3)
-             GROUP BY agent, model",
-        )?;
+             GROUP BY agent, model"
+        );
+        let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params![from, to, proj.as_deref()], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -1350,7 +1360,26 @@ mod tests {
         assert_eq!(c3.event_count, 2);
         assert_eq!(s3.model_token_totals.len(), 2);
 
-        // Truncating fork.jsonl removes msg_2 cleanly.
+        // Truncating parent.jsonl FIRST must keep msg_1 because fork.jsonl still holds it.
+        fs::write(
+            &parent,
+            concat!(
+                r#"{"type":"user","cwd":"/work/repo-a","timestamp":"2026-12-15T10:00:00Z","message":{"content":"hi"}}"#, "\n",
+            ),
+        )
+        .unwrap();
+        let r_parent_trunc =
+            sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
+        assert_eq!(r_parent_trunc.files_updated, 1);
+        let s_after_parent_trunc = summary(Some(&db), None, None, None).unwrap();
+        assert_eq!(s_after_parent_trunc.agent_token_totals[0].input_tokens, 15);
+        assert_eq!(
+            s_after_parent_trunc.agent_token_totals[0].output_tokens,
+            120
+        );
+        assert_eq!(s_after_parent_trunc.agent_token_totals[0].event_count, 2);
+
+        // Now truncating fork.jsonl removes both msg_1 and msg_2 cleanly.
         fs::write(
             &fork,
             concat!(
@@ -1362,8 +1391,63 @@ mod tests {
             sync_tokens_in(Some(&db), Some(&root.join("claude-projects")), None, &utc).unwrap();
         assert_eq!(r4.files_updated, 1);
         let s4 = summary(Some(&db), None, None, None).unwrap();
-        assert_eq!(s4.agent_token_totals[0].output_tokens, 80);
-        assert_eq!(s4.agent_token_totals[0].event_count, 1);
+        assert!(s4.agent_token_totals.is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn token_parsers_skip_invalid_utf8_lines_without_truncating() {
+        let root = temp_dir("agentz-tokens-utf8");
+        let db = root.join("stats.db");
+        let claude_proj = root.join("claude").join("p");
+        let codex_dir = root.join("codex");
+        fs::create_dir_all(&claude_proj).unwrap();
+        fs::create_dir_all(&codex_dir).unwrap();
+
+        let mut claude_bytes = Vec::new();
+        claude_bytes.extend_from_slice(
+            br#"{"type":"user","cwd":"/work/u","timestamp":"2026-12-15T10:00:00Z","message":{"content":"hi"}}
+{"type":"assistant","timestamp":"2026-12-15T10:00:01Z","message":{"id":"u1","model":"claude-opus-4-6","usage":{"input_tokens":10,"output_tokens":20}}}
+"#,
+        );
+        claude_bytes.extend_from_slice(b"corrupt \xff\xfe utf8 line\n");
+        claude_bytes.extend_from_slice(
+            br#"{"type":"assistant","timestamp":"2026-12-15T10:00:02Z","message":{"id":"u2","model":"claude-opus-4-6","usage":{"input_tokens":30,"output_tokens":40}}}
+"#,
+        );
+        fs::write(claude_proj.join("u.jsonl"), &claude_bytes).unwrap();
+
+        let mut codex_bytes = Vec::new();
+        codex_bytes.extend_from_slice(
+            br#"{"type":"session_meta","payload":{"id":"cx","cwd":"/work/u"}}
+{"type":"turn_context","payload":{"model":"gpt-5.4"}}
+{"timestamp":"2026-12-15T10:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10},"last_token_usage":{"input_tokens":100,"cached_input_tokens":0,"output_tokens":10}}}}
+"#,
+        );
+        codex_bytes.extend_from_slice(b"bad \xff\xfe utf8\n");
+        codex_bytes.extend_from_slice(
+            br#"{"timestamp":"2026-12-15T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":250,"cached_input_tokens":0,"output_tokens":35},"last_token_usage":{"input_tokens":150,"cached_input_tokens":0,"output_tokens":25}}}}
+"#,
+        );
+        fs::write(codex_dir.join("rollout-u.jsonl"), &codex_bytes).unwrap();
+
+        let utc = |t: SystemTime| day_with_offset(t, 0);
+        sync_tokens_in(
+            Some(&db),
+            Some(&root.join("claude")),
+            Some(&codex_dir),
+            &utc,
+        )
+        .unwrap();
+        let s = summary(Some(&db), None, None, None).unwrap();
+        let by_agent: HashMap<_, _> = s.agent_token_totals.iter().map(|a| (a.agent, a)).collect();
+        assert_eq!(by_agent[&Agent::Claude].input_tokens, 40);
+        assert_eq!(by_agent[&Agent::Claude].output_tokens, 60);
+        assert_eq!(by_agent[&Agent::Claude].event_count, 2);
+        assert_eq!(by_agent[&Agent::Codex].input_tokens, 250);
+        assert_eq!(by_agent[&Agent::Codex].output_tokens, 35);
+        assert_eq!(by_agent[&Agent::Codex].event_count, 2);
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -1510,6 +1594,27 @@ mod tests {
             "2026-12-15",
         )
         .unwrap();
+        // Out-of-order lower snapshot (1000 -> 800 -> 1100) must NOT reset baseline or over-count.
+        record_antigravity_tokens_on_day(
+            Some(&db),
+            "conv-1",
+            Some("Gemini 4"),
+            Some("/repo/c"),
+            800,
+            150,
+            "2026-12-15",
+        )
+        .unwrap();
+        record_antigravity_tokens_on_day(
+            Some(&db),
+            "conv-1",
+            Some("Gemini 4"),
+            Some("/repo/c"),
+            1100,
+            220,
+            "2026-12-15",
+        )
+        .unwrap();
         // Next day cumulative increase -> only delta goes to Dec 16.
         record_antigravity_tokens_on_day(
             Some(&db),
@@ -1530,7 +1635,7 @@ mod tests {
                 s.daily_tokens[0].input_tokens,
                 s.daily_tokens[0].output_tokens
             ),
-            ("2026-12-15", 1000, 200)
+            ("2026-12-15", 1100, 220)
         );
         assert_eq!(
             (
@@ -1538,7 +1643,7 @@ mod tests {
                 s.daily_tokens[1].input_tokens,
                 s.daily_tokens[1].output_tokens
             ),
-            ("2026-12-16", 500, 150)
+            ("2026-12-16", 400, 130)
         );
 
         fs::remove_dir_all(root).unwrap();

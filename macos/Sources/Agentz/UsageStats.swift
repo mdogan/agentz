@@ -439,9 +439,11 @@ final class UsageTracker {
         }
     }
 
-    /// Drains pending stats and runs `[flush -> work]` sequentially on the background
-    /// writer queue so callers like the Stats window never block the main actor.
+    /// Drains pending stats and flushes on `writeQueue`, then dispatches `work`
+    /// onto `targetQueue` so long-running reads or token indexing never block
+    /// `writeQueue` (or `flushSync` on quit).
     func flushThen<T: Sendable>(
+        on targetQueue: DispatchQueue,
         _ work: @escaping @Sendable (String?) throws -> T,
         completion: @escaping @MainActor (Result<T, Error>) -> Void
     ) {
@@ -457,9 +459,11 @@ final class UsageTracker {
         let retry = retryState
         writeQueue.async {
             Self.writeWithRetry(incoming: batch, retryState: retry, path: path, writer: write)
-            let result = Result { try work(path) }
-            Task { @MainActor in
-                completion(result)
+            targetQueue.async {
+                let result = Result { try work(path) }
+                Task { @MainActor in
+                    completion(result)
+                }
             }
         }
     }
