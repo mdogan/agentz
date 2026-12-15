@@ -299,9 +299,6 @@ final class Workspace {
     /// The tabs in the main window.
     private(set) var panes = PaneLayout() {
         didSet {
-            for r in tabs where panes.keys.contains(r.key) {
-                waiting[ObjectIdentifier(r)] = nil
-            }
             if panes.current != oldValue.current, let r = tabs.first(where: { $0.key == panes.current }) {
                 r.shownAt = Date()
             }
@@ -917,8 +914,7 @@ final class Workspace {
 
     /// Runs a few times a second. Reads what every program signaled, and
     /// tells the user about agents that want attention while the user is
-    /// not looking at them: the user is away, or the agent is in no pane.
-    /// Once the user looks at one, it no longer wants attention.
+    /// away or working in another pane. Only the focused pane counts as seen.
     func tick() {
         var cwdChanged = false
         let present = isUserPresent()
@@ -950,7 +946,7 @@ final class Workspace {
     }
 
     private func updateTurn(_ tab: Tab, present: Bool) -> Bool {
-        let looking = present && isInFocusedWindow(tab)
+        let looking = present && activeLayout.current == tab.key
         let update = tab.turns.update(tab.isRunning)
         tab.busy = update.busy
         if looking {

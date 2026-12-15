@@ -224,6 +224,19 @@ final class SmokeTest {
         check("switch to the agent", ws.current == codexKey)
         check("looking at it ends the attention", await wait(2) { ws.attentionKeys.isEmpty && ws.waitingMessages.isEmpty })
         await sessionSwitcher(back: other.key, then: codexKey)
+        ws.split(.right)
+        guard let sibling = ws.currentTab, sibling !== codex else { return finish("no pane beside Codex") }
+        codex.turns.userInput()
+        codex.turns.receive(.notify(title: "Codex", body: "Split done"))
+        check("Codex in an unfocused pane sends a notice", await wait(2) {
+            self.notices.contains { $0.key == codexKey && $0.message == "Split done" }
+        })
+        ws.setRatio(0.4)
+        ws.tick()
+        check("resizing keeps the notice", ws.waitingMessages[codexKey] == "Split done")
+        ws.focusPane(0)
+        check("focusing Codex clears the notice", await wait(2) { ws.waitingMessages[codexKey] == nil })
+        ws.close(sibling.key)
         codex.terminal!.run("")
         check("quit agent is replaced by a shell", await wait(5) {
             ws.currentTab?.key.agent == .shell && ws.currentTab?.placeholder == true && !ws.tabs.contains { $0.key == codexKey }
