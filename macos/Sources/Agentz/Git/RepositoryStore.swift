@@ -106,6 +106,9 @@ final class RepositoryStore: ObservableObject {
     private var historyPaginationTask: Task<Void, Never>?
     private var historyPaginationID: UUID?
     private var historyNextOffset = 0
+    /// The scope that `commits` was last loaded for, so scope changes reset
+    /// pagination depth and do not chase selections from the previous scope.
+    private var loadedHistoryScope: CommitHistoryScope?
     private var repositoryPathTask: Task<Void, Never>?
     private var repositoryPathLoadID: UUID?
     private var monitorTask: Task<Void, Never>?
@@ -119,6 +122,10 @@ final class RepositoryStore: ObservableObject {
     private var cachedVerifiedCommit: GitCommit?
     private let monitorInterval: Duration
     private let historyPageSize: Int
+    /// Maximum extra pages `reloadFull` loads automatically to keep a pushed-down
+    /// selection visible. Prevents deep search matches or path-filtered scopes
+    /// from pulling an unbounded history into SwiftUI `List` at once.
+    static let maxSelectionSearchPages = 3
     private static let signCommitKey = "signCommitsWithGPG"
 
     /// `monitorInterval`: how often the repository is checked when no
@@ -849,8 +856,7 @@ final class RepositoryStore: ObservableObject {
                 return
             }
             self.selectedStash = nil
-            self.selectedReference = nil
-            self.historyScope = .currentBranch
+            self.resetToCurrentBranch()
         }
     }
 
@@ -983,8 +989,7 @@ final class RepositoryStore: ObservableObject {
                 )
                 return
             }
-            self.selectedReference = nil
-            self.historyScope = .currentBranch
+            self.resetToCurrentBranch()
             UsageTracker.shared.recordFeature(
                 category: "git",
                 source: "ui",
@@ -1018,8 +1023,7 @@ final class RepositoryStore: ObservableObject {
                     message: "\(error.localizedDescription)\n\nYour changes are in the stash “\(message)”."
                 )
             }
-            self.selectedReference = nil
-            self.historyScope = .currentBranch
+            self.resetToCurrentBranch()
         }
     }
 
@@ -1038,8 +1042,7 @@ final class RepositoryStore: ObservableObject {
             mutate("Creating \(cleanName)", stat: "create_branch") { root in
                 try await self.client.createBranch(at: root, name: cleanName, from: start, checkout: checkout)
                 if checkout {
-                    self.selectedReference = nil
-                    self.historyScope = .currentBranch
+                    self.resetToCurrentBranch()
                 }
             }
             return
@@ -1097,6 +1100,7 @@ final class RepositoryStore: ObservableObject {
     /// next asks for a ref that no longer exists.
     private func followRename(of reference: GitReference, to name: String) {
         guard selectedReference == reference else { return }
+        let previousScope = historyScope
         selectedReference = GitReference(
             name: name,
             fullName: "refs/heads/\(name)",
@@ -1106,6 +1110,9 @@ final class RepositoryStore: ObservableObject {
             upstream: reference.upstream
         )
         historyScope = CommitHistoryScope(revision: selectedReference?.fullName)
+        if loadedHistoryScope == previousScope {
+            loadedHistoryScope = historyScope
+        }
     }
 
     /// The remote-tracking branch that can be deleted along with `reference`.
@@ -1210,8 +1217,17 @@ final class RepositoryStore: ObservableObject {
 
     private func clearSelection(of reference: GitReference) {
         guard selectedReference == reference else { return }
+        resetToCurrentBranch()
+    }
+
+    /// Switches history back to HEAD and drops the old scope's selection and
+    /// pagination state so the next reload starts cleanly at one page.
+    private func resetToCurrentBranch() {
         selectedReference = nil
+        selectedCommit = nil
         historyScope = .currentBranch
+        loadedHistoryScope = nil
+        cancelHistoryPagination()
     }
 
     func delete(_ worktree: GitWorktree) {
@@ -1425,8 +1441,9 @@ final class RepositoryStore: ObservableObject {
     ) async throws {
         cancelHistoryPagination(resetState: false)
         let previousChangeOrder = changeOrder
-        let depth = max(historyPageSize, commits.count)
-        let previousSelection = selectedCommit?.hash
+        let sameScope = loadedHistoryScope == historyScope
+        var depth = sameScope ? max(historyPageSize, commits.count) : historyPageSize
+        var previousSelection = sameScope ? selectedCommit?.hash : nil
         let load: RepositoryLoad
         do {
             load = try await client.snapshotAndStateToken(
@@ -1446,8 +1463,9 @@ final class RepositoryStore: ObservableObject {
             try Task.checkCancellation()
             guard isCurrentRepository(root) else { return }
             let fallback = CommitHistoryScope.currentBranch
-            self.selectedReference = nil
-            self.historyScope = fallback
+            self.resetToCurrentBranch()
+            depth = historyPageSize
+            previousSelection = nil
             load = try await client.snapshotAndStateToken(
                 at: root,
                 historyScope: fallback,
@@ -1468,25 +1486,40 @@ final class RepositoryStore: ObservableObject {
         stashes = snapshot.stashes
         worktrees = snapshot.worktrees
         operation = snapshot.operation
-        var history = snapshot.commits
-        // Incoming commits can push even a previously loaded selection past the last page.
-        if let hash = previousSelection, history.count == depth,
-           !history.contains(where: { $0.hash == hash }),
-           commits.contains(where: { $0.hash == hash }) || olderMatches.contains(where: { $0.hash == hash }) {
+        let initialHistory = snapshot.commits
+        // Incoming commits can push even a previously loaded selection past the
+        // last page. Check reachability first and cap automatic paging so an
+        // unreachable commit, deep search match, or filtered history cannot
+        // pull the entire repository into SwiftUI `List` in one update.
+        if let hash = previousSelection, initialHistory.count == depth,
+           !initialHistory.contains(where: { $0.hash == hash }),
+           commits.contains(where: { $0.hash == hash }) || olderMatches.contains(where: { $0.hash == hash }),
+           try await client.shouldSearchForCommit(hash, in: self.historyScope, at: root) {
+            try Task.checkCancellation()
+            guard isCurrentRepository(root) else { return }
+            var history = initialHistory
             var count = depth
             var offset = depth
             var seen = Set(history.map(\.hash))
-            while count >= historyPageSize && !seen.contains(hash) {
+            var extraPagesLoaded = 0
+            while count >= historyPageSize
+                    && !seen.contains(hash)
+                    && extraPagesLoaded < Self.maxSelectionSearchPages {
                 let page = try await client.history(at: root, scope: self.historyScope, offset: offset, limit: historyPageSize)
                 try Task.checkCancellation()
                 guard isCurrentRepository(root) else { return }
                 history.append(contentsOf: page.filter { seen.insert($0.hash).inserted })
                 count = page.count
                 offset += count
+                extraPagesLoaded += 1
             }
-            replaceHistory(history, nextOffset: offset, more: count >= historyPageSize)
+            if seen.contains(hash) {
+                replaceHistory(history, nextOffset: offset, more: count >= historyPageSize)
+            } else {
+                replaceHistory(initialHistory, more: initialHistory.count == depth)
+            }
         } else {
-            replaceHistory(history, more: history.count == depth)
+            replaceHistory(initialHistory, more: initialHistory.count == depth)
         }
 
         // The selected reference is a value, so it goes stale whenever its
@@ -1625,6 +1658,7 @@ final class RepositoryStore: ObservableObject {
 
     private func replaceHistory(_ loadedCommits: [GitCommit], nextOffset: Int? = nil, more: Bool? = nil) {
         commits = loadedCommits
+        loadedHistoryScope = historyScope
         historyNextOffset = nextOffset ?? loadedCommits.count
         canLoadMoreHistory = more ?? (loadedCommits.count == historyPageSize)
         searchHistory()
@@ -1744,6 +1778,7 @@ final class RepositoryStore: ObservableObject {
         stashes = []
         worktrees = []
         commits = []
+        loadedHistoryScope = nil
         diff = ""
         conflictDocument = nil
         selectedReference = nil

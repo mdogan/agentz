@@ -357,6 +357,38 @@ struct GitClient: Sendable {
         return (page.count, page.filter { $0.matchesHistory(query) })
     }
 
+    /// Decides whether `reloadFull` should page past the first page looking
+    /// for `hash` in `scope`. Uses fast ancestry checks for single-revision
+    /// scopes, skips `.lostAndDangling` so refreshes never repeat `git fsck`
+    /// in a loop, and lets `.all` rely on the caller's small page cap because
+    /// `git log --all` includes detached and worktree `HEAD`s that
+    /// `for-each-ref --contains` misses.
+    func shouldSearchForCommit(
+        _ hash: String,
+        in scope: CommitHistoryScope,
+        at root: URL
+    ) async throws -> Bool {
+        switch scope {
+        case let .revision(revision), let .path(_, revision):
+            let result = try await runAllowingFailure(
+                ["merge-base", "--is-ancestor", hash, revision],
+                in: root
+            )
+            return result.exitCode == 0
+        case let .commit(target):
+            if hash == target { return true }
+            let result = try await runAllowingFailure(
+                ["merge-base", "--is-ancestor", hash, target],
+                in: root
+            )
+            return result.exitCode == 0
+        case .all:
+            return true
+        case .lostAndDangling:
+            return false
+        }
+    }
+
     static func historyArguments(
         revision: String?,
         path: String? = nil,

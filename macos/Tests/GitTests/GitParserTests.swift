@@ -2154,6 +2154,242 @@ struct GitParserTests {
 
     @Test
     @MainActor
+    func forceDeletingSelectedUnmergedBranchLoadsOnlyFirstPage() async throws {
+        let root = try makeMultiPageRepository(mainCommits: 6, featureCommits: 3)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = RepositoryStore(historyPageSize: 2)
+        store.setMonitoringActive(false)
+        store.openRepository(root)
+        try await settle(store)
+
+        let feature = try #require(store.references.first { $0.fullName == "refs/heads/feature" })
+        store.selectReference(feature)
+        try await settle(store)
+        // Load a second page on the deleted branch to ensure pagination depth resets too.
+        store.loadMoreHistory()
+        for _ in 0..<500 where store.isLoadingMoreHistory { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.commits.count == 4)
+        let unmergedTip = try #require(store.commits.first { $0.subject == "Feature 3" })
+        store.selectCommit(unmergedTip)
+
+        store.delete(feature)
+        try await settle(store)
+        #expect(store.branchPendingForceDelete == feature)
+
+        store.forceDelete(feature)
+        try await settle(store)
+
+        #expect(store.errorMessage == nil)
+        #expect(store.historyScope == .currentBranch)
+        #expect(store.selectedReference == nil)
+        #expect(store.commits.map(\.subject) == ["Main 6", "Main 5"])
+        #expect(store.selectedCommit?.subject == "Main 6")
+        #expect(store.canLoadMoreHistory)
+
+        // Manual pagination still loads subsequent pages cleanly.
+        store.loadMoreHistory()
+        for _ in 0..<500 where store.isLoadingMoreHistory { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.commits.map(\.subject) == ["Main 6", "Main 5", "Main 4", "Main 3"])
+    }
+
+    @Test
+    @MainActor
+    func externalBranchDeletionFallbackLoadsOnlyFirstPage() async throws {
+        let root = try makeMultiPageRepository(mainCommits: 6, featureCommits: 3)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = RepositoryStore(historyPageSize: 2)
+        store.setMonitoringActive(false)
+        store.openRepository(root)
+        try await settle(store)
+
+        let feature = try #require(store.references.first { $0.fullName == "refs/heads/feature" })
+        store.selectReference(feature)
+        try await settle(store)
+        store.loadMoreHistory()
+        for _ in 0..<500 where store.isLoadingMoreHistory { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.commits.count == 4)
+
+        try runGit(["branch", "-D", "feature"], at: root)
+        store.refresh()
+        try await settle(store)
+
+        #expect(store.errorMessage == nil)
+        #expect(store.historyScope == .currentBranch)
+        #expect(store.selectedReference == nil)
+        #expect(store.commits.map(\.subject) == ["Main 6", "Main 5"])
+        #expect(store.selectedCommit?.subject == "Main 6")
+        #expect(store.canLoadMoreHistory)
+    }
+
+    @Test
+    @MainActor
+    func forceDeletingUnmergedBranchInAllBranchesViewDoesNotPageToEOF() async throws {
+        let root = try makeMultiPageRepository(mainCommits: 6, featureCommits: 1)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = RepositoryStore(historyPageSize: 1)
+        store.setMonitoringActive(false)
+        store.openRepository(root)
+        try await settle(store)
+
+        store.selectReference(nil)
+        try await settle(store)
+        #expect(store.historyScope == .all)
+        let featureTip = try #require(store.commits.first { $0.subject == "Feature 1" })
+        store.selectCommit(featureTip)
+
+        let feature = try #require(store.references.first { $0.fullName == "refs/heads/feature" })
+        store.delete(feature)
+        try await settle(store)
+        store.forceDelete(feature)
+        try await settle(store)
+
+        #expect(store.errorMessage == nil)
+        #expect(store.historyScope == .all)
+        #expect(store.commits.count == 1)
+        #expect(store.selectedCommit?.hash == store.commits.first?.hash)
+        #expect(store.canLoadMoreHistory)
+    }
+
+    @Test
+    @MainActor
+    func unreachableSelectionAfterResetDoesNotPageToEOF() async throws {
+        let root = try makeMultiPageRepository(mainCommits: 6, featureCommits: 0)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = RepositoryStore(historyPageSize: 1)
+        store.setMonitoringActive(false)
+        store.openRepository(root)
+        try await settle(store)
+        #expect(store.selectedCommit?.subject == "Main 6")
+
+        try runGit(["reset", "--hard", "HEAD~1"], at: root)
+        store.refresh()
+        try await settle(store)
+
+        #expect(store.commits.map(\.subject) == ["Main 5"])
+        #expect(store.selectedCommit?.subject == "Main 5")
+        #expect(store.canLoadMoreHistory)
+    }
+
+    @Test
+    @MainActor
+    func deepSearchMatchDoesNotAutoLoadPastPageCap() async throws {
+        let total = RepositoryStore.maxSelectionSearchPages + 5
+        let root = try makeMultiPageRepository(mainCommits: total, featureCommits: 0)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let store = RepositoryStore(historyPageSize: 1)
+        store.setMonitoringActive(false)
+        store.openRepository(root)
+        try await settle(store)
+        #expect(store.commits.map(\.subject) == ["Main \(total)"])
+
+        store.searchText = "Main 1"
+        for _ in 0..<500 where store.searchingHistory { try await Task.sleep(for: .milliseconds(10)) }
+        let deep = try #require(store.filteredCommits.first { $0.subject == "Main 1" })
+        store.selectCommit(deep)
+        #expect(store.commits.count == 1)
+
+        try runGit(["commit", "--allow-empty", "-m", "Main \(total + 1)"], at: root)
+        store.refresh()
+        try await settle(store)
+
+        // Selection is deeper than maxSelectionSearchPages, so extra pages are discarded.
+        #expect(store.commits.map(\.subject) == ["Main \(total + 1)"])
+        #expect(store.selectedCommit?.subject == "Main \(total + 1)")
+        #expect(store.canLoadMoreHistory)
+
+        store.searchText = ""
+        store.loadMoreHistory()
+        for _ in 0..<500 where store.isLoadingMoreHistory { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.commits.map(\.subject) == ["Main \(total + 1)", "Main \(total)"])
+    }
+
+    @Test
+    @MainActor
+    func allBranchesRefreshKeepsDetachedHeadSelectionWithinPageCap() async throws {
+        let root = try makeMultiPageRepository(mainCommits: 2, featureCommits: 0)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        try runGit(["checkout", "--detach", "HEAD"], at: root)
+        try runGit(["commit", "--allow-empty", "-m", "Detached selected"], at: root)
+
+        let store = RepositoryStore(historyPageSize: 1)
+        store.setMonitoringActive(false)
+        store.openRepository(root)
+        try await settle(store)
+
+        store.selectReference(nil)
+        try await settle(store)
+        #expect(store.historyScope == .all)
+        let selected = try #require(store.commits.first { $0.subject == "Detached selected" })
+        store.selectCommit(selected)
+
+        try runGit(["commit", "--allow-empty", "-m", "Detached incoming"], at: root)
+        store.refresh()
+        try await settle(store)
+
+        #expect(store.selectedCommit?.hash == selected.hash)
+        #expect(store.commits.map(\.subject) == ["Detached incoming", "Detached selected"])
+    }
+
+    @Test
+    func shouldSearchForCommitChecksSingleRevisionScopesAndSkipsLostAndDangling() async throws {
+        let root = try makeMultiPageRepository(mainCommits: 2, featureCommits: 1)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let mainTip = try runGitOutput(["rev-parse", "main"], at: root)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let featureTip = try runGitOutput(["rev-parse", "feature"], at: root)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let client = GitClient()
+
+        #expect(try await client.shouldSearchForCommit(mainTip, in: .currentBranch, at: root))
+        #expect(try await !client.shouldSearchForCommit(featureTip, in: .currentBranch, at: root))
+        #expect(try await client.shouldSearchForCommit(featureTip, in: .all, at: root))
+        #expect(try await !client.shouldSearchForCommit(featureTip, in: .lostAndDangling, at: root))
+    }
+
+    private func makeMultiPageRepository(
+        mainCommits: Int,
+        featureCommits: Int
+    ) throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("gitfork-multipage-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try runGit(["init", "-b", "main"], at: root)
+        try runGit(["config", "user.name", "GitFork Tests"], at: root)
+        try runGit(["config", "user.email", "tests@example.com"], at: root)
+        for index in 1...mainCommits {
+            try "main \(index)\n".write(
+                to: root.appendingPathComponent("main.txt"),
+                atomically: true,
+                encoding: .utf8
+            )
+            try runGit(["add", "main.txt"], at: root)
+            try runGit(["commit", "-m", "Main \(index)"], at: root)
+        }
+        if featureCommits > 0 {
+            try runGit(["checkout", "-b", "feature", "HEAD~\(max(0, mainCommits - 1))"], at: root)
+            for index in 1...featureCommits {
+                try "feature \(index)\n".write(
+                    to: root.appendingPathComponent("feature.txt"),
+                    atomically: true,
+                    encoding: .utf8
+                )
+                try runGit(["add", "feature.txt"], at: root)
+                try runGit(["commit", "-m", "Feature \(index)"], at: root)
+            }
+            try runGit(["checkout", "main"], at: root)
+        }
+        return root
+    }
+
+    @Test
+    @MainActor
     func committingKeepsOnlyAFilterThatHasTheNewCommit() async throws {
         let (root, store, feature) = try await storeWithFeatureBranch()
         defer { try? FileManager.default.removeItem(at: root) }
